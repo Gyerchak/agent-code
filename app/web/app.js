@@ -1,21 +1,134 @@
-// Agent Code web app: the browser side. It talks to the Agent Code running on this computer (its web server on
-// 127.0.0.1, started by acode-web) with the token in the address (#t=…). Chats live in Agent Code; this page shows
-// them and sends what you type. The "terminal view" shows Agent Code's own screen for everything else.
+// Agent Code web app: the browser side. It talks to an Agent Code window: the one on this computer (acode-web's
+// server on 127.0.0.1, with the launcher's one-time code in the address, #c=…), or any window's Remote server from
+// another device (signed in with a pairing code or a login; #pair=… / #user=… fill the sign-in in). Chats live in
+// Agent Code; this page shows them and sends what you type. The "terminal view" shows Agent Code's own screen.
 const $ = (id) => document.getElementById(id)
-// The address carries a one-time code (other users can see a browser's command line); the page swaps it for the
-// key once and keeps the key for this window only.
+const REMOTE_KEY = "acode.remote.token"
+const hashArgs = new URLSearchParams(location.hash.slice(1))
+// "web": the launcher's key (this window only); "remote": a device's sign-in to a Remote server.
 let token = sessionStorage.getItem("acode.web.t") || ""
+let tokenKind = token ? "web" : ""
+if (!token) {
+  token = localStorage.getItem(REMOTE_KEY) || sessionStorage.getItem(REMOTE_KEY) || ""
+  if (token) tokenKind = "remote"
+}
+const onThisComputer = ["127.0.0.1", "localhost", "[::1]", "::1"].includes(location.hostname)
+// What /api/remote/info says about the server (its name, folder, how devices sign in, its certificate).
+let info
+
 async function claimKey() {
-  const hash = new URLSearchParams(location.hash.slice(1))
+  // A pairing code from the QR is kept for this tab until it is used (a reload must not lose it).
+  if (hashArgs.get("pair")) sessionStorage.setItem("acode.remote.pair", hashArgs.get("pair"))
+  if (hashArgs.get("user")) sessionStorage.setItem("acode.remote.user", hashArgs.get("user"))
   history.replaceState(null, "", location.pathname)
-  if (hash.get("t")) token = hash.get("t")
-  else if (hash.get("c")) {
-    const answer = await fetch("api/web/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: hash.get("c") }) })
+  // The address carries a one-time code (other users can see a browser's command line); the page swaps it for the
+  // key once and keeps the key for this window only.
+  if (hashArgs.get("t")) {
+    token = hashArgs.get("t")
+    tokenKind = "web"
+  } else if (hashArgs.get("c")) {
+    const answer = await fetch("api/web/claim", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ code: hashArgs.get("c") }) })
     const data = await answer.json().catch(() => ({}))
-    if (data.token) token = data.token
-    else if (!token) throw new Error(data.error || "This link was used already: start acode-web again.")
+    if (data.token) {
+      token = data.token
+      tokenKind = "web"
+    } else if (!token) throw new Error(data.error || "This link was used already: start acode-web again.")
   }
-  sessionStorage.setItem("acode.web.t", token)
+  if (tokenKind === "web") sessionStorage.setItem("acode.web.t", token)
+}
+
+// ---------------------------------------------------------------------------------------------------- signing in
+/** "Firefox on Android": the name this device gets in the server's device list. */
+function deviceName() {
+  const agent = navigator.userAgent
+  const browser = /Edg\//.test(agent) ? "Edge" : /Firefox\//.test(agent) ? "Firefox" : /Chrome\//.test(agent) ? "Chrome" : /Safari\//.test(agent) ? "Safari" : "Browser"
+  const system = /Android/.test(agent) ? "Android" : /iPhone|iPad|iPod/.test(agent) ? "iOS" : /Mac OS X/.test(agent) ? "macOS" : /Windows/.test(agent) ? "Windows" : /Linux/.test(agent) ? "Linux" : "a device"
+  return `${browser} on ${system}`
+}
+
+let leaving = false
+/** This device's sign-in stopped working (revoked, another device took the single account, expired): back to sign-in. */
+function signedOut(reason) {
+  if (tokenKind === "web") throw new Error("This page's key is old: open Agent Code again from acode-web.")
+  if (leaving) return
+  leaving = true
+  localStorage.removeItem(REMOTE_KEY)
+  sessionStorage.removeItem(REMOTE_KEY)
+  sessionStorage.setItem("acode.remote.reason", reason || "Please sign in again.")
+  location.reload()
+}
+
+async function loadInfo() {
+  const response = await fetch("api/remote/info")
+  if (!response.ok) throw new Error(`This Agent Code can't be reached (HTTP ${response.status}).`)
+  info = await response.json()
+}
+
+/** The sign-in screen; resolves once this device has a token. */
+function showLogin() {
+  return new Promise((resolve) => {
+    const box = $("login")
+    box.classList.remove("hidden")
+    $("login-server").textContent = info ? `${info.name}${info.window === "box" ? " · box" : ""} · ${info.folder}` : ""
+    const reason = sessionStorage.getItem("acode.remote.reason")
+    sessionStorage.removeItem("acode.remote.reason")
+    $("login-reason").textContent = reason ?? ""
+    $("login-reason").classList.toggle("hidden", !reason)
+    const mode = info?.auth ?? "code"
+    $("login-code").classList.toggle("hidden", mode !== "code")
+    $("login-user").classList.toggle("hidden", mode === "code")
+    $("login-note").textContent = mode === "users" ? "Your first sign-in sets your password." : mode === "single" ? "Signing in here signs every other device out." : ""
+    $("login-fp").textContent = info?.tls ? `Certificate ${info.tls.slice(0, 23)}…` : location.protocol === "http:" && !onThisComputer ? "Not encrypted (http): use it on a network you trust." : ""
+    $("login-fp").title = info?.tls ? `SHA-256 fingerprint of the server's certificate: ${info.tls}` : ""
+    $("code-input").value = sessionStorage.getItem("acode.remote.pair") ?? ""
+    $("user-input").value = sessionStorage.getItem("acode.remote.user") ?? ""
+    $("remember-input").checked = localStorage.getItem("acode.remote.remember") === "1"
+    const first = mode === "code" ? ($("code-input").value ? $("login-submit") : $("code-input")) : $("user-input").value ? $("password-input") : $("user-input")
+    setTimeout(() => first.focus(), 0)
+    $("login-form").onsubmit = async (event) => {
+      event.preventDefault()
+      const error = $("login-error")
+      error.textContent = ""
+      const remember = mode === "code" || $("remember-input").checked
+      const body = mode === "code" ? { mode, code: $("code-input").value.replace(/\D/g, ""), device: deviceName() } : { mode, user: $("user-input").value.trim(), password: $("password-input").value, device: deviceName(), remember }
+      $("login-submit").disabled = true
+      try {
+        const response = await fetch("api/remote/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+        const data = await response.json().catch(() => ({}))
+        if (response.ok && data.token) {
+          token = data.token
+          tokenKind = "remote"
+          if (mode !== "code") localStorage.setItem("acode.remote.remember", remember ? "1" : "0")
+          ;(remember ? localStorage : sessionStorage).setItem(REMOTE_KEY, token)
+          sessionStorage.removeItem("acode.remote.pair")
+          $("password-input").value = ""
+          box.classList.add("hidden")
+          return resolve()
+        }
+        // The server signs in another way now: show that one.
+        if (data.auth && data.auth !== mode) {
+          await loadInfo().catch(() => {})
+          return resolve(showLogin())
+        }
+        if (response.status === 401 && mode === "code") sessionStorage.removeItem("acode.remote.pair")
+        error.textContent = data.error || `Sign-in failed (HTTP ${response.status})`
+      } catch {
+        error.textContent = "The server can't be reached."
+      } finally {
+        $("login-submit").disabled = false
+      }
+    }
+  })
+}
+
+/** "⇄ remote · host" in the header's free top strip, when this page is not on this computer. */
+function showRemoteBadge() {
+  if (onThisComputer || !info) return
+  const badge = $("remote-badge")
+  badge.textContent = `⇄ remote · ${info.name}`
+  badge.title = `Agent Code on ${info.name} (${info.folder})${info.tls ? `\nCertificate SHA-256 ${info.tls}` : ""}`
+  badge.classList.remove("hidden")
+  $("hint").textContent = `Agent Code runs on ${info.name} · Enter sends · Shift+Enter new line`
 }
 
 // composingNew: "New chat" was clicked; the next message makes a new tab (nothing may switch the page back meanwhile).
@@ -28,7 +141,11 @@ async function api(method, url, body) {
     headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   })
-  if (response.status === 401) throw new Error("This page's key is old: open Agent Code again from acode-web.")
+  if (response.status === 401) {
+    const data = await response.json().catch(() => ({}))
+    signedOut(data.kicked || data.error)
+    throw new Error("Signed out")
+  }
   const data = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
   return data
@@ -293,11 +410,14 @@ function renderMessages() {
       box.append(div)
     }
   }
-  for (const link of box.querySelectorAll("a[href^='http']"))
-    link.onclick = (event) => {
-      event.preventDefault()
-      void post("web/openurl", { url: link.href }).catch((error) => toast(error.message))
-    }
+  // On this computer a link opens in its browser through Agent Code; a remote device opens it itself.
+  if (tokenKind === "web") {
+    for (const link of box.querySelectorAll("a[href^='http']"))
+      link.onclick = (event) => {
+        event.preventDefault()
+        void post("web/openurl", { url: link.href }).catch((error) => toast(error.message))
+      }
+  }
   for (const button of box.querySelectorAll(".copy"))
     button.onclick = () => {
       void navigator.clipboard.writeText(button.nextElementSibling.textContent)
@@ -610,6 +730,8 @@ async function refreshSessions() {
   renderSessions()
 }
 async function selectTab(key) {
+  // On a phone the chat list closes over the chat it opened.
+  if (narrow()) document.querySelector(".app").classList.add("left-hidden")
   state.composingNew = false
   state.active = key
   await post("web/focus", { key })
@@ -869,10 +991,12 @@ async function waitForRestart() {
 }
 
 // ---------------------------------------------------------------------------------------------------- wiring
+const narrow = () => window.matchMedia("(max-width: 900px)").matches
 function layout(part, hidden) {
   const app = document.querySelector(".app")
   app.classList.toggle(`${part}-hidden`, hidden)
-  localStorage.setItem(`acode.web.${part}`, hidden ? "hidden" : "shown")
+  // What a phone does is not what the computer's window should remember.
+  if (!narrow()) localStorage.setItem(`acode.web.${part}`, hidden ? "hidden" : "shown")
 }
 
 function wire() {
@@ -925,7 +1049,8 @@ function wire() {
     }
   })
   if (localStorage.getItem("acode.web.theme") === "light") document.documentElement.classList.add("light")
-  for (const part of ["left", "right"]) if (localStorage.getItem(`acode.web.${part}`) === "hidden") document.querySelector(".app").classList.add(`${part}-hidden`)
+  // On a phone the panels cover the chat: they start closed there.
+  for (const part of ["left", "right"]) if (narrow() || localStorage.getItem(`acode.web.${part}`) === "hidden") document.querySelector(".app").classList.add(`${part}-hidden`)
   $("collapse-left").onclick = () => layout("left", true)
   $("expand-left").onclick = () => layout("left", false)
   $("toggle-right").onclick = () => layout("right", !document.querySelector(".app").classList.contains("right-hidden"))
@@ -1039,6 +1164,18 @@ function wire() {
       $("box-out").textContent = error.message
     }
   }
+  $("sign-out").onclick = async () => {
+    if (!confirm("Sign this device out?")) return
+    await post("remote/logout").catch(() => {})
+    localStorage.removeItem(REMOTE_KEY)
+    sessionStorage.removeItem(REMOTE_KEY)
+    location.reload()
+  }
+  // The phone app's remote desktop (same server, under /phone/): it reads its key from its own storage.
+  $("open-desktop").onclick = () => {
+    localStorage.setItem("acode.token", token)
+    window.open("phone/", "_blank", "noopener")
+  }
   $("quit").onclick = () => confirm("Quit Agent Code?") && void post("web/quit").then(() => window.close())
   document.addEventListener("keydown", (event) => {
     if (term.open) return
@@ -1055,32 +1192,79 @@ function wire() {
   })
 }
 
+/**
+ * Server-sent events read with fetch (not EventSource), so the key goes in a header and never into an address.
+ * Reconnects by itself (Agent Code restarting, sleep, a network blip).
+ */
+function eventStream(path, on) {
+  let first = true
+  const run = async () => {
+    for (;;) {
+      try {
+        const response = await fetch(path, { headers: { authorization: `Bearer ${token}` }, cache: "no-store" })
+        if (response.status === 401) {
+          const data = await response.json().catch(() => ({}))
+          return signedOut(data.kicked || data.error)
+        }
+        if (response.ok && response.body) {
+          on.open?.(first)
+          first = false
+          const reader = response.body.getReader()
+          const decoder = new TextDecoder()
+          let buffer = ""
+          for (;;) {
+            const { value, done } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true }).replace(/\r/g, "")
+            let end
+            while ((end = buffer.indexOf("\n\n")) >= 0) {
+              const block = buffer.slice(0, end)
+              buffer = buffer.slice(end + 2)
+              let name = "message"
+              let data = ""
+              for (const line of block.split("\n")) {
+                if (line.startsWith("event:")) name = line.slice(6).trim()
+                else if (line.startsWith("data:")) data += line.slice(5).trim()
+              }
+              if (!data && name === "message") continue
+              let value = {}
+              try {
+                value = data ? JSON.parse(data) : {}
+              } catch {}
+              on[name]?.(value)
+            }
+          }
+        }
+      } catch {}
+      await new Promise((resolve) => setTimeout(resolve, 3000))
+    }
+  }
+  void run()
+}
+
 function listen() {
-  const source = new EventSource(`api/events?t=${encodeURIComponent(token)}`)
   const timers = {}
   const later = (name, fn) => {
     clearTimeout(timers[name])
     timers[name] = setTimeout(fn, 120)
   }
-  source.addEventListener("tab", (event) => {
-    const data = JSON.parse(event.data)
-    if (data.key === state.active) later("tab", refreshTab)
+  eventStream("api/events", {
+    tab: (data) => data.key === state.active && later("tab", refreshTab),
+    tabs: () => later("tabs", () => refreshBoot().then(render)),
+    dialog: () => later("dialog", refreshDialog),
+    // Signed out on the server, or another device took the single account.
+    kicked: (data) => signedOut(data.reason),
+    bye: () => toast("Agent Code stopped its remote server", 6000),
+    // Each (re)connection: whatever changed meanwhile is fetched (nothing is sent again for an idle chat).
+    open: (first) => {
+      if (first) return
+      void refreshBoot()
+        .then(() => refreshTab())
+        .then(render)
+        .then(() => refreshDialog())
+        .catch(() => {})
+    },
   })
-  source.addEventListener("tabs", () => later("tabs", () => refreshBoot().then(render)))
-  source.addEventListener("dialog", () => later("dialog", refreshDialog))
-  source.onerror = () => {
-    // Agent Code restarting (another user, a reset), sleep, a network blip: the browser reconnects by itself.
-  }
-  // Each (re)connection: whatever changed meanwhile is fetched (nothing is sent again for an idle chat).
-  let connected = false
-  source.onopen = () => {
-    if (!connected) return void (connected = true)
-    void refreshBoot()
-      .then(() => refreshTab())
-      .then(render)
-      .then(() => refreshDialog())
-      .catch(() => {})
-  }
   // Limits and costs change without chat events too.
   // (the open chat too: its control rows have times in them.)
   setInterval(() => refreshBoot().then(() => refreshTab()).catch(() => {}), 15000)
@@ -1090,6 +1274,14 @@ async function main() {
   wire()
   try {
     await claimKey()
+    // Not the launcher's page: a device of a Remote server (signed in already, or now).
+    if (tokenKind !== "web") {
+      await loadInfo()
+      if (!token) await showLogin()
+      showRemoteBadge()
+      $("remote-section").classList.remove("hidden")
+      $("remote-who").textContent = `${info.name} · ${info.folder}`
+    }
     await refreshBoot()
     await refreshTab()
     await refreshSessions()

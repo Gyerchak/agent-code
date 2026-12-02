@@ -157,6 +157,41 @@ are settings) and shows a QR code. Scan it on Android or iPhone and add the page
 then shows your tabs and chats live, sends prompts and files, stops, pauses and approves tools — the work keeps
 running on the computer. Files a chat produced can be downloaded on the phone when you allow it.
 
+## Remote server and Remote connect
+
+The Remote server lets you use a running Agent Code window from another device: a browser, a phone, or the terminal
+of another computer. You see the same screen and your keys and clicks act in the window itself. Each window (the main
+Agent Code, every acode-box, every extra window of a folder) has its own server and its own port.
+
+**Turn it on.** In the sidebar, click the Remote row with the left mouse button to switch it on or off. Right-click it
+for the settings: where it listens, the port, HTTPS, how devices sign in, the devices that are signed in, and the
+address to open. The window shows who is connected and when a remote device types.
+
+**Three ways to sign in.**
+- Pairing code: the settings show a short code (valid 10 minutes, one use). Enter it on the other device, or scan the QR code.
+- User list: you write down the allowed names. The first time a name logs in, that device sets the password.
+- One account: one name and one password, set on the server. A new login signs every other device out.
+
+Signed-in devices can be removed in the settings. A device that was asked to be remembered stays signed in for 90 days.
+
+**Phone.** Scan the QR code in the settings with the phone's camera. It opens the page in the browser; add it to the
+home screen if you like.
+
+**Another computer.** Run `acode-connect <address>` (for example `acode-connect 192.168.1.20:7787`) in a terminal.
+It shows the window's screen in your terminal. Press `ctrl+]` to detach.
+
+**Start with the computer.** In the Remote settings, switch on "Start in the background". Agent Code then runs
+without a window (`acode --background <folder>`) when you log in, with the Remote server on and your tabs restored.
+On Linux this is a systemd user service (`agent-code-remote.service`); to run it without logging in, run
+`loginctl enable-linger <your user>` once. On macOS it is a launch agent, on Windows a file in the Startup folder.
+You can also run `acode --background [folder]` by hand; stop it with `SIGTERM` (`kill`).
+
+**Local network or internet.** The default is the local network: other devices at home or in the office can connect.
+To reach it from outside, forward the port on your router to this computer and set it to listen on all interfaces. The
+connection uses HTTPS with a self-signed certificate, so the browser warns once; `acode-connect` and the settings
+show the certificate fingerprint, and the client remembers it. Anyone who gets in can run commands as you, so use a
+strong password, and keep the server off when you do not need it.
+
 ## Pause
 
 The pause bar at the bottom of the sidebar (`ctrl+x p`) stops the work at its next step until you resume (or until

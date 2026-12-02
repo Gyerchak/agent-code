@@ -1,4 +1,5 @@
 import { findBinary, isWindows, openCommand, spawnOptions } from "./context/platform"
+import { dataDir } from "./context/paths"
 import { ACCESS, accessEngine, accessEngineName, accessEngines, accessFor, setAccess, syncAccess } from "./context/access"
 import { TextAttributes } from "@opentui/core"
 import { authFile, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshProviders, saveKey, splitModel } from "./context/providers"
@@ -7,7 +8,8 @@ import { otherWindows, sendTabs } from "./context/windows"
 import { billingLabel, catalog, CLAUDE_IDS, contextText, modelMeta, priceText, refreshCatalog, SUBAGENT_TIERS, tierModels } from "./context/catalog"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { opencodeBinary } from "./context/acp"
-import { desktopState, lanAddress, phoneLink, phoneQr, phoneServerState, phoneSettings, phoneToken, setPhoneSetting, setupDesktop, startPhoneServer, stopDesktop, stopPhoneServer } from "./context/remote"
+import { desktopState, onRemoteEvent, remoteDevices, remoteLoginQr, remotePairing, remoteSettings, remoteState, revokeAllDevices, revokeDevice, setRemoteSetting, setRemoteUsers, setSinglePassword, setupDesktop, startRemoteServer, stopDesktop, stopRemoteServer } from "./context/remote"
+import { autostartState, installAutostart, removeAutostart } from "./context/autostart"
 import { execFile } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { dropsBlocked, selectionWithPaths, textWithPaths } from "./context/attachments"
@@ -1895,113 +1897,278 @@ function applyConfigChange() {
 }
 
 /** Saved sets of settings: pick one to put it back. */
-/** The phone link as a QR code (and the link itself) for pairing a phone. */
-function DialogPhoneQr() {
+// ---------------------------------------------------------------------------
+// Remote server (this window, controlled from other devices) and Remote connect (another computer's Agent Code)
+// ---------------------------------------------------------------------------
+
+const HOST_TITLES = { lan: "Local network", all: "Every network (LAN + internet via port forwarding)", localhost: "This computer only" }
+const HOST_ORDER = ["lan", "all", "localhost"]
+const AUTH_MODES = [
+  { key: "code", title: "Pairing code", description: "a short code (or QR) from here, once per device; the device is remembered" },
+  { key: "users", title: "User list", description: "only these login names; each sets its password at its first sign-in" },
+  { key: "single", title: "One account", description: "one login and password; signing in logs every other device out" },
+]
+
+/** Start or stop this window's server to match the settings (a change of address, port or https restarts it). */
+function applyRemote(restart = false) {
+  const s = remoteSettings()
+  if (!s.enabled) return stopRemoteServer()
+  if (restart) stopRemoteServer(true)
+  void startRemoteServer().catch((error) => toast.show({ variant: "error", title: "Remote server", message: String(error?.message ?? error), duration: 8000 }))
+}
+
+/** The server's side: what devices do here is shown as it happens. */
+onRemoteEvent((event) => {
+  const name = event.client?.name ?? "a device"
+  if (event.type === "connect") toast.show({ variant: "info", message: `⇄ ${name} connected to this window (remote)`, duration: 4000 })
+  if (event.type === "disconnect") toast.show({ variant: "info", message: `⇄ ${name} left`, duration: 3000 })
+  if (event.type === "login-failed") toast.show({ variant: "warning", message: `A sign-in to this window's Remote server failed${event.client?.ip ? ` (${event.client.ip})` : ""}`, duration: 5000 })
+})
+
+/** A QR code to scan with a phone (pairing, or the login page), with the link and what to do. */
+function DialogRemoteQr(props) {
   onMount(() => dialog.setSize("large"))
-  const qr = phoneQr()
+  const pairing = props.kind === "pair" ? remotePairing(props.renew) : undefined
+  const login = props.kind === "login" ? remoteLoginQr() : undefined
+  const item = pairing ?? login
   return (
     <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
       <text fg={theme.text} attributes={TextAttributes.BOLD}>
-        Pair a phone
+        {pairing ? `Pairing code ${pairing.code.replace(/(\d{3})(\d{3})/, "$1 $2")}` : "Sign in from a phone"}
       </text>
-      <Show when={qr} fallback={<text fg={theme.textMuted}>(install qrencode to see a QR code here)</text>}>
+      <Show when={item?.qr} fallback={<text fg={theme.textMuted}>(install qrencode to see a QR code here)</text>}>
         <text fg="#ffffff" bg="#000000">
-          {qr}
+          {item.qr}
         </text>
       </Show>
-      <text fg={theme.textMuted}>Scan it with the phone's camera, or open this link on the phone:</text>
-      <text fg={theme.accent}>{phoneLink()}</text>
-      <text fg={theme.textMuted}>Then add the page to the home screen (Android: menu → Install app; iPhone: Share → Add to Home Screen).</text>
+      <text fg={theme.textMuted}>Scan it with the phone's camera, or open this link on the device:</text>
+      <text fg={theme.accent}>{item?.url ?? "(the server is off)"}</text>
+      <text fg={theme.textMuted}>
+        {pairing
+          ? `On another computer: acode-connect ${remoteState().urls?.[0]?.url?.replace(/^https?:\/\//, "").replace(/\/$/, "") ?? "<address>"} and type the code. It works once, until ${new Date(pairing.expires).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+          : "The login is filled in; the password is typed on the device. A self-signed certificate: the browser asks once to trust it."}
+      </text>
     </box>
   )
 }
 
-/** Agent Code on a phone: the server, its address and how phones pair. */
-function DialogPhone() {
-  onMount(() => dialog.setSize("large"))
+// The network's public address, looked up only when asked (Remote settings → From the internet…).
+const [publicAddress, setPublicAddress] = createSignal()
+
+/** This window's Remote server: on/off, where it listens, https, how devices sign in, signed-in devices, background start. */
+function DialogRemote() {
+  const renderer = useRenderer()
   const [tick, setTick] = createSignal(0)
-  const restart = () => {
-    if (!phoneSettings().enabled) return stopPhoneServer()
-    startPhoneServer()
-      .then(() => setTick((n) => n + 1))
-      .catch((error) => toast.show({ variant: "error", title: "Phone server", message: String(error?.message ?? error), duration: 8000 }))
-  }
-  const HOSTS = ["lan", "all", "localhost"]
-  const hostLabel = (host) => (host === "lan" ? `local network (${lanAddress()})` : host === "all" ? "all addresses (public IP, port forwarding)" : host === "localhost" ? "this computer only" : host)
+  const refresh = () => setTick((n) => n + 1)
+  const box = (on) => <text fg={on ? theme.success : theme.textMuted}>{on ? "[x]" : "[ ]"}</text>
+  const dot = (on) => <text fg={on ? theme.primary : theme.textMuted}>{on ? "(•)" : "( )"}</text>
+  const age = (ms) => (ms ? untilText(2 * Date.now() - ms).replace(/^in /, "") + " ago" : "never")
   const options = createMemo(() => {
     tick()
-    const s = phoneSettings()
-    const live = phoneServerState()
-    const box = (on) => <text fg={on ? theme.success : theme.textMuted}>{on ? "[x]" : "[ ]"}</text>
-    return [
-      { title: "Phone server", value: "enabled", description: live.running ? `running · ${live.clients} phone${live.clients === 1 ? "" : "s"} connected` : "off", gutter: box(s.enabled), category: "Server" },
-      { title: "Pair a phone…", value: "qr", description: "QR code and link to open on the phone", category: "Server", disabled: !s.enabled },
-      { title: "Listen on", value: "host", description: hostLabel(s.host), footer: "change", category: "Address" },
-      { title: "Port", value: "port", description: String(s.port), footer: "change", category: "Address" },
-      { title: "Public address", value: "address", description: s.address || "none (the link uses the local address)", footer: "set", category: "Address" },
-      { title: "HTTPS", value: "tls", description: s.tls === "off" ? "off (fine on a home network)" : "self-signed certificate (accept it once on the phone)", gutter: box(s.tls !== "off"), category: "Address" },
-      { title: "Files to the phone", value: "files", description: "phones may download the files a chat attached, wrote or edited", gutter: box(s.files), category: "Phone" },
-      { title: "Remote desktop", value: "desktop.on", description: s.tls === "off" ? "screen, sound, mouse and keys on the phone (needs HTTPS)" : "screen, sound, mouse and keys on the phone, on demand", gutter: box(s.desktop), category: "Remote desktop" },
+    configRevision()
+    const s = remoteSettings()
+    const live = remoteState()
+    const bg = autostartState()
+    const single = s.single
+    const rows = [
       {
-        title: "Approve on this PC…",
-        value: "desktop",
-        description: desktopState().running ? `sharing now · ${desktopState().viewers} viewer${desktopState().viewers === 1 ? "" : "s"}` : "starts screen sharing once so KDE asks here, not when you're away",
-        category: "Remote desktop",
-        disabled: !s.enabled || !s.desktop,
+        title: "Remote server",
+        value: "enabled",
+        category: "This window",
+        description: live.running ? `on · port ${live.port} · ${live.clients.length} connected` : live.error ? `off · ${live.error}` : "off (other devices can't reach this window)",
+        gutter: box(s.enabled),
       },
-      { title: "New pairing token", value: "token", description: "unpairs every phone", category: "Phone" },
+      ...(live.urls ?? []).map((item) => ({ title: item.url, value: `url:${item.url}`, category: "Addresses (enter: copy)", description: item.label })),
+      ...(live.running && s.host !== "localhost" && s.host !== "lan"
+        ? [
+            publicAddress()?.ip
+              ? { title: `https://${publicAddress().ip}:${live.port}/`, value: `url:https://${publicAddress().ip}:${live.port}/`, category: "Addresses (enter: copy)", description: `from the internet · forward TCP ${live.port} on the router to this computer` }
+              : { title: "From the internet…", value: "public", category: "Addresses (enter: copy)", description: publicAddress()?.error ?? "enter: look up this network's public address (asks api.ipify.org)" },
+          ]
+        : []),
+      { title: "Listen on", value: "host", category: "Network", description: "enter: next", footer: HOST_TITLES[s.host] ?? s.host, gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> },
+      { title: "Port…", value: "port", category: "Network", description: "each window takes the first free one from here", footer: String(s.port) },
+      { title: "Encryption (https)", value: "tls", category: "Network", description: s.tls === "off" ? "off: only on a network you trust" : live.tls ? `self-signed · ${String(live.tls).slice(0, 23)}…` : "self-signed", gutter: box(s.tls !== "off") },
+      ...AUTH_MODES.map((mode) => ({ title: mode.title, value: `auth:${mode.key}`, category: "How devices sign in", description: mode.description, gutter: dot(s.auth === mode.key) })),
+      ...(s.auth === "code"
+        ? [
+            { title: "Show the pairing code and QR…", value: "pair", category: "How devices sign in" },
+            { title: "New pairing code", value: "pair-new", category: "How devices sign in", description: "the old one stops working" },
+          ]
+        : []),
+      ...(s.auth === "users"
+        ? [
+            { title: `Users: ${(s.users ?? []).map((user) => user.name ?? user).join(", ") || "none yet"}`, value: "users", category: "How devices sign in", description: "enter: change the list (names, separated by commas)" },
+            { title: "Login QR for a phone…", value: "login-qr", category: "How devices sign in" },
+          ]
+        : []),
+      ...(s.auth === "single"
+        ? [
+            { title: `Account: ${single?.user ?? "not set yet"}`, value: "single", category: "How devices sign in", description: "enter: set the login and password" },
+            { title: "Login QR for a phone…", value: "login-qr", category: "How devices sign in" },
+          ]
+        : []),
+      ...(s.devices ?? []).map((device) => ({
+        title: device.name,
+        value: `device:${device.id}`,
+        category: "Signed-in devices (ctrl+d signs one out)",
+        description: `${device.user ?? ""} · last seen ${age(device.lastSeen)}`,
+        footer: device.remember ? "remembered" : "12 h",
+      })),
+      ...((s.devices ?? []).length ? [{ title: "Sign out every device", value: "revoke-all", category: "Signed-in devices (ctrl+d signs one out)" }] : []),
+      {
+        title: "Start with the computer (in the background)",
+        value: "background",
+        category: "Background",
+        description: bg.supported ? (bg.note ?? `${bg.how}; devices reach this folder's Agent Code even with no window open`) : bg.how,
+        gutter: box(!!bg.installed),
+      },
+      { title: "Remote connect…", value: "connect", category: "Another computer", description: "control Agent Code on another computer from here" },
     ]
+    return rows
   })
+  const ask = (title, placeholder, then) =>
+    dialog.push(() => (
+      <DialogPrompt
+        title={title}
+        placeholder={placeholder}
+        onConfirm={(text) => {
+          dialog.pop()
+          then(text.trim())
+        }}
+      />
+    ))
   return (
     <DialogSelect
-      title="Phone"
+      title="Remote server · this window"
+      memoryKey="remote"
       options={options()}
       onSelect={(option) => {
-        const s = phoneSettings()
-        if (option.value === "enabled") {
-          setPhoneSetting("enabled", !s.enabled)
-          restart()
-          if (!s.enabled) setTimeout(() => dialog.replace(() => <DialogPhoneQr />, undefined, "large"), 300)
-        } else if (option.value === "qr") return dialog.replace(() => <DialogPhoneQr />, undefined, "large")
-        else if (option.value === "host") {
-          setPhoneSetting("host", HOSTS[(HOSTS.indexOf(s.host) + 1) % HOSTS.length])
-          restart()
-        } else if (option.value === "tls") {
-          setPhoneSetting("tls", s.tls === "off" ? "self-signed" : "off")
-          restart()
-        } else if (option.value === "files") setPhoneSetting("files", !s.files)
-        else if (option.value === "desktop.on") {
-          setPhoneSetting("desktop", !s.desktop)
-          if (s.desktop) stopDesktop(true)
-        } else if (option.value === "desktop") {
-          try {
-            setupDesktop()
-            toast.show({ variant: "info", title: "Remote desktop", message: "KDE asks which screens to share and to allow remote control: choose both screens and tick \"remember\". It stops by itself after a minute.", duration: 12000 })
-          } catch (error) {
-            toast.show({ variant: "error", title: "Remote desktop", message: String(error?.message ?? error), duration: 8000 })
-          }
+        const s = remoteSettings()
+        const [kind, ...rest] = option.value.split(":")
+        const value = rest.join(":")
+        if (kind === "enabled") {
+          setRemoteSetting("enabled", !s.enabled)
+          applyRemote()
+          return setTimeout(refresh, 600)
         }
-        else if (option.value === "token") {
-          phoneToken(true)
-          toast.show({ variant: "info", message: "New token: pair your phones again", duration: 4000 })
-        } else if (option.value === "port" || option.value === "address")
-          return dialog.replace(() => (
-            <DialogPrompt
-              title={option.value === "port" ? "Port" : "Public address (IP or name phones use; empty: none)"}
-              value={option.value === "port" ? String(s.port) : (s.address ?? "")}
-              onConfirm={(value) => {
-                const text = value.trim()
-                if (option.value === "port") {
-                  const port = Number(text)
-                  if (!Number.isInteger(port) || port < 1 || port > 65535) return toast.show({ variant: "warning", message: "A port is a number from 1 to 65535" })
-                  setPhoneSetting("port", port)
-                } else setPhoneSetting("address", text || undefined)
-                restart()
-                dialog.replace(() => <DialogPhone />, undefined, "large")
-              }}
-            />
-          ))
-        setTick((n) => n + 1)
+        if (kind === "url") return copyText(renderer, value) && toast.show({ variant: "info", message: `Copied ${value}`, duration: 2500 })
+        if (kind === "public")
+          return void fetch("https://api.ipify.org", { signal: AbortSignal.timeout(8000) })
+            .then((response) => response.text())
+            .then((ip) => setPublicAddress(/^[\d.:a-f]+$/i.test(ip.trim()) ? { ip: ip.trim() } : { error: "no answer" }))
+            .catch(() => setPublicAddress({ error: "couldn't look it up (offline?)" }))
+        if (kind === "host") {
+          setRemoteSetting("host", HOST_ORDER[(HOST_ORDER.indexOf(s.host) + 1) % HOST_ORDER.length])
+          applyRemote(true)
+          return setTimeout(refresh, 600)
+        }
+        if (kind === "port")
+          return ask("First port to try (each window takes the first free one from here)", String(s.port), (text) => {
+            const port = Number(text)
+            if (!Number.isInteger(port) || port < 1024 || port > 65535) return toast.show({ variant: "warning", message: "A port from 1024 to 65535" })
+            setRemoteSetting("port", port)
+            applyRemote(true)
+            setTimeout(refresh, 600)
+          })
+        if (kind === "tls") {
+          setRemoteSetting("tls", s.tls === "off" ? "self-signed" : "off")
+          applyRemote(true)
+          return setTimeout(refresh, 600)
+        }
+        if (kind === "auth") {
+          setRemoteSetting("auth", value)
+          return refresh()
+        }
+        if (kind === "pair") return dialog.push(() => <DialogRemoteQr kind="pair" />)
+        if (kind === "pair-new") return dialog.push(() => <DialogRemoteQr kind="pair" renew />)
+        if (kind === "login-qr") return dialog.push(() => <DialogRemoteQr kind="login" />)
+        if (kind === "users")
+          return ask("Login names allowed to sign in (separated by commas)", (s.users ?? []).map((user) => user.name ?? user).join(", ") || "e.g. laptop, phone", (text) => {
+            setRemoteUsers(text.split(/[,\s]+/).filter(Boolean))
+            refresh()
+          })
+        if (kind === "single")
+          return ask("Login for the one account", s.single?.user ?? "e.g. hubert", (user) =>
+            ask(`Password for ${user} (at least 8 characters)`, "the password", (password) => {
+              try {
+                setSinglePassword(user, password)
+                toast.show({ variant: "success", message: `Account ${user} set: signing in with it logs other devices out` })
+              } catch (error) {
+                toast.show({ variant: "warning", message: String(error?.message ?? error) })
+              }
+              refresh()
+            }),
+          )
+        if (kind === "revoke-all") {
+          revokeAllDevices()
+          return refresh()
+        }
+        if (kind === "background") {
+          const result = autostartState().installed ? removeAutostart() : installAutostart(store.cwd)
+          toast.show({ variant: result?.ok === false ? "warning" : "info", message: result?.ok === false ? String(result.error) : autostartState().installed ? "Agent Code starts in the background with the computer" : "No background start any more" })
+          return refresh()
+        }
+        if (kind === "connect") return dialog.push(() => <DialogRemoteConnect />)
+      }}
+      actions={[
+        {
+          keybind: "ctrl+d",
+          label: "sign out",
+          run: (option) => {
+            if (!option.value.startsWith("device:")) return false
+            revokeDevice(option.value.slice(7))
+            refresh()
+          },
+        },
+      ]}
+    />
+  )
+}
+
+/** The servers this computer has connected to (the client remembers them), newest first. */
+function rememberedServers() {
+  try {
+    const all = JSON.parse(readFileSync(path.join(dataDir, "remote-hosts.json"), "utf8"))
+    const list = Array.isArray(all) ? all : Object.entries(all.hosts ?? all).map(([address, value]) => ({ address, ...(value ?? {}) }))
+    return list.filter((item) => item?.address).sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0))
+  } catch {
+    return []
+  }
+}
+
+/** Control Agent Code on another computer: it runs here, in this terminal, until ctrl+] brings you back. */
+async function connectRemote(renderer, address) {
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", isWindows ? "acode-connect.cmd" : "acode-connect")
+  await runInTerminal(renderer, bin, [address], `Remote connect to ${address} — ctrl+] comes back here`)
+}
+
+function DialogRemoteConnect() {
+  const renderer = useRenderer()
+  const servers = rememberedServers()
+  return (
+    <DialogSelect
+      title="Remote connect · another computer's Agent Code"
+      options={[
+        ...servers.map((item) => ({ title: item.address, value: `go:${item.address}`, category: "Remembered", description: item.user ? `as ${item.user}` : undefined })),
+        { title: "Connect to an address…", value: "new", category: "New", description: "its IP (or name) and port, as its Remote server shows them" },
+      ]}
+      onSelect={(option) => {
+        if (option.value.startsWith("go:")) {
+          dialog.clear()
+          return void connectRemote(renderer, option.value.slice(3))
+        }
+        dialog.push(() => (
+          <DialogPrompt
+            title="Address of the other computer's Remote server"
+            placeholder="e.g. 192.168.1.20:7787"
+            onConfirm={(text) => {
+              if (!text.trim()) return
+              dialog.clear()
+              void connectRemote(renderer, text.trim())
+            }}
+          />
+        ))
       }}
     />
   )
@@ -3693,7 +3860,19 @@ export function App() {
           />
         )),
     },
-    { id: "phone.show", title: "Phone", category: "System", slash: "phone", run: () => dialog.replace(() => <DialogPhone />, undefined, "large") },
+    { id: "remote.settings", title: "Remote server settings (this window)", category: "System", slash: "remote", slashAliases: ["phone"], run: () => dialog.replace(() => <DialogRemote />, undefined, "large") },
+    {
+      id: "remote.toggle",
+      title: remoteSettings().enabled ? "Turn off the Remote server" : "Turn on the Remote server",
+      category: "System",
+      run: () => {
+        setRemoteSetting("enabled", !remoteSettings().enabled)
+        applyRemote()
+        toast.show({ variant: "info", message: remoteSettings().enabled ? "Remote server on (right click: settings, pairing code)" : "Remote server off" })
+      },
+    },
+    { id: "remote.connect", title: "Remote connect (another computer's Agent Code)…", category: "System", slash: "connect", run: () => dialog.replace(() => <DialogRemoteConnect />) },
+    { id: "phone.show", title: "Remote server settings", category: "System", palette: false, run: () => dialog.replace(() => <DialogRemote />, undefined, "large") },
     { id: "app.update", title: "Update Agent Code", category: "System", slash: "update", run: () => void updateAcode() },
     { id: "mods.list", title: "Mods", category: "System", slash: "mods", run: () => dialog.replace(() => <DialogMods />, undefined, "large") },
     { id: "settings.show", title: "Settings", category: "System", slash: "settings", slashAliases: ["config", "options"], run: () => dialog.replace(() => <DialogSettings />, undefined, "large") },

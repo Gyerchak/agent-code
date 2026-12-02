@@ -218,3 +218,51 @@ textarea#input { width: 100%; resize: none; border: 0; outline: none; background
 
 .slash-box { background: var(--panel, #141414); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; margin: 0 0 6px; padding: 4px; max-height: 280px; overflow: auto; }
 .slash-box.hidden { display: none; }
+
+/* Remote: the "⇄ remote · host" badge sits in the header's empty top strip (absolute: nothing else moves). */
+.top { position: relative; }
+.remote-badge { position: absolute; top: 1px; left: 50%; transform: translateX(-50%); max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10.5px/12px var(--mono); color: var(--secondary); opacity: .8; pointer-events: auto; cursor: default; user-select: none; }
+
+/* Sign-in screen (a device of a Remote server). */
+.login { position: fixed; inset: 0; z-index: 40; background: var(--bg); display: grid; place-items: center; padding: 16px; overflow: auto; }
+.login-card { width: min(380px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 18px; padding: 22px 22px 16px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 6px 30px rgba(0, 0, 0, .35); }
+.login-card .brand { font-size: 17px; }
+.login-server { color: var(--muted); font: 12px/1.4 var(--mono); word-break: break-all; }
+.login-reason { background: #221a10; border: 1px solid #5a4423; color: #e8c79a; border-radius: 10px; padding: 8px 10px; font-size: 13.5px; }
+.login-fields { display: flex; flex-direction: column; gap: 6px; }
+.login-fields label { font-size: 13px; color: var(--muted); }
+.login-input { background: var(--element); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; outline: none; font-size: 16px; width: 100%; }
+.login-input:focus { border-color: var(--secondary); }
+.login-input.code { font: 600 24px/1.2 var(--mono); letter-spacing: .35em; text-align: center; }
+.login-fields .remember { display: flex; align-items: center; gap: 8px; color: var(--text); margin-top: 4px; cursor: pointer; }
+.login-fields p { margin: 2px 0 0; }
+.login-submit { margin-top: 4px; background: var(--secondary); color: #08121f; border: 0; border-radius: 12px; padding: 10px; font-weight: 700; font-size: 15px; }
+.login-submit:disabled { opacity: .6; cursor: default; }
+.login-error { color: var(--error); font-size: 13.5px; min-height: 1em; }
+.login-error:empty { display: none; }
+.login-fp { font-family: var(--mono); word-break: break-all; }
+.login-fp:empty { display: none; }
+:root.light .login-reason { background: #fff4e5; border-color: #f0c78a; color: #7a4b00; }
+
+/* Phones: full-height layout, panels as drawers, room for the chat, no zoom on input focus (iOS). */
+.app { height: 100dvh; }
+@media (max-width: 600px) {
+  .top { padding: 10px 12px; min-height: 48px; }
+  .app.left-hidden .top { padding-left: 52px; }
+  .app.right-hidden .top { padding-right: 52px; }
+  .engine { max-width: 38vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .messages { padding: 8px 12px 24px; }
+  .msg-user { max-width: 90%; }
+  .composer-wrap { padding: 0 8px 8px; }
+  .composer { border-radius: 18px; padding: 10px 12px 8px; }
+  textarea#input { font-size: 16px; }
+  .chip, .chip.wide { max-width: 42vw; }
+  .left, .right { max-width: 86vw; }
+  .app.fresh .chat { height: 28vh; }
+  .app.fresh .composer-wrap { margin-bottom: 10vh; }
+  .hello h1 { font-size: 20px; text-align: center; }
+  .overlay { padding: 8px; }
+  .sheet { margin: 2vh auto; padding: 12px; max-height: 96vh; }
+  .hint { display: none; }
+  .remote-badge { max-width: 60%; }
+}

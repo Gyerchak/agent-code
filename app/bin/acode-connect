@@ -1,0 +1,15 @@
+#!/bin/sh
+# acode-connect — use another Agent Code window (its Remote server) from this terminal. See src/remote/client.js.
+DIR="$(dirname "$(readlink -f "$0")")/.."
+major() { "$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null; }
+NODE=""
+for candidate in ${ACODE_NODE:-} "$(command -v node 2>/dev/null)" $(ls -d "${NVM_DIR:-$HOME/.nvm}"/versions/node/v*/bin/node 2>/dev/null | sort -rV) /usr/local/bin/node /usr/bin/node; do
+  [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+  v="$(major "$candidate")"
+  if [ -n "$v" ] && [ "$v" -ge 22 ] 2>/dev/null; then NODE="$candidate"; break; fi
+done
+if [ -z "$NODE" ]; then
+  echo "acode-connect needs Node.js 22 or newer (found: $(node --version 2>/dev/null || echo none)), or point ACODE_NODE at a node binary." >&2
+  exit 1
+fi
+exec "$NODE" "$DIR/src/remote/client.js" "$@"

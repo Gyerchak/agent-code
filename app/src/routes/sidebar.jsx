@@ -12,7 +12,7 @@ import { theme, syntax } from "../context/theme"
 import { runCommand } from "../context/keymap"
 import { config, configRevision } from "../context/config"
 import { appVersion } from "../context/version"
-import { phoneServerState } from "../context/remote"
+import { remoteState } from "../context/remote"
 import { harnessById } from "../context/harnesses"
 import { actions, clock } from "../context/app"
 import { dialog } from "../ui/dialog"
@@ -579,24 +579,28 @@ export function OrchestratorToggle() {
 }
 
 
-/** The phone app, where it is seen every day: whether its server runs and how many phones are on; a click opens it. */
-export function PhoneRow() {
+/**
+ * This window's Remote server: off / on with how many devices are connected, and who is typing from afar right now
+ * (a remote device's keys act here as if typed). A click turns it on or off; a right click opens its settings.
+ */
+export function RemoteRow() {
+  const live = () => (clock(), configRevision(), remoteState())
+  const typing = () => live().clients.find((client) => client.lastInput && clock() - client.lastInput < 5000)
+  const label = () =>
+    live().running ? `Remote server · ${live().clients.length} connected${typing() ? ` · ⇄ ${typing().name} typing` : ""}` : "Remote server off"
+  return <SwitchRow on={live().running} label={label()} hint="settings, pairing code" toggle="remote.toggle" settings="remote.settings" />
+}
+
+/** Remote connect: control another computer's Agent Code from this terminal. */
+export function RemoteConnectRow() {
   const [hover, setHover] = createSignal(false)
-  const state = () => (clock(), configRevision(), phoneServerState())
   return (
-    <box
-      flexShrink={0}
-      paddingLeft={1}
-      backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-      onMouseOver={() => setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={() => runCommand("phone.show")}
-    >
-      <text fg={state().running ? theme.text : theme.textMuted} wrapMode="none" truncate>
-        <span style={{ fg: state().running ? theme.success : theme.textMuted }}>{state().running ? "◉" : "○"}</span>
-        {state().running ? `  Phone on · ${state().clients} connected` : "  Phone app off"}
+    <box flexShrink={0} paddingLeft={1} backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel} onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)} onMouseUp={() => runCommand("remote.connect")}>
+      <text fg={theme.textMuted} wrapMode="none" truncate>
+        <span style={{ fg: theme.primary }}>⇄</span>
+        {"  Remote connect"}
         <Show when={hover()}>
-          <span style={{ fg: theme.textMuted }}>{state().running ? " (pair, settings)" : " (click to set up)"}</span>
+          <span style={{ fg: theme.textMuted }}> (another computer)</span>
         </Show>
       </text>
     </box>
@@ -653,7 +657,8 @@ export function SidebarFooter() {
         <FableFallbackToggle />
         <FableReturnToggle />
         <OrchestratorToggle />
-        <PhoneRow />
+        <RemoteRow />
+        <RemoteConnectRow />
       </box>
       <text fg={theme.textMuted} wrapMode="none" truncate>
         {location()}

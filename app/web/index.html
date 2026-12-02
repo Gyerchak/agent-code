@@ -37,6 +37,8 @@
       <!-- Chat -->
       <main class="main">
         <header class="top">
+          <!-- Shown when this page controls Agent Code on another computer (sits in the header's top strip). -->
+          <div id="remote-badge" class="remote-badge hidden"></div>
           <div class="title" id="title">New chat</div>
           <div class="top-right">
             <span class="engine" id="engine"></span>
@@ -153,11 +155,44 @@
           </div>
           <pre id="box-out" class="muted small"></pre>
         </div>
+        <div id="remote-section" class="sheet-section hidden">
+          <div class="panel-title">This device</div>
+          <p class="muted">Signed in to Agent Code on <span id="remote-who"></span>.</p>
+          <div class="row-buttons">
+            <button id="open-desktop">Remote desktop (phone app)</button>
+            <button id="sign-out" class="danger">Sign out</button>
+          </div>
+        </div>
         <div class="sheet-section">
           <p class="muted">Everything else (models, providers, MCP, mods, phone, agents…) is in the terminal view: ⌨ → /settings, /models, /connect…</p>
           <div class="row-buttons"><button id="quit" class="danger">Quit Agent Code</button></div>
         </div>
       </div>
+    </div>
+
+    <!-- Sign-in (a device of a Remote server): a pairing code, or a login and password -->
+    <div id="login" class="login hidden">
+      <form id="login-form" class="login-card" autocomplete="on">
+        <div class="brand"><span class="brand-mark">&gt;_</span> Agent Code</div>
+        <div id="login-server" class="login-server"></div>
+        <div id="login-reason" class="login-reason hidden"></div>
+        <div id="login-code" class="login-fields hidden">
+          <label for="code-input">Pairing code</label>
+          <input id="code-input" class="login-input code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" placeholder="000000" />
+          <p class="muted small">Shown in Agent Code (Remote server → Pair a device). It works once, for 10 minutes.</p>
+        </div>
+        <div id="login-user" class="login-fields hidden">
+          <label for="user-input">Login</label>
+          <input id="user-input" class="login-input" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" />
+          <label for="password-input">Password</label>
+          <input id="password-input" class="login-input" type="password" autocomplete="current-password" />
+          <label class="remember"><input type="checkbox" id="remember-input" /> Remember this device</label>
+          <p id="login-note" class="muted small"></p>
+        </div>
+        <button type="submit" id="login-submit" class="login-submit">Sign in</button>
+        <div id="login-error" class="login-error" role="alert"></div>
+        <div id="login-fp" class="muted small login-fp"></div>
+      </form>
     </div>
 
     <div id="toast" class="toast hidden"></div>

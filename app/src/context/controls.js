@@ -109,7 +109,12 @@ export function controlRows(s, phone) {
       click: "orchestrator.settings",
       right: "orchestrator.toggle",
     },
-    ...(phone ? [{ id: "phone", icon: phone.running ? "◉" : "○", on: phone.running, color: "success", label: phone.running ? `Phone on · ${phone.clients} connected` : "Phone app off", click: "phone.show", right: "phone.show" }] : []),
+    ...(phone
+      ? [
+          { id: "remote", icon: phone.running ? "◉" : "○", on: phone.running, color: "success", label: phone.running ? `Remote server · ${phone.clients} connected` : "Remote server off", hint: "right click: settings", click: "remote.toggle", right: "remote.settings" },
+          { id: "remoteconnect", icon: "⇄", on: false, color: "primary", label: "Remote connect", click: "remote.connect", right: "remote.connect" },
+        ]
+      : []),
     { id: "access", icon: "⚙", on: true, color: "primary", label: `Access · ${accessEngineName(s)}`, hint: "right click: copy to the others", click: "access.settings", right: "access.sync" },
   ]
 }

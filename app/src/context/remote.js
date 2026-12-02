@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process"
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash, randomBytes, X509Certificate } from "node:crypto"
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import http from "node:http"
 import https from "node:https"
 import os from "node:os"
@@ -17,21 +17,24 @@ import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { controlRows } from "./controls"
 import { allCommands, runCommand } from "./keymap"
 import { dialog as dialogStack, dialogMirror, mirrorAct } from "../ui/dialog"
-import { createEffect, createRoot } from "solid-js"
+import { createEffect, createRoot, createSignal } from "solid-js"
 import { onSessionEvent } from "./session"
 import { machine, vc, whisperPython } from "./voice"
+import * as auth from "./remoteauth"
 
 // ---------------------------------------------------------------------------
-// Agent Code on a phone. Agent Code runs a small web server (on this machine, the local network or a public address, as set
-// in /phone): it serves the phone app (phone/, a web app you add to the home screen on Android and iOS) and an
-// API to it. The work stays on this computer; the phone shows the tabs and the chat live, sends prompts and files,
-// interrupts, pauses and answers permission prompts, and downloads the files a chat made (when allowed).
-// Every API call carries the pairing token from the link (or QR code) Agent Code shows; a new token unpairs every phone.
+// The Remote server: control this Agent Code window from another device (a browser, a phone, `acode connect` in
+// another computer's terminal). Every window runs its own server on its own port (the first free one from the
+// configured port up). It serves the web app (web/) at "/", the old phone app (phone/, for its remote desktop) at
+// "/phone/", and the API: /api/remote/* (sign-in, the window's screen, raw input), /api/web/* and /api/tabs/* (the
+// chats). Devices sign in (src/context/remoteauth.js) and use a token; the window shows who is connected.
+// The same request handling also serves acode-web's local web server (127.0.0.1, the launcher's own token).
 // ---------------------------------------------------------------------------
 
 const appDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "phone")
 const uploadDir = path.join(stateDir, "phone-uploads")
 const DEFAULT_PORT = 7787
+const PORT_TRIES = 50
 let version
 const acodeVersion = () => (version ??= (() => {
   try {
@@ -41,33 +44,64 @@ const acodeVersion = () => (version ??= (() => {
   }
 })())
 
-export function phoneSettings() {
-  const own = config.phone ?? {}
-  return {
-    enabled: !!own.enabled,
-    host: own.host ?? "lan",
-    port: Number(own.port) || DEFAULT_PORT,
-    address: own.address,
-    tls: own.tls ?? "off",
-    files: own.files !== false,
-    // Remote desktop (screen, sound, mouse, keys): on unless switched off; KDE still asks once at the PC.
-    desktop: own.desktop !== false,
-    token: own.token,
+// The old "phone" settings become the Remote server's, once (config.phone is left as it was, for older versions).
+let migrated = false
+function migratePhone() {
+  if (migrated) return
+  migrated = true
+  if (config.remote || !config.phone) return
+  const old = config.phone
+  config.remote = {
+    enabled: !!old.enabled,
+    host: old.host ?? "lan",
+    port: Number(old.port) || DEFAULT_PORT,
+    ...(old.tls ? { tls: old.tls } : {}),
+    ...(old.address ? { address: old.address } : {}),
+    ...(old.files === false ? { files: false } : {}),
+    ...(old.desktop === false ? { desktop: false } : {}),
   }
-}
-
-export function setPhoneSetting(key, value) {
-  config.phone = { ...(config.phone ?? {}), [key]: value }
   saveConfig()
 }
 
-/** The pairing token (made on first use); `renew` makes a new one, which unpairs every phone. */
-export function phoneToken(renew = false) {
-  if (renew || !config.phone?.token) setPhoneSetting("token", randomBytes(18).toString("base64url"))
-  return config.phone.token
+export function remoteSettings() {
+  migratePhone()
+  const own = config.remote ?? {}
+  const host = own.host ?? "lan"
+  return {
+    enabled: !!own.enabled,
+    host,
+    port: Number(own.port) || DEFAULT_PORT,
+    address: own.address,
+    // https unless the server is for this computer only.
+    tls: own.tls ?? (host === "localhost" ? "off" : "self-signed"),
+    auth: auth.authMode(),
+    users: auth.authUsers(),
+    single: auth.singleAccount(),
+    devices: auth.listDevices(),
+    background: !!own.background,
+    files: own.files !== false,
+    // Remote desktop (screen, sound, mouse, keys) for phone/: on unless switched off; KDE still asks once at the PC.
+    desktop: own.desktop !== false,
+  }
 }
 
-/** This machine's first non-internal IPv4 address (what phones on the same network reach). */
+export function setRemoteSetting(key, value) {
+  migratePhone()
+  // Users and the single account live in the auth store (shared by every window), not in config.json.
+  if (key === "users") return void auth.setRemoteUsers((value ?? []).map((item) => (typeof item === "string" ? item : item?.name)))
+  if (key === "single" || key === "devices") return
+  config.remote = { ...(config.remote ?? {}), [key]: value }
+  saveConfig()
+}
+
+export const remoteDevices = () => auth.listDevices()
+export const revokeDevice = (id) => auth.revokeDevice(id)
+export const revokeAllDevices = () => auth.revokeAll()
+export const setRemoteUsers = (names) => auth.setRemoteUsers(names)
+export const resetRemoteUserPassword = (name) => auth.resetRemoteUserPassword(name)
+export const setSinglePassword = (user, password) => auth.setSinglePassword(user, password)
+
+/** This machine's first non-internal IPv4 address (what devices on the same network reach). */
 export function lanAddress() {
   for (const list of Object.values(os.networkInterfaces()))
     for (const item of list ?? []) if (item.family === "IPv4" && !item.internal) return item.address
@@ -81,25 +115,52 @@ function bindHost(host) {
   return host
 }
 
-/** The link a phone opens: the address the phone can reach, the port and the token (after #, never sent to servers). */
-export function phoneLink() {
-  const s = phoneSettings()
-  const host = s.address || (s.host === "all" || s.host === "lan" ? lanAddress() : bindHost(s.host))
-  return `${s.tls === "off" ? "http" : "https"}://${host}:${s.port}/#t=${phoneToken()}`
+const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"])
+const urlHost = (host) => (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host)
+
+/** The addresses the server is reached at (the running port, else the configured one). */
+function serverUrls() {
+  const s = remoteSettings()
+  const scheme = s.tls === "off" ? "http" : "https"
+  const port = serverPort ?? s.port
+  const at = (host) => `${scheme}://${urlHost(host)}:${port}/`
+  const list = []
+  if (s.address) list.push({ label: "Public address", url: at(s.address) })
+  if (s.host === "lan" || s.host === "all") list.push({ label: "Local network", url: at(lanAddress()) })
+  else if (s.host !== "localhost") list.push({ label: "Address", url: at(s.host) })
+  if (s.host === "all" || s.host === "localhost" || LOOPBACK.has(s.host)) list.push({ label: "This computer", url: at("127.0.0.1") })
+  return list
 }
 
-/** The link as a QR code in text (qrencode's half blocks), when qrencode is installed. */
-export function phoneQr() {
+/** The address other devices open (the public one when set, else the local network's). */
+const mainUrl = () => serverUrls()[0]?.url ?? `http://127.0.0.1:${serverPort ?? remoteSettings().port}/`
+
+function qrText(text) {
   const qrencode = findBinary("qrencode")
   if (!qrencode) return undefined
   try {
-    return execFileSync(qrencode, ["-t", "UTF8", "-m", "1", phoneLink()], { encoding: "utf8" })
+    return execFileSync(qrencode, ["-t", "UTF8", "-m", "1", text], { encoding: "utf8" })
   } catch {
     return undefined
   }
 }
 
-/** A self-signed certificate for https (made once with openssl). */
+/** The pairing code (a new one with `renew`), the link that carries it and that link as a QR code in text. */
+export function remotePairing(renew = false) {
+  const { code, expires } = auth.pairingCode(renew)
+  // The code is the one secret allowed in a link: short-lived, single use, and after "#" (never sent to a server).
+  const url = `${mainUrl()}#pair=${code}`
+  return { code, expires, url, qr: qrText(url) }
+}
+
+/** "users" / "single": the page with the login filled in (the single account's, or the given user's). */
+export function remoteLoginQr(user) {
+  const name = user ?? (auth.authMode() === "single" ? auth.singleAccount()?.user : undefined)
+  const url = `${mainUrl()}${name ? `#user=${encodeURIComponent(name)}` : ""}`
+  return { url, qr: qrText(url) }
+}
+
+/** A self-signed certificate for https (made once with openssl, shared by every window). */
 function selfSigned() {
   const cert = path.join(stateDir, "phone-cert.pem")
   const key = path.join(stateDir, "phone-key.pem")
@@ -107,8 +168,29 @@ function selfSigned() {
     const openssl = findBinary("openssl")
     if (!openssl) throw new Error("openssl is needed for a self-signed certificate")
     mkdirSync(stateDir, { recursive: true })
-    const host = phoneSettings().address || lanAddress()
-    execFileSync(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj", "/CN=Agent Code", "-addext", `subjectAltName=IP:${/^[\d.]+$/.test(host) ? host : "127.0.0.1"}`, "-keyout", key, "-out", cert], { stdio: "ignore" })
+    // Two windows starting together must not write two halves of different certificates.
+    const lock = path.join(stateDir, "phone-cert.lock")
+    let held = false
+    try {
+      mkdirSync(lock)
+      held = true
+    } catch {}
+    if (held) {
+      try {
+        const names = new Set(["IP:127.0.0.1", "DNS:localhost"])
+        for (const host of [remoteSettings().address, lanAddress()]) if (host) names.add(/^[\d.]+$|:/.test(host) ? `IP:${host}` : `DNS:${host}`)
+        const tmpCert = `${cert}.${process.pid}`
+        const tmpKey = `${key}.${process.pid}`
+        execFileSync(openssl, ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650", "-subj", "/CN=Agent Code", "-addext", `subjectAltName=${[...names].join(",")}`, "-keyout", tmpKey, "-out", tmpCert], { stdio: "ignore" })
+        renameSync(tmpKey, key)
+        renameSync(tmpCert, cert)
+      } finally {
+        rmdirSync(lock)
+      }
+    } else {
+      // Another window is making it: wait for it.
+      for (let i = 0; i < 100 && !(existsSync(cert) && existsSync(key)); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+    }
   }
   return { cert: readFileSync(cert), key: readFileSync(key) }
 }
@@ -191,55 +273,262 @@ function allowedFiles(session) {
 // ---------------------------------------------------------------------------
 
 let server
-let clients = new Set()
+let serverPort
+let serverError
+let fingerprint = null
+// Bound to this computer only: then the Host header must name this computer too (see handle()).
+let serverLoopback = false
+// Open event streams (SSE), of the Remote server and of acode-web's local server alike.
+let streams = new Set()
 let signatureTimer
 const signatures = new Map()
-const failures = new Map()
 
-export function phoneServerState() {
-  return { running: !!server, clients: clients.size }
+// -- Who is connected (shown in the window: device, user, address, since when, last input) -------------------------
+
+const remoteClients = new Map()
+const listeners = new Set()
+const [state, setState] = createSignal({ running: false, port: undefined, urls: [], clients: [], error: undefined, tls: null, screen: undefined })
+
+/** The Remote server as the window shows it: { running, port, urls: [{label, url}], clients: [{id, name, user, ip, since, lastInput}], error, tls, screen }. */
+export const remoteState = state
+
+const clientView = (client) => ({ id: client.id, name: client.name, user: client.user, ip: client.ip, since: client.since, lastInput: client.lastInput })
+
+function publish() {
+  setState({
+    running: !!server,
+    port: serverPort,
+    urls: server ? serverUrls() : [],
+    clients: [...remoteClients.values()].map(clientView),
+    error: serverError,
+    tls: server ? fingerprint : null,
+    screen: source?.kind,
+  })
 }
+
+/** The app hears connects, disconnects, input from a device and failed sign-ins: fn({ type, client }). Returns an unsubscribe. */
+export function onRemoteEvent(fn) {
+  listeners.add(fn)
+  return () => listeners.delete(fn)
+}
+
+function emit(type, client) {
+  for (const fn of listeners)
+    try {
+      fn({ type, client: clientView(client) })
+    } catch (error) {
+      log("remote event listener", error)
+    }
+}
+
+/** A request from a signed-in device: it is (still) connected. */
+function seen(device, ip) {
+  const now = Date.now()
+  let client = remoteClients.get(device.id)
+  if (!client) {
+    client = { id: device.id, name: device.name, user: device.user, ip, since: now, lastInput: undefined, lastSeen: now, streams: 0, announced: 0, logged: 0 }
+    remoteClients.set(device.id, client)
+    log("remote: connected", JSON.stringify(device.name), device.user, ip)
+    emit("connect", client)
+    clientsChanged()
+  }
+  client.ip = ip
+  client.lastSeen = now
+  return client
+}
+
+function dropClient(client, why = "") {
+  if (!remoteClients.delete(client.id)) return
+  clearTimeout(client.trailing)
+  log("remote: disconnected", JSON.stringify(client.name), client.user, client.ip, why)
+  emit("disconnect", client)
+  clientsChanged()
+}
+
+function clientsChanged() {
+  publish()
+  broadcast("clients", { count: remoteClients.size })
+}
+
+/** A device typed, clicked or sent something: the window marks it (the notice at most once a second per device). */
+function touchInput(client) {
+  if (!client) return
+  const now = Date.now()
+  client.lastInput = now
+  if (now - client.logged > 60_000) {
+    client.logged = now
+    log("remote: input from", JSON.stringify(client.name), client.user, client.ip)
+  }
+  if (now - client.announced >= 1000) {
+    client.announced = now
+    emit("input", client)
+    publish()
+  } else if (!client.trailing)
+    client.trailing = setTimeout(() => {
+      client.trailing = undefined
+      publish()
+    }, 1000)
+}
+
+// Devices with no open event stream and no request for a while are gone; devices revoked in another window too.
+let sweepTimer
+function sweep() {
+  const now = Date.now()
+  for (const client of remoteClients.values()) {
+    if (!auth.deviceAlive(client.id)) {
+      kick([client.id], "This device was signed out on the server")
+      continue
+    }
+    if (!client.streams && now - client.lastSeen > 20_000) dropClient(client, "(idle)")
+  }
+}
+
+/** End a device's live connections, telling it why (revoked, taken over by a new sign-in). */
+function kick(ids, reason) {
+  const line = `event: kicked\ndata: ${JSON.stringify({ reason })}\n\n`
+  for (const stream of [...streams])
+    if (stream.device && ids.includes(stream.device)) {
+      stream.response.write(line)
+      stream.response.end()
+      streams.delete(stream)
+    }
+  for (const id of ids) {
+    const client = remoteClients.get(id)
+    if (client) dropClient(client, `(${reason})`)
+  }
+  for (const viewer of desktop.viewers) if (viewer.device && ids.includes(viewer.device)) viewer.close(1008)
+}
+auth.onKick(kick)
+
+// -- The window's screen (registered by src/index.jsx; acode-web's memory renderer registers itself) -----------------
+
+let source
+
+/**
+ * The screen remote devices see and type into: { kind: "terminal"|"headless", capture(), input(buffer), resize?(cols, rows) }.
+ * capture() → { cols, rows, cursor: [x, y], lines: [{ spans: [{ text, fg, bg, attributes }] }] }. The last call wins.
+ */
+export function setRemoteScreen(next) {
+  source = next && typeof next.capture === "function" ? next : undefined
+  frameText = ""
+  // Devices may be watching already (a window registers its screen after the server started).
+  clearInterval(screenTimer)
+  screenTimer = undefined
+  watchScreen()
+  publish()
+}
+
+const rgb = (color) => {
+  if (!color) return ""
+  const [r, g, b, a] = typeof color.toInts === "function" ? color.toInts() : color
+  return a === 0 ? "" : ((r << 16) | (g << 8) | b).toString(16).padStart(6, "0")
+}
+
+let frameText = ""
+let frameId = 0
+/** The screen now, as plain JSON (a new id whenever it changed). */
+function captureFrame() {
+  if (!source) return undefined
+  const frame = source.capture()
+  const lines = frame.lines.map((line) => (line.spans ?? line).map((span) => (Array.isArray(span) ? span : [span.text, rgb(span.fg), rgb(span.bg), span.attributes ?? 0])))
+  const text = JSON.stringify(lines)
+  if (text !== frameText) {
+    frameText = text
+    frameId++
+  }
+  return { id: frameId, cols: frame.cols, rows: frame.rows, cursor: frame.cursor, cursorVisible: frame.cursorVisible !== false, lines }
+}
+
+// While a device watches the screen: "screen" events when it changed, at most 25 a second.
+let screenTimer
+function watchScreen() {
+  const watching = [...streams].some((stream) => stream.screen)
+  if (!watching || !source) {
+    clearInterval(screenTimer)
+    screenTimer = undefined
+    return
+  }
+  if (screenTimer) return
+  let last = frameId
+  screenTimer = setInterval(() => {
+    try {
+      const frame = captureFrame()
+      if (frame && frame.id !== last) {
+        last = frame.id
+        const line = `event: screen\ndata: ${JSON.stringify({ id: frame.id })}\n\n`
+        for (const stream of streams) if (stream.screen) stream.response.write(line)
+      }
+    } catch (error) {
+      log("remote screen", error)
+      clearInterval(screenTimer)
+      screenTimer = undefined
+    }
+  }, 40)
+}
+
+// The web page's terminal view sends named keys and mouse clicks; a terminal window takes them as the bytes a
+// terminal would send (acode-web's memory renderer has its own mock input for them).
+const CSI_KEYS = { ARROW_UP: "A", ARROW_DOWN: "B", ARROW_RIGHT: "C", ARROW_LEFT: "D", HOME: "H", END: "F" }
+const TILDE_KEYS = { DELETE: 3, INSERT: 2, F5: 15, F6: 17, F7: 18, F8: 19, F9: 20, F10: 21, F11: 23, F12: 24 }
+const SS3_KEYS = { F1: "P", F2: "Q", F3: "R", F4: "S" }
+function keyBytes(body) {
+  if (typeof body.text === "string" && body.text) {
+    const text = body.text.replace(/\r?\n/g, "\r")
+    // More than one character is a paste.
+    return [...body.text].length > 1 ? `\x1b[200~${body.text}\x1b[201~` : text
+  }
+  const key = String(body.key ?? "")
+  const mod = 1 + (body.shift ? 1 : 0) + (body.alt ? 2 : 0) + (body.ctrl ? 4 : 0)
+  const alt = body.alt ? "\x1b" : ""
+  if (key === "RETURN") return `${alt}\r`
+  if (key === "BACKSPACE") return `${alt}${body.ctrl ? "\x08" : "\x7f"}`
+  if (key === "TAB") return body.shift ? "\x1b[Z" : `${alt}\t`
+  if (key === "ESCAPE") return "\x1b"
+  if (CSI_KEYS[key]) return mod > 1 ? `\x1b[1;${mod}${CSI_KEYS[key]}` : `\x1b[${CSI_KEYS[key]}`
+  if (TILDE_KEYS[key]) return mod > 1 ? `\x1b[${TILDE_KEYS[key]};${mod}~` : `\x1b[${TILDE_KEYS[key]}~`
+  if (SS3_KEYS[key]) return mod > 1 ? `\x1b[1;${mod}${SS3_KEYS[key]}` : `\x1bO${SS3_KEYS[key]}`
+  if (key.startsWith("\x1b")) return key
+  if ([...key].length === 1) {
+    if (body.ctrl && /^[a-z@[\\\]^_ ]$/i.test(key)) return `${alt}${String.fromCharCode(key === " " ? 0 : key.toUpperCase().charCodeAt(0) & 0x1f)}`
+    return `${alt}${key}`
+  }
+  return ""
+}
+function mouseBytes(body, x, y) {
+  const button = Number(body.button) || 0
+  if (body.type === "scroll") return `\x1b[<${body.direction === "up" ? 64 : 65};${x + 1};${y + 1}M`
+  if (body.type === "move") return `\x1b[<35;${x + 1};${y + 1}M`
+  if (body.type === "drag") return `\x1b[<${32 + button};${x + 1};${y + 1}M`
+  return `\x1b[<${button};${x + 1};${y + 1}${body.type === "up" ? "m" : "M"}`
+}
+function inject(bytes) {
+  if (!bytes || !source?.input) return false
+  source.input(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, "utf8"))
+  return true
+}
+
+// -- HTTP -----------------------------------------------------------------------------------------------------------
 
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".png": "image/png", ".json": "application/json" }
 const FILE_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8", ".json": "application/json" }
-
-// Wrong tokens per address: 20 within 10 minutes block it for the rest of those 10 minutes.
-function failed(ip) {
-  const now = Date.now()
-  const entry = failures.get(ip)
-  failures.set(ip, entry && now - entry.since < 10 * 60_000 ? { count: entry.count + 1, since: entry.since } : { count: 1, since: now })
-}
-function blocked(ip) {
-  const entry = failures.get(ip)
-  if (!entry) return false
-  if (Date.now() - entry.since > 10 * 60_000) {
-    failures.delete(ip)
-    return false
-  }
-  return entry.count > 20
-}
-
-function authorized(request, url) {
-  const token = phoneToken()
-  const given = (request.headers.authorization ?? "").replace(/^Bearer\s+/i, "") || url.searchParams.get("t") || ""
-  const a = Buffer.from(given)
-  const b = Buffer.from(token)
-  return a.length === b.length && timingSafeEqual(a, b)
-}
+const KB = 1024
+const MB = 1024 * 1024
 
 function json(response, status, body) {
   response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" })
   response.end(JSON.stringify(body))
 }
 
-function readBody(request, limit = 60 * 1024 * 1024) {
+function readBody(request, limit = 60 * MB) {
   return new Promise((resolve, reject) => {
     let size = 0
     const chunks = []
     request.on("data", (chunk) => {
       size += chunk.length
       if (size > limit) {
-        reject(new Error("too large"))
+        const error = new Error("too large")
+        error.status = 413
+        reject(error)
         request.destroy()
       } else chunks.push(chunk)
     })
@@ -247,6 +536,7 @@ function readBody(request, limit = 60 * 1024 * 1024) {
       try {
         resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {})
       } catch (error) {
+        error.status = 400
         reject(error)
       }
     })
@@ -272,21 +562,21 @@ async function saveUploads(list) {
   return out
 }
 
-async function handleApi(request, response, url) {
+async function handleApi(request, response, url, who) {
   const parts = url.pathname.split("/").filter(Boolean) // api, …
   if (request.method === "GET" && parts[1] === "state")
     return json(response, 200, {
       host: os.hostname(),
       version: acodeVersion(),
-      files: phoneSettings().files,
+      files: remoteSettings().files,
       tabs: tabs().map(tabSummary),
-      desktop: { available: !!DESKTOP_HELPER && phoneSettings().desktop, secure: phoneSettings().tls !== "off" },
+      desktop: { available: !!DESKTOP_HELPER && remoteSettings().desktop, secure: remoteSettings().tls !== "off" },
     })
   if (parts[1] === "desktop") {
-    if (!phoneSettings().desktop) return json(response, 403, { error: "Remote desktop is switched off on the PC (/phone)" })
+    if (!remoteSettings().desktop) return json(response, 403, { error: "Remote desktop is switched off on the PC (Remote server settings)" })
     return desktopApi(request, response, url, parts)
   }
-  if (request.method === "GET" && parts[1] === "events") return events(request, response)
+  if (request.method === "GET" && parts[1] === "events") return events(request, response, who, false)
   if (parts[1] === "tabs" && parts[2]) {
     const session = findSession(parts[2])
     if (!session) return json(response, 404, { error: "no such tab" })
@@ -331,7 +621,7 @@ async function handleApi(request, response, url) {
     return json(response, 200, { key: session.key })
   }
   if (request.method === "GET" && parts[1] === "file") {
-    if (!phoneSettings().files) return json(response, 403, { error: "file downloads are off in Agent Code (/phone)" })
+    if (!remoteSettings().files) return json(response, 403, { error: "file downloads are off in Agent Code (Remote server settings)" })
     const session = findSession(url.searchParams.get("tab") ?? "")
     const file = path.resolve(url.searchParams.get("path") ?? "")
     if (!session || !allowedFiles(session).has(file) || !existsSync(file) || !statSync(file).isFile()) return json(response, 404, { error: "not a file of this chat" })
@@ -345,27 +635,46 @@ async function handleApi(request, response, url) {
   return json(response, 404, { error: "unknown" })
 }
 
-/** Server-sent events: "tabs" when the tab list changes, "tab" with a key when that chat changed. */
-function events(request, response) {
-  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" })
+/**
+ * Server-sent events: "tabs" when the tab list changes, "tab" with a key when that chat changed, "dialog", "clients"
+ * {count}, "kicked" {reason}, "bye"; with `screen` also "screen" {id} when the window's screen changed.
+ */
+function events(request, response, who, screen) {
+  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive", "x-accel-buffering": "no" })
   response.write("retry: 3000\n\n")
-  const client = { response }
-  clients.add(client)
+  const stream = { response, device: who.device?.id, local: who.local, remote: who.mode === "remote", screen }
+  streams.add(stream)
+  const client = who.client
+  if (client) client.streams++
+  // A comment now and then keeps proxies from closing a quiet stream and finds dead ones.
+  const ping = setInterval(() => response.write(":\n\n"), 25_000)
   request.on("close", () => {
-    clients.delete(client)
-    if (!clients.size) {
+    clearInterval(ping)
+    streams.delete(stream)
+    if (client) {
+      client.streams = Math.max(0, client.streams - 1)
+      client.lastSeen = Date.now()
+      // Gone (or reloading): it isn't typing any more; it is dropped after a short grace if it doesn't come back.
+      if (!client.streams && client.lastInput) {
+        client.lastInput = undefined
+        publish()
+      }
+    }
+    if (!streams.size) {
       clearInterval(signatureTimer)
       signatureTimer = undefined
     }
+    watchScreen()
   })
-  // Cheap change detection: a signature per tab, compared a few times a second while a phone listens.
+  // Cheap change detection: a signature per tab, compared a few times a second while a page listens.
   if (!signatureTimer) signatureTimer = setInterval(checkChanges, 600)
+  watchScreen()
   return undefined
 }
 
 function broadcast(event, data) {
   const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
-  for (const client of clients) client.response.write(line)
+  for (const stream of streams) stream.response.write(line)
 }
 
 function checkChanges() {
@@ -394,81 +703,349 @@ function checkChanges() {
   }
 }
 
-async function handle(request, response) {
-  const url = new URL(request.url ?? "/", "http://acode")
-  try {
-    if (url.pathname.startsWith("/api/")) {
-      const ip = request.socket.remoteAddress ?? ""
-      if (blocked(ip)) return json(response, 429, { error: "too many wrong tokens: wait 10 minutes" })
-      if (!authorized(request, url)) {
-        failed(ip)
-        return json(response, 401, { error: "pair this phone again (the token is wrong or was renewed)" })
-      }
-      failures.delete(ip)
-      return await handleApi(request, response, url)
+const tokenOf = (request, url) => (request.headers.authorization ?? "").replace(/^Bearer\s+/i, "") || url.searchParams.get("t") || ""
+
+/** GET /api/remote/info: what a client shows before signing in (no secrets). */
+function remoteInfo() {
+  const folder = process.cwd()
+  const home = os.homedir()
+  return {
+    app: "agent-code",
+    version: acodeVersion(),
+    name: os.hostname(),
+    window: process.env.ACODE_BOX_DIR ? "box" : "acode",
+    folder: folder === home || folder.startsWith(`${home}${path.sep}`) ? `~${folder.slice(home.length)}` : folder,
+    auth: auth.authMode(),
+    tls: fingerprint,
+    screen: source?.kind ?? (webServer ? "headless" : "terminal"),
+  }
+}
+
+async function remoteApi(request, response, url, parts, who, token) {
+  const what = parts[2]
+  if (request.method === "GET" && what === "screen") {
+    const frame = captureFrame()
+    if (!frame) return json(response, 503, { error: "this window's screen is not available" })
+    return json(response, 200, Number(url.searchParams.get("have")) === frame.id ? { id: frame.id, same: true } : frame)
+  }
+  if (request.method === "GET" && what === "events") return events(request, response, who, url.searchParams.get("screen") !== "0")
+  if (request.method === "GET" && what === "me") return json(response, 200, { user: who.device?.user, device: who.device?.name, local: !!who.local })
+  if (request.method !== "POST") return json(response, 404, { error: "unknown" })
+  if (what === "logout") {
+    if (who.device) auth.logout(token)
+    return json(response, 200, { ok: true })
+  }
+  if (what === "input") {
+    const body = await readBody(request, 2 * MB)
+    const bytes = Buffer.from(String(body.data ?? ""), "base64")
+    if (!source?.input) return json(response, 503, { error: "this window takes no input" })
+    if (bytes.length) {
+      touchInput(who.client)
+      inject(bytes)
     }
-    // The phone app itself: static files, no secrets in them.
-    const name = url.pathname === "/" ? "index.html" : path.normalize(url.pathname).replace(/^[/\\]+/, "")
-    const file = path.join(appDir, name)
-    if (!file.startsWith(appDir) || !existsSync(file) || !statSync(file).isFile()) {
+    return json(response, 200, { ok: true })
+  }
+  if (what === "resize") {
+    const body = await readBody(request, 4 * KB)
+    const now = captureFrame()
+    // Only a headless window follows the device's size; a terminal window keeps its own.
+    if (source?.kind === "headless" && source.resize) {
+      const cols = Math.max(40, Math.min(400, Number(body.cols) | 0))
+      const rows = Math.max(12, Math.min(150, Number(body.rows) | 0))
+      source.resize(cols, rows)
+      return json(response, 200, { resized: true, cols, rows })
+    }
+    return json(response, 200, { resized: false, cols: now?.cols, rows: now?.rows })
+  }
+  return json(response, 404, { error: "unknown" })
+}
+
+// POSTs that are a device doing something in the window (the window marks the device's last input).
+const INPUT_WEB = new Set(["key", "mouse", "command", "dialog", "new", "open", "close", "model", "effort", "agent", "restart", "setting", "user", "box", "quit"])
+const isInput = (parts) => parts[1] === "tabs" || parts[1] === "new" || (parts[1] === "web" && INPUT_WEB.has(parts[2]))
+
+// Security headers on everything: no framing, no type guessing, no referrer (the address may carry a pairing code).
+const SECURITY_HEADERS = { "x-content-type-options": "nosniff", "x-frame-options": "DENY", "referrer-policy": "no-referrer", "content-security-policy": "frame-ancestors 'none'" }
+
+const localHostHeader = (request) => {
+  const host = String(request.headers.host ?? "").replace(/:\d+$/, "").toLowerCase()
+  return !host || ["127.0.0.1", "localhost", "[::1]"].includes(host)
+}
+
+/** One handler for both servers: mode "remote" (the Remote server) or "web" (acode-web's own, on 127.0.0.1). */
+async function handle(request, response, mode) {
+  const url = new URL(request.url ?? "/", "http://acode")
+  const ip = request.socket.remoteAddress ?? ""
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) response.setHeader(name, value)
+  // DNS rebinding: a page on another site whose name points at 127.0.0.1 would send its own Host. Only for servers
+  // on this computer alone; a server for the network is reached by whatever name or address the devices use.
+  if ((mode === "web" || serverLoopback) && !localHostHeader(request)) {
+    response.writeHead(403)
+    return response.end()
+  }
+  try {
+    // The phone app lives under /phone/ and asks for "api/…" relative to it.
+    if (url.pathname.startsWith("/phone/api/")) url.pathname = url.pathname.slice("/phone".length)
+    if (url.pathname.startsWith("/api/")) return await route(request, response, url, mode, ip)
+    if (url.pathname === "/phone") {
+      response.writeHead(301, { location: "/phone/" })
+      return response.end()
+    }
+    // The web app (or the phone app): static files, no secrets in them.
+    const phone = url.pathname.startsWith("/phone/")
+    const root = phone ? appDir : webDir
+    const rest = phone ? url.pathname.slice("/phone".length) : url.pathname
+    const name = rest === "/" ? "index.html" : path.normalize(decodeURIComponent(rest)).replace(/^[/\\]+/, "")
+    const file = path.join(root, name)
+    if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile() || name === "launch.mjs") {
       response.writeHead(404)
       return response.end()
     }
     response.writeHead(200, { "content-type": MIME[path.extname(file)] ?? "application/octet-stream", "cache-control": "no-cache" })
     createReadStream(file).on("error", () => response.destroy()).pipe(response)
   } catch (error) {
-    log("phone server error", error)
+    if (error?.status) return void (!response.headersSent && json(response, error.status, { error: error.status === 413 ? "too large" : "bad request" }))
+    log(`${mode} server error`, error)
     if (!response.headersSent) json(response, 500, { error: String(error?.message ?? error) })
   }
 }
 
-/** Start (or restart) the server with the current settings; resolves to its link, or rejects. */
-export function startPhoneServer() {
-  stopPhoneServer()
-  listenToSessions()
-  const s = phoneSettings()
-  phoneToken()
-  const tls = s.tls === "self-signed" ? selfSigned() : typeof s.tls === "object" && s.tls.cert ? { cert: readFileSync(s.tls.cert), key: readFileSync(s.tls.key) } : undefined
-  server = tls ? https.createServer(tls, handle) : http.createServer(handle)
-  server.on("upgrade", upgrade)
-  return new Promise((resolve, reject) => {
-    server.once("error", (error) => {
-      log("phone server failed", error)
-      server = undefined
-      reject(error)
-    })
-    server.listen(s.port, bindHost(s.host), () => {
-      log("phone server", phoneLink().replace(/#t=.*/, ""))
-      resolve(phoneLink())
-    })
-  })
+async function route(request, response, url, mode, ip) {
+  const parts = url.pathname.split("/").filter(Boolean)
+  // Before signing in: what the server is, and the sign-in itself.
+  if (parts[1] === "remote" && parts[2] === "info" && request.method === "GET") return json(response, 200, remoteInfo())
+  if (parts[1] === "remote" && parts[2] === "login" && request.method === "POST") {
+    const body = await readBody(request, 16 * KB)
+    const result = await auth.login(body, ip)
+    if (result.status === 401) {
+      const client = { id: undefined, name: String(body?.device ?? "").slice(0, 60), user: String(body?.user ?? "").slice(0, 60), ip, since: Date.now() }
+      log("remote: failed sign-in", body?.mode, JSON.stringify(client.user), ip)
+      emit("login-failed", client)
+    } else if (result.status === 200) log("remote: signed in", JSON.stringify(result.device.name), result.device.user, ip)
+    if (result.status === 429) response.setHeader("retry-after", String(result.body.retryAfter))
+    return json(response, result.status, result.body)
+  }
+  if (mode === "web" && url.pathname === "/api/web/claim" && request.method === "POST") {
+    // The address the browser opens carries a one-time code (visible to other users in the process list), never
+    // the key: the first page that shows it gets the key, and the code is spent.
+    const body = await readBody(request, 4 * KB)
+    if (!webCode || !auth.safeEqual(String(body.code ?? ""), webCode)) return json(response, 403, { error: "this link was used already: start acode-web again" })
+    webCode = undefined
+    return json(response, 200, { token: webToken })
+  }
+  // Everything else needs a token: a signed-in device's, or (acode-web's own server) the launcher's.
+  const wait = auth.blockedFor(ip, "token")
+  if (wait) {
+    response.setHeader("retry-after", String(wait))
+    return json(response, 429, { error: "too many wrong tokens: wait a few minutes", retryAfter: wait })
+  }
+  const token = tokenOf(request, url)
+  const who = { mode }
+  if (mode === "web" && webToken && auth.safeEqual(token, webToken)) who.local = true
+  else {
+    const device = auth.checkToken(token)
+    if (device) {
+      who.device = device
+      who.client = seen(device, ip)
+    }
+  }
+  if (!who.local && !who.device) {
+    auth.failed(ip, "token")
+    const reason = auth.revokedReason(token)
+    return json(response, 401, { error: reason ?? "sign in again (this device's key is wrong or was revoked)", kicked: reason })
+  }
+  auth.clearFailures(ip, "token")
+  if (parts[1] === "remote") return remoteApi(request, response, url, parts, who, token)
+  if (request.method === "POST" && isInput(parts)) touchInput(who.client)
+  if (parts[1] === "web") return await webApi(request, response, url, parts, who)
+  return await handleApi(request, response, url, who)
 }
 
-export function stopPhoneServer() {
+const listen = (made, port, host) =>
+  new Promise((resolve, reject) => {
+    made.once("error", reject)
+    made.listen(port, host, () => {
+      made.off("error", reject)
+      resolve()
+    })
+  })
+
+/** Start (or restart) the Remote server with the current settings: the first free port from the configured one. */
+export async function startRemoteServer() {
+  stopRemoteServer(false)
+  listenToSessions()
+  watchDialogs()
+  const s = remoteSettings()
+  serverError = undefined
+  let tls
+  try {
+    tls = s.tls === "off" ? undefined : typeof s.tls === "object" && s.tls?.cert ? { cert: readFileSync(s.tls.cert), key: readFileSync(s.tls.key) } : selfSigned()
+    fingerprint = tls ? new X509Certificate(tls.cert).fingerprint256 : null
+  } catch (error) {
+    serverError = `HTTPS: ${String(error?.message ?? error)}`
+    publish()
+    throw error
+  }
+  const host = bindHost(s.host)
+  serverLoopback = LOOPBACK.has(host)
+  for (let port = s.port; port < s.port + PORT_TRIES && port < 65536; port++) {
+    const made = tls ? https.createServer(tls, (request, response) => void handle(request, response, "remote")) : http.createServer((request, response) => void handle(request, response, "remote"))
+    // Slow clients can't hold connections open forever (event streams are responses, not affected).
+    made.headersTimeout = 20_000
+    made.requestTimeout = 10 * 60_000
+    try {
+      await listen(made, port, host)
+      server = made
+      serverPort = port
+      break
+    } catch (error) {
+      if (error?.code === "EADDRINUSE") continue
+      serverError = String(error?.message ?? error)
+      log("remote server failed", error)
+      publish()
+      throw error
+    }
+  }
+  if (!server) {
+    serverError = `no free port from ${s.port} to ${s.port + PORT_TRIES - 1}`
+    publish()
+    throw new Error(serverError)
+  }
+  server.on("upgrade", upgrade)
+  server.on("error", (error) => log("remote server", error))
+  server.on("tlsClientError", () => {})
+  clearInterval(sweepTimer)
+  sweepTimer = setInterval(sweep, 5000)
+  sweepTimer.unref?.()
+  publish()
+  keepPairingFile()
+  clearInterval(pairingTimer)
+  pairingTimer = setInterval(keepPairingFile, 5000)
+  pairingTimer.unref?.()
+  log("remote server", serverUrls().map((item) => item.url).join(" "), fingerprint ? `tls ${fingerprint}` : "no tls", `auth ${auth.authMode()}`)
+  return state()
+}
+
+/** Stop the Remote server: devices hear "bye" (acode-web's own server and its page keep running). */
+// A pairing code for windowless servers (background mode): every running server keeps a valid, unused code in
+// <state>/remote-pairing/<pid>.json (readable by this user only); `acode --pair` prints it. A used or expired code is
+// replaced at once.
+const pairingDir = path.join(stateDir, "remote-pairing")
+const pairingFile = path.join(pairingDir, `${process.pid}.json`)
+let pairingTimer
+let pairingWritten = ""
+function keepPairingFile() {
+  if (!server || auth.authMode() !== "code") return dropPairingFile()
+  const { code, expires } = auth.pairingCode(false)
+  const body = JSON.stringify({ pid: process.pid, port: serverPort, urls: serverUrls().map((item) => item.url), code, expires, folder: process.cwd() })
+  if (body === pairingWritten) return
+  try {
+    mkdirSync(pairingDir, { recursive: true, mode: 0o700 })
+    writeFileSync(pairingFile, body, { mode: 0o600 })
+    pairingWritten = body
+  } catch (error) {
+    log("pairing file", error)
+  }
+}
+function dropPairingFile() {
+  pairingWritten = ""
+  rmSync(pairingFile, { force: true })
+}
+
+/** The pairing codes of this user's running servers (for `acode --pair`): [{ pid, port, urls, code, expires, folder }]. */
+export function runningPairings() {
+  let names = []
+  try {
+    names = readdirSync(pairingDir)
+  } catch {}
+  const out = []
+  for (const name of names) {
+    try {
+      const item = JSON.parse(readFileSync(path.join(pairingDir, name), "utf8"))
+      process.kill(item.pid, 0)
+      if (item.expires > Date.now()) out.push({ ...item, qr: qrText(item.urls?.[0] ? `${item.urls[0]}#pair=${item.code}` : "") })
+    } catch {}
+  }
+  return out
+}
+
+export function stopRemoteServer(quiet = false) {
+  if (!server) return
+  clearInterval(pairingTimer)
+  pairingTimer = undefined
+  dropPairingFile()
   stopDesktop(true)
-  for (const client of clients) client.response.end()
-  clients = new Set()
-  clearInterval(signatureTimer)
-  signatureTimer = undefined
-  server?.close()
+  for (const stream of [...streams])
+    if (stream.remote) {
+      stream.response.write("event: bye\ndata: {}\n\n")
+      stream.response.end()
+      streams.delete(stream)
+    }
+  for (const client of [...remoteClients.values()]) dropClient(client, "(server stopped)")
+  clearInterval(sweepTimer)
+  sweepTimer = undefined
+  watchScreen()
+  server.close()
+  server.closeAllConnections?.()
   server = undefined
+  serverPort = undefined
+  if (!quiet) log("remote server stopped")
+  publish()
 }
 
 /** On Agent Code's start: run the server when it is switched on. */
-export function autostartPhoneServer() {
-  if (!phoneSettings().enabled) return
-  startPhoneServer().catch((error) => log("phone server not started", String(error?.message ?? error)))
+export function autostartRemoteServer() {
+  if (!remoteSettings().enabled) return
+  startRemoteServer().catch((error) => log("remote server not started", String(error?.message ?? error)))
 }
 
-// A tab asking for permission or finishing is worth a quick push to the phone (hooked when a server starts, so
+// -- The old phone names (the app's /phone dialog and sidebar row use them until they move to the Remote ones) ------
+
+export function phoneSettings() {
+  return { ...remoteSettings(), token: undefined }
+}
+export function setPhoneSetting(key, value) {
+  if (key !== "token") setRemoteSetting(key, value)
+}
+/** The pairing code; `renew` signs every device out and makes a new code. */
+export function phoneToken(renew = false) {
+  if (renew) auth.revokeAll()
+  return remotePairing(renew).code
+}
+export const phoneLink = () => remotePairing().url
+export const phoneQr = () => remotePairing().qr
+export function phoneServerState() {
+  const now = state()
+  return { running: now.running, clients: now.clients.length, port: now.port }
+}
+export const startPhoneServer = () => startRemoteServer().then(() => remotePairing().url)
+export const stopPhoneServer = () => stopRemoteServer()
+export const autostartPhoneServer = () => autostartRemoteServer()
+
+// A tab asking for permission or finishing is worth a quick push to the devices (hooked when a server starts, so
 // importing this module never touches the session registry while the modules are still loading).
 let listening = false
 function listenToSessions() {
   if (listening) return
   listening = true
   onSessionEvent((event) => {
-    if (clients.size && (event.type === "attention" || event.type === "idle")) broadcast("tab", { key: event.session.key, attention: event.type === "attention" })
+    if (streams.size && (event.type === "attention" || event.type === "idle")) broadcast("tab", { key: event.session.key, attention: event.type === "attention" })
   })
+}
+
+// The page hears when a dialog opens, changes or closes.
+let watchingDialogs = false
+function watchDialogs() {
+  if (watchingDialogs) return
+  watchingDialogs = true
+  createRoot(() =>
+    createEffect(() => {
+      // Also when the top dialog is one the mirror can't read: it comes and goes without the mirror changing.
+      dialogMirror()
+      void dialogStack.top
+      broadcast("dialog", {})
+    }),
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -684,12 +1261,16 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 function upgrade(request, socket) {
   const url = new URL(request.url ?? "/", "http://acode")
   const ip = request.socket.remoteAddress ?? ""
-  if (url.pathname !== "/api/desktop/ws" || String(request.headers.upgrade ?? "").toLowerCase() !== "websocket" || !request.headers["sec-websocket-key"]) return socket.destroy()
-  if (blocked(ip) || !authorized(request, url)) {
-    failed(ip)
+  // The phone app, served under /phone/, asks for it relative to that.
+  if (!["/api/desktop/ws", "/phone/api/desktop/ws"].includes(url.pathname) || String(request.headers.upgrade ?? "").toLowerCase() !== "websocket" || !request.headers["sec-websocket-key"]) return socket.destroy()
+  if (serverLoopback && !localHostHeader(request)) return socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+  const device = auth.blockedFor(ip, "token") ? undefined : auth.checkToken(tokenOf(request, url))
+  if (!device) {
+    auth.failed(ip, "token")
     return socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n")
   }
-  if (!phoneSettings().desktop) return socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+  seen(device, ip)
+  if (!remoteSettings().desktop) return socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
   const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}${WS_GUID}`).digest("base64")
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
   socket.setNoDelay(true)
@@ -705,6 +1286,7 @@ function upgrade(request, socket) {
       }
     },
   })
+  viewer.device = device.id
   desktop.viewers.add(viewer)
   try {
     startDesktop()
@@ -898,7 +1480,7 @@ function stopWhisper() {
 const AUDIO_EXT = { "audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/wav": ".wav", "audio/mpeg": ".mp3" }
 
 async function desktopApi(request, response, url, parts) {
-  if (request.method === "GET" && parts[2] === "state") return json(response, 200, { ...desktopState(), secure: phoneSettings().tls !== "off" })
+  if (request.method === "GET" && parts[2] === "state") return json(response, 200, { ...desktopState(), secure: remoteSettings().tls !== "off" })
   if (request.method === "GET" && parts[2] === "icon") {
     const file = url.searchParams.get("path") ?? ""
     if (!desktop.icons.has(file) || !existsSync(file)) return json(response, 404, { error: "no icon" })
@@ -930,12 +1512,14 @@ async function desktopApi(request, response, url, parts) {
 // server, on 127.0.0.1 only, gives the browser app its pages (web/), the same API the phone uses, and what a desktop
 // app needs on top: the session list, models, modes and settings, users, and the program's own screen as a live
 // "terminal view" (frames out; keys and mouse in), so everything the terminal has is reachable from the browser.
+// The Remote server serves the same page and API (handle() above) to signed-in devices.
 // ---------------------------------------------------------------------------
 
 const webDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web")
 let webToken
 let webCode
 let webEnvSaved = {}
+// acode-web's memory renderer (its mock keys and mouse); undefined in a terminal window.
 let screen
 let webServer
 
@@ -1062,11 +1646,12 @@ function webUsers() {
 
 /** Tell the launcher what to do next (another user, a restart) and leave: it starts Agent Code again. */
 function webRelaunch(next) {
-  try {
-    writeFileSync(webEnvSaved.ACODE_WEB_CONTROL, JSON.stringify(next))
-  } catch (error) {
-    log("web control", error)
-  }
+  if (webEnvSaved.ACODE_WEB_CONTROL)
+    try {
+      writeFileSync(webEnvSaved.ACODE_WEB_CONTROL, JSON.stringify(next))
+    } catch (error) {
+      log("web control", error)
+    }
   setTimeout(() => (webShutdown ? void webShutdown(0) : process.kill(process.pid, "SIGTERM")), 150)
 }
 let webShutdown
@@ -1075,25 +1660,7 @@ export function setWebShutdown(fn) {
   webShutdown = fn
 }
 
-const rgb = (color) => {
-  const [r, g, b, a] = color.toInts()
-  return a === 0 ? "" : ((r << 16) | (g << 8) | b).toString(16).padStart(6, "0")
-}
-
-let frameText = ""
-let frameId = 0
-function webScreen() {
-  const frame = screen.captureSpans()
-  const lines = frame.lines.map((line) => line.spans.map((span) => [span.text, rgb(span.fg), rgb(span.bg), span.attributes]))
-  const text = JSON.stringify(lines)
-  if (text !== frameText) {
-    frameText = text
-    frameId++
-  }
-  return { id: frameId, cols: frame.cols, rows: frame.rows, cursor: frame.cursor, lines }
-}
-
-async function webApi(request, response, url, parts) {
+async function webApi(request, response, url, parts, who) {
   const { app, closeTab, focusTab, openSession, refreshSessions, active } = await import("./tabs")
   const what = parts[2]
   if (request.method === "GET") {
@@ -1144,18 +1711,23 @@ async function webApi(request, response, url, parts) {
       const session = findSession(parts[3])
       return session ? json(response, 200, webTab(session, true)) : json(response, 404, { error: "no such tab" })
     }
-    if (what === "alive") return json(response, 200, { pages: clients.size })
+    if (what === "alive") return json(response, 200, { pages: streams.size })
     // Everything the terminal's command list (ctrl+p) has, and the dialog open now (drawn by the page natively).
     if (what === "commands") return json(response, 200, { commands: webCommands() })
     if (what === "dialog") return json(response, 200, webDialog())
     if (what === "screen") {
-      const now = webScreen()
+      const now = captureFrame()
+      if (!now) return json(response, 503, { error: "this window's screen is not available" })
       return json(response, 200, Number(url.searchParams.get("have")) === now.id ? { id: now.id, same: true } : now)
     }
     return json(response, 404, { error: "unknown" })
   }
-  const body = await readBody(request)
+  const body = await readBody(request, MB)
   const session = body.key ? findSession(body.key) : undefined
+  // Restarts, other users and quitting belong to acode-web's launcher (or a headless window): a terminal window's
+  // own user would lose their window to a remote click.
+  if ((what === "user" || what === "quit") && !screen && source?.kind !== "headless") return json(response, 409, { error: "only an Agent Code without a terminal (acode-web, background) can do this" })
+  if (what === "user" && !webEnvSaved.ACODE_WEB_CONTROL) return json(response, 409, { error: "users can be switched in acode-web only" })
   switch (what) {
     case "new": {
       // A new chat's tab, on the model and mode picked in the page.
@@ -1205,20 +1777,31 @@ async function webApi(request, response, url, parts) {
       return json(response, 200, { ok: true })
     }
     case "key": {
-      if (typeof body.text === "string" && body.text) await screen.mockInput.typeText(body.text)
-      else if (body.key) screen.mockInput.pressKey(String(body.key), { ctrl: !!body.ctrl, shift: !!body.shift, meta: !!body.alt })
+      // acode-web's memory renderer has mock keys; a terminal window gets the bytes its terminal would send.
+      if (screen?.mockInput) {
+        if (typeof body.text === "string" && body.text) await screen.mockInput.typeText(body.text)
+        else if (body.key) screen.mockInput.pressKey(String(body.key), { ctrl: !!body.ctrl, shift: !!body.shift, meta: !!body.alt })
+      } else if (!inject(keyBytes(body))) return json(response, 503, { error: "this window takes no input" })
       return json(response, 200, { ok: true })
     }
     case "mouse": {
       const x = Math.max(0, Number(body.x) | 0)
       const y = Math.max(0, Number(body.y) | 0)
-      if (body.type === "scroll") await screen.mockMouse.scroll(x, y, body.direction === "up" ? "up" : "down")
-      else await screen.mockMouse.emitMouseEvent(["down", "up", "move", "drag"].includes(body.type) ? body.type : "move", x, y, Number(body.button) || 0)
+      if (screen?.mockMouse) {
+        if (body.type === "scroll") await screen.mockMouse.scroll(x, y, body.direction === "up" ? "up" : "down")
+        else await screen.mockMouse.emitMouseEvent(["down", "up", "move", "drag"].includes(body.type) ? body.type : "move", x, y, Number(body.button) || 0)
+      } else if (!inject(mouseBytes(body, x, y))) return json(response, 503, { error: "this window takes no input" })
       return json(response, 200, { ok: true })
     }
-    case "resize":
-      screen.resize(Math.max(60, Math.min(400, Number(body.cols) | 0)), Math.max(20, Math.min(150, Number(body.rows) | 0)))
-      return json(response, 200, { ok: true })
+    case "resize": {
+      // A terminal window keeps its own size.
+      const cols = Math.max(60, Math.min(400, Number(body.cols) | 0))
+      const rows = Math.max(20, Math.min(150, Number(body.rows) | 0))
+      if (source?.kind === "headless" && source.resize) source.resize(cols, rows)
+      else if (screen) screen.resize(cols, rows)
+      else return json(response, 200, { ok: true, resized: false })
+      return json(response, 200, { ok: true, resized: true })
+    }
     case "user": {
       const name = String(body.name ?? "").trim().replace(/[^\p{L}\p{N} _.-]/gu, "").replace(/^[. ]+|[. ]+$/g, "").slice(0, 40)
       if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(name)) return json(response, 400, { error: "that name is reserved" })
@@ -1270,6 +1853,8 @@ async function webApi(request, response, url, parts) {
       return json(response, 409, { error: "that dialog is not open any more" })
     }
     case "openurl": {
+      // A link opens on this computer's screen: only for the page on this computer (a device opens links itself).
+      if (!who?.local) return json(response, 403, { error: "open the link on this device" })
       const target = String(body.url ?? "")
       if (!/^https?:\/\//i.test(target)) return json(response, 400, { error: "only web links" })
       const [command, list] = openCommand(target)
@@ -1283,61 +1868,21 @@ async function webApi(request, response, url, parts) {
   return json(response, 404, { error: "unknown" })
 }
 
-async function handleWeb(request, response) {
-  const url = new URL(request.url ?? "/", "http://acode")
-  // DNS rebinding: a page on another site whose name points at 127.0.0.1 would send its own Host.
-  const host = String(request.headers.host ?? "").replace(/:\d+$/, "")
-  if (host && !["127.0.0.1", "localhost", "[::1]"].includes(host)) {
-    response.writeHead(403)
-    return response.end()
-  }
-  try {
-    if (url.pathname === "/api/web/claim" && request.method === "POST") {
-      // The address the browser opens carries a one-time code (visible to other users in the process list), never
-      // the key: the first page that shows it gets the key, and the code is spent.
-      const body = await readBody(request)
-      if (!webCode || String(body.code ?? "") !== webCode) return json(response, 403, { error: "this link was used already: start acode-web again" })
-      webCode = undefined
-      return json(response, 200, { token: webToken })
-    }
-    if (url.pathname.startsWith("/api/")) {
-      const given = (request.headers.authorization ?? "").replace(/^Bearer\s+/i, "") || url.searchParams.get("t") || ""
-      const a = Buffer.from(given)
-      const b = Buffer.from(webToken)
-      if (a.length !== b.length || !timingSafeEqual(a, b)) return json(response, 401, { error: "wrong token" })
-      const parts = url.pathname.split("/").filter(Boolean)
-      if (parts[1] === "web") return await webApi(request, response, url, parts)
-      return await handleApi(request, response, url)
-    }
-    const name = url.pathname === "/" ? "index.html" : path.normalize(url.pathname).replace(/^[/\\]+/, "")
-    const file = path.join(webDir, name)
-    if (!file.startsWith(webDir) || !existsSync(file) || !statSync(file).isFile()) {
-      response.writeHead(404)
-      return response.end()
-    }
-    response.writeHead(200, { "content-type": MIME[path.extname(file)] ?? "application/octet-stream", "cache-control": "no-cache" })
-    createReadStream(file).on("error", () => response.destroy()).pipe(response)
-  } catch (error) {
-    log("web server error", error)
-    if (!response.headersSent) json(response, 500, { error: String(error?.message ?? error) })
-  }
-}
-
 /** Start the web app's server (headless Agent Code only): 127.0.0.1, the port and token the launcher chose. */
 export function startWebServer(memory, env = {}) {
   screen = memory
   webEnvSaved = env
   webToken = env.ACODE_WEB_TOKEN || randomBytes(18).toString("base64url")
   webCode = env.ACODE_WEB_CODE
-  // The page hears when a dialog opens, changes or closes.
-  createRoot(() =>
-    createEffect(() => {
-      // Also when the top dialog is one the mirror can't read: it comes and goes without the mirror changing.
-      dialogMirror()
-      void dialogStack.top
-      broadcast("dialog", {})
-    }),
-  )
+  // The memory renderer is this window's screen for remote devices too, unless src/index.jsx registered one already.
+  if (!source)
+    setRemoteScreen({
+      kind: "headless",
+      capture: () => memory.captureSpans(),
+      input: (bytes) => memory.renderer.stdin.emit("data", bytes),
+      resize: (cols, rows) => memory.resize(cols, rows),
+    })
+  watchDialogs()
   const port = Number(env.ACODE_WEB_PORT) || 7790
   listenToSessions()
   // Nothing draws by itself without a terminal: a few frames a second keep layout, scrolling and the view current.
@@ -1347,7 +1892,7 @@ export function startWebServer(memory, env = {}) {
     drawing = true
     memory.renderOnce().catch(() => {}).finally(() => (drawing = false))
   }, 120).unref?.()
-  webServer = http.createServer(handleWeb)
+  webServer = http.createServer((request, response) => void handle(request, response, "web"))
   return new Promise((resolve, reject) => {
     webServer.once("error", reject)
     webServer.listen(port, "127.0.0.1", () => {
