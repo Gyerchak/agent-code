@@ -26,6 +26,7 @@ import { ensureBoxTrusted } from "./box"
 import { acodeMcpServers } from "./mcp"
 import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshProviders, routerEnv, splitModel } from "./providers"
 import { acpEffort, acpModels, acpModes, harnessById, harnessInfo, harnessLaunch, harnessModelName } from "./harnesses"
+import { ensureHarnessSession, markHarnessSession } from "./harnesshome"
 import { modelVariants } from "./variants"
 import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
@@ -256,17 +257,33 @@ function attachmentsFromHistory(content       )               {
   return out
 }
 
-/** The same for opencode (ACP content blocks). */
-function attachmentAcp(attachments              )        {
+/**
+ * The same for another harness (ACP content blocks), within what it said it takes (initialize's promptCapabilities):
+ * embedded files only with `embeddedContext`, images only with `image`. Every agent takes a link to a file
+ * (`resource_link`, ACP's baseline), so a file it can't take inline goes as one and the harness reads it itself
+ * (DeepSeek Harness 0.2.2 refuses the whole prompt over an embedded resource). `left` names what could go neither way.
+ */
+function attachmentAcp(attachments              , caps = {})        {
   const blocks        = []
+  const left = []
+  const embedded = caps.embedded === true
+  const image = caps.image !== false
   for (const item of attachments) {
     const uri = item.path ? `file://${item.path}` : `attachment:${item.name}`
-    if (item.kind === "image" && item.data) blocks.push({ type: "image", mimeType: item.mime, data: item.data, uri: item.path ? uri : undefined })
-    else if (item.kind === "pdf" && item.data) blocks.push({ type: "resource", resource: { uri, mimeType: item.mime, blob: item.data } })
-    else if (item.kind === "text" && item.text !== undefined) blocks.push({ type: "resource", resource: { uri, mimeType: "text/plain", text: item.text } })
-    else blocks.push({ type: "resource_link", uri, name: item.name, mimeType: item.mime, size: item.size })
+    const link = () => (item.path ? blocks.push({ type: "resource_link", uri, name: item.name, mimeType: item.mime, size: item.size }) : left.push(item.name))
+    if (item.kind === "image" && item.data) {
+      if (image) blocks.push({ type: "image", mimeType: item.mime, data: item.data, uri: item.path ? uri : undefined })
+      else link()
+    } else if (item.kind === "pdf" && item.data) {
+      if (embedded) blocks.push({ type: "resource", resource: { uri, mimeType: item.mime, blob: item.data } })
+      else link()
+    } else if (item.kind === "text" && item.text !== undefined) {
+      if (embedded) blocks.push({ type: "resource", resource: { uri, mimeType: "text/plain", text: item.text } })
+      // Plain text, which every agent takes (a link alone is no use without tools, as in Chat mode).
+      else blocks.push({ type: "text", text: `[${item.name}${item.path ? ` — ${item.path}` : ""}]\n${item.text}\n[end of ${item.name}]` })
+    } else link()
   }
-  return blocks
+  return { blocks, left }
 }
 
 
@@ -518,16 +535,34 @@ function readBranch(cwd        ) {
 }
 
 let claudeVersion
+let versionWaiters
 function readVersion(executable                    , done                           ) {
   if (claudeVersion) return done(claudeVersion)
+  // One `claude --version` at a time: several tabs starting together wait for the same answer.
+  if (versionWaiters) return void versionWaiters.push(done)
+  versionWaiters = [done]
   execFile(executable ?? "claude", ["--version"], { timeout: 5000 }, (error, stdout) => {
-    if (error) return
-    const match = stdout.match(/(\d+\.\d+\.\d+)/)
-    if (match) {
-      claudeVersion = match[1]
-      done(match[1])
-    }
+    const waiting = versionWaiters ?? []
+    versionWaiters = undefined
+    const match = error ? null : stdout.match(/(\d+\.\d+\.\d+)/)
+    if (!match) return
+    claudeVersion = match[1]
+    for (const fn of waiting) fn(match[1])
   })
+}
+
+/**
+ * How the SDK hands MCP servers and inline settings to Claude Code. SDK 0.3.333 sends `mcpServers` over stdin by
+ * default (Claude Code 2.1.326+) and 0.3.345 can do the same for `settings` (2.1.327+, off the command line where
+ * other users of the machine could read it). An older `claude` exits at startup on either: keep it on argv.
+ * Unknown version (first start, still being read): the bundled defaults.
+ */
+function deliveryFor(executable                    ) {
+  if (!executable) return { settingsDelivery: "initialize" }
+  if (!claudeVersion) return {}
+  const [major, minor, patch] = claudeVersion.split(".").map(Number)
+  const old = major < 2 || (major === 2 && (minor < 1 || (minor === 1 && patch < 327)))
+  return old ? { mcpServersDelivery: "argv", settingsDelivery: "argv" } : { settingsDelivery: "initialize" }
 }
 
 export function errorMessage(error         ) {
@@ -641,9 +676,14 @@ function updateLimitsFromUsage(usage     ) {
     if (!limits.fiveHour && !limits.week) setLimits({ available: false, updated: Date.now() })
     return
   }
+  // SDK 0.3.335: utilization_precise is the same reading to one decimal (display only: a blocked account can read
+  // just under 100 there, so a full window keeps the whole-number reading).
   const window = (w     )                              =>
     w && typeof w.utilization === "number"
-      ? { utilization: Math.round(w.utilization * 10) / 10, resetsAt: w.resets_at ? Date.parse(w.resets_at) : undefined }
+      ? {
+          utilization: Math.round((w.utilization < 100 && typeof w.utilization_precise === "number" ? w.utilization_precise : w.utilization) * 10) / 10,
+          resetsAt: w.resets_at ? Date.parse(w.resets_at) : undefined,
+        }
       : undefined
   setLimits({
     available: true,
@@ -2205,6 +2245,16 @@ function credentialsChangedSince(time) {
   }
 }
 
+/** A harness's answer that it needs a login (Codex: "Authentication required"). */
+const HARNESS_AUTH_ERROR = /authentication required|not logged in|unauthori[sz]ed|\b401\b|invalid api key|incorrect api key/i
+
+/** What to do when a harness isn't logged in. */
+function harnessLoginHint(harness) {
+  if (harness.id === "codex")
+    return "Codex isn't logged in. Run /login → Codex (your ChatGPT account), or add an OpenAI API key with /connect. Messages you send meanwhile wait here and go out after the login."
+  return `${harness.name} isn't logged in. Run /login (or add its key with /connect). Messages you send meanwhile wait here and go out after the login.`
+}
+
 /** An error that means the Claude Code login has to be renewed. */
 const LOGIN_ERROR = /authenticat|not logged in|log ?in again|login (has )?expired|time limit and cannot be renewed|oauth token has expired|\b401\b/i
 
@@ -2642,6 +2692,17 @@ export function createSession(seed             ) {
     if (!store.version) readVersion(executable, (version) => !store.version && setStore("version", version))
     const via = harnessModel(store.model)
     if (via) return startAcp(gen, options, via.harness, via.model)
+    // deliveryFor() needs the system claude's version: the first start waits for it (at most 3 s).
+    if (executable && !claudeVersion) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 3000)
+        readVersion(executable, () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+      if (gen !== generation) return
+    }
     // Claude Code can't resume another harness's conversation: continue in a fresh Claude Code session.
     // Its session ids are UUIDs; anything else (an opencode "ses_…" id) made it exit with "Invalid session ID".
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -2733,6 +2794,7 @@ export function createSession(seed             ) {
         forkSession: options.fork,
         sessionId: options.sessionId,
         pathToClaudeCodeExecutable: executable,
+        ...deliveryFor(executable),
         canUseTool: (toolName, toolInput, opts) =>
           requestPermission(toolName, toolInput, opts).then((answer) => {
             // A subagent refused here never starts: its place under orchestrator mode's limit is free again.
@@ -2945,6 +3007,12 @@ export function createSession(seed             ) {
       })
       return
     }
+    // The conversation lives in Agent Code's own store for this harness now (harnesshome.js): one made in the
+    // harness's global store before is copied over first.
+    if (resume) {
+      await Promise.race([ensureHarnessSession(harness.id, resume), new Promise((done) => setTimeout(done, 120_000).unref?.())])
+      if (gen !== generation) return
+    }
     // Harnesses that read AGENTS.md from a home folder (DeepSeek Harness) get Agent Code's instructions there: the
     // user's working profile and switches, as Claude gets them (not the parts about Claude-only tools).
     if (harness.instructions) {
@@ -2980,7 +3048,8 @@ export function createSession(seed             ) {
     oc = { client, id: resume ?? "", harness: harness.id, caps: {} }
     const learn = (result     ) => {
       if (!result) return
-      oc.caps = { models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
+      oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
+      oc.modeValue = modeValue(result, oc.caps.modes) ?? oc.modeValue
     }
     try {
       const within = (promise, seconds, what) =>
@@ -2994,16 +3063,36 @@ export function createSession(seed             ) {
       let id = resume
       const caps = hello?.agentCapabilities ?? {}
       oc.caps.image = caps.promptCapabilities?.image !== false
+      // Embedded files only where the harness says so (ACP's default is no): else they go as links (attachmentAcp).
+      oc.caps.embedded = caps.promptCapabilities?.embeddedContext === true
       oc.caps.close = !!caps.sessionCapabilities?.close
+      // A harness that needs a login (Codex): with an OpenAI key (from /connect or the environment) it logs in with
+      // that once and the request is tried again; without one the tab waits for /login (error.auth).
+      let triedKey = false
+      const authed = async (call) => {
+        try {
+          return await call()
+        } catch (error) {
+          if (!HARNESS_AUTH_ERROR.test(errorMessage(error))) throw error
+          const method = (hello?.authMethods ?? []).find((item) => item.id === "api-key")
+          const key = launch.env.CODEX_API_KEY || launch.env.OPENAI_API_KEY || process.env.CODEX_API_KEY || process.env.OPENAI_API_KEY
+          if (!method || !key || triedKey) throw Object.assign(error, { auth: true })
+          triedKey = true
+          await within(client.request("authenticate", { methodId: method.id }), 60, "authenticate")
+          return await call()
+        }
+      }
       // DeepSeek Harness can't replay a conversation (no session/load) but can take it up again (session/resume):
       // its context comes back on its side, and the chat shown is the copy Agent Code kept.
       if (resume && !caps.loadSession && caps.sessionCapabilities?.resume) {
         try {
-          learn(await within(client.request("session/resume", { sessionId: resume, cwd: store.cwd, mcpServers }), 90, "session/resume"))
+          learn(await authed(() => within(client.request("session/resume", { sessionId: resume, cwd: store.cwd, mcpServers }), 90, "session/resume")))
           const kept = readAcpHistory(resume)
           // The kept chat, with anything typed while the harness started after it.
           if (kept && !store.messages.some((m) => m.type === "user" && !m.unsent && !m.fromChain)) setStore("messages", (list) => [...kept, ...list.filter((m) => m.unsent)])
         } catch (error) {
+          // Not logged in: the conversation is fine, the tab waits for the login.
+          if (error?.auth) throw error
           log(`${harness.id} resume error`, error)
           pushNotice(`Could not reopen the ${harness.name} conversation (${errorMessage(error)}); starting a new one.`, "warning")
           id = undefined
@@ -3016,8 +3105,13 @@ export function createSession(seed             ) {
           setStore("children", {})
         })
         try {
-          learn(await within(client.request("session/load", { sessionId: resume, cwd: store.cwd, mcpServers }), 180, "session/load"))
+          learn(await authed(() => within(client.request("session/load", { sessionId: resume, cwd: store.cwd, mcpServers }), 180, "session/load")))
         } catch (error) {
+          // Not logged in: the tab shows what it showed and waits for the login (the conversation stays this one).
+          if (error?.auth) {
+            setStore("messages", shown)
+            throw error
+          }
           log(`${harness.id} load error`, error)
           // What the tab showed stays, as the earlier part the new conversation is given (not lost).
           setStore("messages", shown.map((m) => (m.unsent ? m : { ...m, fromChain: true })))
@@ -3037,7 +3131,7 @@ export function createSession(seed             ) {
         restoreDraft(resume)
       }
       if (!id) {
-        const created = await within(client.request("session/new", { cwd: store.cwd, mcpServers }), 90, "session/new")
+        const created = await authed(() => within(client.request("session/new", { cwd: store.cwd, mcpServers }), 90, "session/new"))
         learn(created)
         id = created.sessionId
         linkSessions(previous ?? handedFrom, id)
@@ -3055,9 +3149,11 @@ export function createSession(seed             ) {
         setStore("modelId", model.slice(model.lastIndexOf("/") + 1))
         setStore("ready", true)
         setStore("booting", false)
+        setStore("authRequired", undefined)
       })
       rememberSessionModel(id, store.model)
       rememberSessionEngine(id, harness.id)
+      markHarnessSession(harness.id, id)
       if (resume === id && harness.id === "opencode") void loadOpencodeInfo()
       if (unsent.length) setTimeout(flushUnsent, 0)
     } catch (error) {
@@ -3071,7 +3167,11 @@ export function createSession(seed             ) {
       batch(() => {
         setStore("booting", false)
         setStore("ready", false)
-        setStore("fatal", `${harness.name} didn't start (${errorMessage(error)}). Send a message or /restart to try again.`)
+        if (error?.auth) {
+          // Messages sent meanwhile wait (NOT SENT · waiting for /login) and go out after the login.
+          setStore("authRequired", true)
+          setStore("fatal", harnessLoginHint(harness))
+        } else setStore("fatal", `${harness.name} didn't start (${errorMessage(error)}). Send a message or /restart to try again.`)
       })
     }
   }
@@ -3115,7 +3215,7 @@ export function createSession(seed             ) {
       modes.via === "set_mode"
         ? session.client.request("session/set_mode", { sessionId: session.id, modeId: value })
         : session.client.request("session/set_config_option", { sessionId: session.id, configId: modes.configId, value })
-    await request.catch((error) => log(`${session.harness} mode error`, error))
+    await request.then(() => (session.modeValue = value)).catch((error) => log(`${session.harness} mode error`, error))
   }
 
   /** Title and revert state of a reopened opencode conversation. */
@@ -3159,6 +3259,19 @@ export function createSession(seed             ) {
     const last = turn.parts.at(-1)
     if (last?.type === "reasoning" && last.end === undefined) last.end = replaying ? 0 : Date.now()
     if (last?.type === "text") last.done = true
+  }
+
+  /** The harness's own plan mode went on or off: the tab follows (other modes, like accepting edits, stay). */
+  function followPlan(on) {
+    if (on && store.mode !== "plan") setStore("mode", "plan")
+    else if (!on && store.mode === "plan") setStore("mode", "default")
+  }
+
+  /** The current value of the harness's plan-mode config option in a session result or update, if it has one. */
+  function modeValue(result, modes) {
+    if (modes?.via !== "config") return undefined
+    const value = (result?.configOptions ?? []).find((item) => item.id === modes.configId)?.currentValue
+    return value === undefined || value === null ? undefined : String(value)
   }
 
   function handleAcp(update     ) {
@@ -3266,12 +3379,28 @@ export function createSession(seed             ) {
         )
         return
       case "current_mode_update":
-        setStore("mode", update.currentModeId === "plan" ? "plan" : "default")
+        // Only where plan is one of the ACP modes: Codex's ACP modes are its approval presets (read-only … full
+        // access), its plan mode is a config option (below).
+        if (oc?.caps?.modes?.via === "config") return
+        followPlan(update.currentModeId === "plan")
+        return
+      case "compaction_update":
+        // opencode and Codex compact the conversation on their own when it gets long.
+        if (update.status === "in_progress") pushNotice(`${harnessById(oc?.harness)?.name ?? "The harness"} is compacting the conversation…`, "info")
+        else if (update.status === "failed") pushNotice(`Compacting the conversation failed${update.error?.message ? `: ${update.error.message}` : ""}`, "warning")
+        return
+      case "notice":
+        if (update.title || update.description) pushNotice([update.title, update.description].filter(Boolean).join(": "), update.severity === "error" ? "error" : update.severity === "warning" ? "warning" : "info")
         return
       case "config_option_update":
         if (oc && update.configOptions) {
           const result = { configOptions: update.configOptions }
           oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
+          // The harness changed its own plan mode (Codex's /plan): the tab follows. Only a change counts (every
+          // update lists all options, a model switch too).
+          const value = modeValue(result, oc.caps.modes)
+          if (value !== undefined && oc.modeValue !== undefined && value !== oc.modeValue) followPlan(/plan|read.?only/i.test(value))
+          if (value !== undefined) oc.modeValue = value
         }
         return
       case "session_info_update":
@@ -3329,10 +3458,29 @@ export function createSession(seed             ) {
       setStore("view", "session")
       if (!store.title) setStore("title", text.split("\n")[0].slice(0, 80))
     })
-    ocQueue.push({ text, images: extra.images ?? [], attachments: extra.attachments ?? [] })
+    ocQueue.push({ id, text, pastes: extra.pastes, images: extra.images ?? [], attachments: extra.attachments ?? [] })
     emit("sent", { id })
     emit("status", { status: "running" })
     if (!running) void promptOpencode()
+  }
+
+  /**
+   * Prompts the harness refused before taking them (bad parameters, no login): they stay in the chat marked NOT SENT,
+   * with their text and attachments, and go out again in front of the next message (or after /login).
+   */
+  function holdRefused(items, auth) {
+    const ids = new Set(items.map((item) => item.id))
+    batch(() => {
+      setStore("messages", (m) => m.type === "user" && ids.has(m.id), produce((m     ) => {
+        m.unsent = true
+        m.queued = false
+        m.unsentNote = auth ? undefined : "NOT SENT · goes out with your next message"
+      }))
+      if (auth) setStore("authRequired", true)
+    })
+    for (const item of items) unsent.push({ id: item.id, text: item.text, extra: { pastes: item.pastes, images: item.images, attachments: item.attachments } })
+    saveUnsent()
+    if (auth) pushNotice(harnessLoginHint(harnessById(oc?.harness ?? store.engine) ?? { id: store.engine, name: store.engine }), "warning")
   }
 
   /**
@@ -3361,10 +3509,13 @@ export function createSession(seed             ) {
     if (!session || !ocQueue.length) return
     const items = ocQueue.splice(0)
     const prompt        = []
+    const harnessName = harnessById(session.harness)?.name ?? "This harness"
     for (const item of items) {
-      if (oc?.caps?.image === false && item.images.length) pushNotice(`${harnessById(oc.harness)?.name ?? "This harness"} can't take images with this model: they were left out.`, "warning")
+      if (session.caps?.image === false && item.images.length) pushNotice(`${harnessName} can't take images with this model: they were left out.`, "warning")
       else for (const image of item.images) prompt.push({ type: "image", mimeType: image.mime, data: image.data })
-      prompt.push(...attachmentAcp(item.attachments))
+      const { blocks, left } = attachmentAcp(item.attachments, session.caps)
+      prompt.push(...blocks)
+      if (left.length) pushNotice(`${harnessName} can't take ${left.join(", ")} (no file to point it to): left out.`, "warning")
     }
     const instructions = harnessInstructions()
     if (instructions) prompt.push({ type: "text", text: instructions })
@@ -3378,6 +3529,7 @@ export function createSession(seed             ) {
     ensureTurn()
     let result
     let error
+    let refused
     const told = instructions ? pendingInstructions : undefined
     pendingInstructions = undefined
     try {
@@ -3386,10 +3538,14 @@ export function createSession(seed             ) {
       if (told) rememberPromptParts(told.id, told.parts)
     } catch (failure) {
       error = errorMessage(failure)
+      // Refused before the harness took it (JSON-RPC invalid request/params, unknown method) or for want of a login.
+      if (HARNESS_AUTH_ERROR.test(error)) refused = "auth"
+      else if ([-32600, -32601, -32602].includes(failure?.code)) refused = "params"
     } finally {
       ocPrompting = false
     }
     if (gen !== generation) return
+    if (refused) holdRefused(items, refused === "auth")
     if (result?.stopReason === "refusal") error = "The model refused to answer"
     if (result?.stopReason === "max_tokens") error = "Response hit the maximum output tokens"
     if (typeof result?.usage?.outputTokens === "number") {
@@ -3402,7 +3558,7 @@ export function createSession(seed             ) {
     else if (error && !interrupted && isNetworkError(error)) armNetworkRetry(api)
     // A turn that went through: the limit and network try counts start again (as for Claude's result).
     else if (!error) resumeSucceeded(api)
-    void syncOpencodeIds()
+    if (session.harness === "opencode") void syncOpencodeIds()
     if (ocQueue.length) void promptOpencode()
   }
 
@@ -3567,13 +3723,19 @@ export function createSession(seed             ) {
   // A new tab starts in the default mode (Chat); a restored one takes its session's own in load().
   applyDefaultMode()
 
+  // Node fires timers longer than ~24.8 days at once: a far pause end waits in steps.
+  function armPause(at) {
+    clearTimeout(pauseTimer)
+    const wait = at - Date.now()
+    pauseTimer = wait > 2_000_000_000 ? setTimeout(() => armPause(at), 2_000_000_000) : setTimeout(() => resume(true), Math.max(1000, wait))
+  }
   /** Pause until `until` (ms; undefined = until resumed by hand). */
   function pause(until, reason = "user", windows, group) {
     clearTimeout(pauseTimer)
     const stopped = !!oc && store.status === "running"
     log("pause", store.sessionID, reason, until ? new Date(until).toISOString() : "until resumed")
     setStore("pause", { until, reason, windows, group, since: Date.now(), holding: false, interrupted: stopped || store.pause?.interrupted })
-    if (until) pauseTimer = setTimeout(() => resume(true), Math.max(1000, until - Date.now()))
+    if (until) armPause(until)
     rememberPause()
     if (stopped) void interrupt()
     emit("pause", { until, reason })
@@ -3590,7 +3752,7 @@ export function createSession(seed             ) {
     if (hold && hold > Date.now() + 1000) {
       setStore("pause", { ...was, until: hold, held: true })
       rememberPause()
-      pauseTimer = setTimeout(() => resume(true), Math.max(1000, hold - Date.now()))
+      armPause(hold)
       log("pause held by a planned resume", store.sessionID, new Date(hold).toISOString())
       return
     }
@@ -3634,7 +3796,7 @@ export function createSession(seed             ) {
       return
     }
     setStore("pause", { ...saved, holding: false })
-    if (saved.until) pauseTimer = setTimeout(() => resume(true), Math.max(1000, saved.until - Date.now()))
+    if (saved.until) armPause(saved.until)
   }
 
   function waitWhilePaused(signal) {
@@ -3707,7 +3869,11 @@ export function createSession(seed             ) {
       void commitRevert().then(() => send(text, extra))
       return
     }
-    if (oc && store.ready && !store.fatal) return sendOpencode(text, extra)
+    if (oc && store.ready && !store.fatal) {
+      // Prompts the harness refused earlier (holdRefused) go first, with their attachments.
+      if (unsent.length) flushUnsent()
+      return sendOpencode(text, extra)
+    }
     // A harness tab that is still starting, or whose process died or never came up: hold the message, bring the
     // harness back, send when it is ready.
     if (oc || (store.engine && !current)) {
@@ -3953,7 +4119,12 @@ export function createSession(seed             ) {
     }
     if (oc) return acpSetMode(mode)
     try {
-      await current?.q.setPermissionMode(mode)
+      // SDK 0.3.332: the answer names the mode now in effect (a managed policy can refuse e.g. bypassPermissions).
+      const answer = await current?.q.setPermissionMode(mode)
+      if (answer?.mode && answer.mode !== mode && store.mode === mode) {
+        log("setMode: Claude Code kept", answer.mode, "instead of", mode)
+        setStore("mode", answer.mode)
+      }
     } catch (error) {
       log("setMode error", error)
     }
@@ -4869,16 +5040,23 @@ export function createSession(seed             ) {
       case "informational":
         pushNotice(message.content ?? "", message.level === "warning" ? "warning" : "info")
         return
-      case "api_retry":
+      case "api_retry": {
+        // SDK 0.3.348: unattended retry mode (CLAUDE_CODE_RETRY_WATCHDOG) waits for a usage limit to reset.
+        const wait = message.usage_limit
+        const until = wait?.resets_at ? wait.resets_at * (wait.resets_at < 1e12 ? 1000 : 1) : undefined
+        if (until && !isFableLimit(wait.rate_limit_type)) markLimitHit(wait.rate_limit_type, until)
         updateTurn((turn) => {
           turn.retry = {
             attempt: message.attempt,
             max: message.max_retries,
             delay: message.retry_delay_ms,
-            error: String(message.error ?? message.error_status ?? "error"),
+            error: until
+              ? `Usage limit reached · waiting for the reset at ${new Date(until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+              : String(message.error ?? message.error_status ?? "error"),
           }
         })
         return
+      }
       case "task_started":
         setStore("tasks", message.task_id, {
           description: message.description,
@@ -4912,7 +5090,9 @@ export function createSession(seed             ) {
               part.background = false
             }
           })
-        if (message.status && message.status !== "completed" && message.status !== "stopped") pushNotice(shortFailure(message.summary ?? "A background task failed"), "warning")
+        // SDK 0.3.337: a resumed process closes tasks an earlier one left unfinished ("failed" or "stopped"): not a
+        // new failure, so no warning on every resume.
+        if (message.status && message.status !== "completed" && message.status !== "stopped" && message.reason !== "unfinished_at_resume") pushNotice(shortFailure(message.summary ?? "A background task failed"), "warning")
         return
       case "notification":
         emit("toast", { message: message.text, variant: message.priority === "high" ? "warning" : "info" })
@@ -5190,7 +5370,11 @@ export function createSession(seed             ) {
     } catch {}
   }
   const spendPoll = setInterval(() => {
-    if (store.status === "running" || Object.keys(store.tasks).length) readSubagentSpend()
+    // Subagents (background ones too) are work: the plan meters keep the quick pace while they run, not only while
+    // the main chat is mid-turn (their requests don't send the main chat's live rate-limit events).
+    const tasks = Object.keys(store.tasks).length
+    if (tasks) lastWork = Date.now()
+    if (store.status === "running" || tasks) readSubagentSpend()
   }, 2000)
   spendPoll.unref?.()
 

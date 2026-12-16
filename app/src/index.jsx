@@ -241,7 +241,14 @@ if (background) {
   log("background mode", process.cwd())
   remoteFn("setWebShutdown")?.(shutdown)
   const start = remoteFn("startRemoteServer")
-  if (start) void Promise.resolve(start()).catch((error) => log("remote server", error))
+  // The server is the only way in: a start that failed (no free port yet, the network still coming up at boot) is
+  // tried again rather than leaving a background process nobody can reach.
+  const attempt = () =>
+    Promise.resolve(start()).catch((error) => {
+      log("remote server (trying again in 30 s)", error)
+      setTimeout(attempt, 30_000)
+    })
+  if (start) void attempt()
   else log("background mode: this build has no Remote server")
 } else {
   // The Remote server, when it is switched on (an older remote.js: the phone server).

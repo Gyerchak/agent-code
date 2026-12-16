@@ -90,6 +90,7 @@ doctor() {
     [ -d "$BOX_DIR/$d" ] && echo "  ✓ $d/ ($(find "$BOX_DIR/$d" -type f 2>/dev/null | wc -l) files)" || echo "  ✗ $d/ missing"
   done
   echo "  · claude sessions: $CLAUDE_PROJECT_STORE"
+  echo "  · other harnesses: $SESSIONS_DIR/harnesses (DeepSeek Harness, opencode, Codex)"
   if [ -f "$OWN_MARKER" ]; then echo "  · settings:        own ($CFG_DIR/agent-code/config.json)"; else echo "  · settings:        acode's ($ACODE_CONFIG)"; fi
   echo "  · scratch:         $SCRATCH_DIR"
   echo "Health check done."

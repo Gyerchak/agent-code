@@ -197,8 +197,9 @@ async function runInTerminal(renderer, file, args, title) {
 // ---------------------------------------------------------------------------
 
 function DialogCommands() {
-  const options = createMemo(() =>
-    allCommands()
+  const [typed, setTyped] = createSignal("")
+  const options = createMemo(() => {
+    const list = allCommands()
       .filter((command) => command.palette !== false && (!command.enabled || command.enabled()))
       .map((command) => ({
         title: command.title,
@@ -206,14 +207,26 @@ function DialogCommands() {
         category: command.category ?? "System",
         footer: command.keybind === false ? undefined : shortcut(command.keybind ?? command.id) || undefined,
         description: undefined,
-      })),
-  )
+      }))
+    // A pasted session id opens that session (opencode 2.4.4), as in the sessions list.
+    const id = typed().trim()
+    const where = SESSION_ID.test(id) ? sessionFolder(id) : undefined
+    if (where) list.unshift({ title: `Open session ${id}`, value: id, category: "Session", keywords: id, session: where, description: where === store.cwd ? undefined : `in ${where}` })
+    return list
+  })
   return (
     <DialogSelect
       title="Commands"
       options={options()}
+      onFilter={setTyped}
       onSelect={(option) => {
+        if (option.session && option.session !== store.cwd) return toast.show({ variant: "info", message: `That session belongs to ${option.session}: open Agent Code in that folder to continue it`, duration: 6000 })
         dialog.clear()
+        if (option.session) {
+          setRoute("session")
+          void openSession(option.value)
+          return
+        }
         setTimeout(() => runCommand(option.value), 1)
       }}
     />
@@ -962,20 +975,27 @@ function openTerminal() {
   if (!zellij && !tmux) toast.show({ variant: "info", message: "Opened a plain shell. Install zellij or tmux and the session's terminal will survive closing its window.", duration: 6000 })
 }
 
+// A stash entry is its text, or { text, mode: "shell" } for a shell-mode prompt: it comes back in shell mode (opencode 2.4.3).
+const stashText = (entry) => (typeof entry === "string" ? entry : String(entry?.text ?? ""))
+function restoreStash(entry) {
+  setPromptMode(entry?.mode === "shell" ? "shell" : "normal")
+  setPromptText(stashText(entry))
+}
+
 function DialogStash() {
   const [list, setList] = createSignal(config.stash ?? [])
   return (
     <DialogSelect
       title="Stash"
-      options={list().map((text, index) => ({ title: text.replace(/\s+/g, " ").slice(0, 100), value: String(index) }))}
+      options={list().map((entry, index) => ({ title: (entry?.mode === "shell" ? "! " : "") + stashText(entry).replace(/\s+/g, " ").slice(0, 100), value: String(index) }))}
       emptyText="Nothing stashed"
       onSelect={(option) => {
         const index = Number(option.value)
-        const text = list()[index]
+        const entry = list()[index]
         config.stash = list().filter((_, i) => i !== index)
         saveConfig()
         dialog.clear()
-        setPromptText(text)
+        restoreStash(entry)
       }}
       actions={[
         {
@@ -1982,7 +2002,7 @@ function DialogRemote() {
       ...(live.running && s.host !== "localhost" && s.host !== "lan"
         ? [
             publicAddress()?.ip
-              ? { title: `https://${publicAddress().ip}:${live.port}/`, value: `url:https://${publicAddress().ip}:${live.port}/`, category: "Addresses (enter: copy)", description: `from the internet · forward TCP ${live.port} on the router to this computer` }
+              ? { title: `${s.tls === "off" ? "http" : "https"}://${publicAddress().ip}:${live.port}/`, value: `url:${s.tls === "off" ? "http" : "https"}://${publicAddress().ip}:${live.port}/`, category: "Addresses (enter: copy)", description: `from the internet · forward TCP ${live.port} on the router to this computer` }
               : { title: "From the internet…", value: "public", category: "Addresses (enter: copy)", description: publicAddress()?.error ?? "enter: look up this network's public address (asks api.ipify.org)" },
           ]
         : []),
@@ -2408,6 +2428,17 @@ function afterClaudeLogin() {
   }
 }
 
+/**
+ * After a harness's own login or logout (opencode, Codex): its tabs start again with it, and prompts that waited for
+ * the login go out. The login lands where the harness reads it in Agent Code too (harnesshome.js links it).
+ */
+function afterHarnessLogin(id) {
+  for (const tab of tabs()) {
+    if (tab.store.engine !== id) continue
+    if (tab.store.authRequired || tab.store.fatal || (tab.live && tab.store.status === "idle")) void tab.restart(true)
+  }
+}
+
 function DialogLogin() {
   onMount(() => dialog.setSize("large"))
   const renderer = useRenderer()
@@ -2450,15 +2481,24 @@ function DialogLogin() {
       {
         title: "Codex (OpenAI)",
         value: "codex",
-        description: codex ? (codexInfo.loading ? "checking…" : (codexStatus ?? "status unknown")) : "not installed: npm i -g @openai/codex @agentclientprotocol/codex-acp",
+        description: !codex
+          ? "not installed: npm i -g @openai/codex @agentclientprotocol/codex-acp"
+          : !findBinary("codex-acp")
+            ? "the ACP adapter is missing: npm i -g @agentclientprotocol/codex-acp"
+            : codexInfo.loading
+              ? "checking…"
+              : /not logged/i.test(codexStatus ?? "")
+                ? "not logged in — ChatGPT account (codex login), or an OpenAI key with /connect"
+                : (codexStatus ?? "status unknown"),
         footer: codex ? "codex login" : undefined,
         category: "Harnesses",
         gutter: <text fg={codexStatus && !/not logged/i.test(codexStatus) ? theme.success : theme.textMuted}>●</text>,
       },
+      ...(codex && codexStatus && !/not logged/i.test(codexStatus) ? [{ title: "Log out of Codex", value: "codex-logout", description: "codex logout", category: "Harnesses" }] : []),
       {
         title: "DeepSeek Harness",
         value: "deepseek",
-        description: "uses the DeepSeek key from Agent Code (DEEPSEEK_API_KEY)",
+        description: "Agent Code's DeepSeek key (/connect), or the keys saved in DeepSeek Harness itself",
         footer: "set key",
         category: "Harnesses",
       },
@@ -2486,10 +2526,15 @@ function DialogLogin() {
         if (option.value === "opencode" && findBinary("opencode")) {
           await run(findBinary("opencode"), ["auth", "login"], "opencode login")
           void refreshProviders()
+          afterHarnessLogin("opencode")
           return
         }
-        if (option.value === "codex" && findBinary("codex")) {
-          await run(findBinary("codex"), ["login"], "Codex login")
+        if ((option.value === "codex" || option.value === "codex-logout") && findBinary("codex")) {
+          const login = option.value === "codex"
+          const ok = await run(findBinary("codex"), [login ? "login" : "logout"], login ? "Codex login" : "Codex logout")
+          afterHarnessLogin("codex")
+          if (login && ok) void refreshProviders()
+          toast.show({ variant: ok ? "success" : "warning", message: ok ? (login ? "Logged in to Codex" : "Logged out of Codex") : "Codex didn't finish" })
           return
         }
         if (option.value === "deepseek" || option.value === "connect") return dialog.replace(() => <DialogConnect />)
@@ -2595,6 +2640,7 @@ function DialogSettings() {
     { key: "scrollbar", title: "Scrollbar", description: "show the transcript scrollbar", get: () => showScrollbar(), set: () => toggleScrollbar() },
     { key: "thinking", title: "Thinking blocks", description: "show reasoning in the transcript", get: () => config.thinking !== "hide", set: () => toggleThinking() },
     { key: "details", title: "Usage details", description: "token count in the footer", get: () => config.showDetails !== false, set: () => toggleDetails() },
+    { key: "promptHints", title: "Shortcut hints", description: "the agents and commands keys under the prompt", get: flag("promptHints", true), set: write("promptHints") },
     {
       key: "dropFiles",
       title: "Attach dropped files",
@@ -3621,9 +3667,11 @@ export function App() {
       enabled: () => !!refs.prompt?.plainText.trim(),
       run: () => {
         const text = refs.prompt .plainText
-        config.stash = [text, ...(config.stash ?? [])].slice(0, 50)
+        const entry = promptMode() === "shell" ? { text, mode: "shell" } : text
+        config.stash = [entry, ...(config.stash ?? [])].slice(0, 50)
         saveConfig()
         setPromptText("")
+        setPromptMode("normal")
         toast.show({ variant: "info", message: "Prompt stashed", duration: 1500 })
       },
     },
@@ -3633,10 +3681,10 @@ export function App() {
       category: "Prompt",
       enabled: () => !!config.stash?.length,
       run: () => {
-        const [text, ...rest] = config.stash ?? []
+        const [entry, ...rest] = config.stash ?? []
         config.stash = rest
         saveConfig()
-        if (text !== undefined) setPromptText(text)
+        if (entry !== undefined) restoreStash(entry)
         dialog.clear()
       },
     },

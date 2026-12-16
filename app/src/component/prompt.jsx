@@ -10,7 +10,7 @@ import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show
 import { createStore } from "solid-js/store"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { config, saveConfig } from "../context/config"
+import { config, configRevision, saveConfig } from "../context/config"
 import { clock, draft, exit, focusPrompt, SIDEBAR_DOCK_WIDTH, sidebarShown, promptMode, refs, setPromptMode, setRoute, showDetails } from "../context/app"
 import { allCommands, leaderActive, matchesId, runCommand, shortcut, useLayer } from "../context/keymap"
 import { agentIndex, limits, liveWindow, onModel, onSessionEvent, stripAnsi } from "../context/session"
@@ -763,8 +763,10 @@ export function Prompt(props                                         ) {
       for (const bar of list) shown[bar.key] = true
     }
     const go = showGo() && take(22 * [catalog.go?.rolling, catalog.go?.weekly, catalog.go?.monthly].filter(Boolean).length)
-    const commands = take(shortcut("command.palette.show").length + 9)
-    const agents = width() >= 44 && take(shortcut("agent.cycle").replace("shift+tab", "tab").length + 7)
+    // Settings → Shortcut hints off hides them (opencode 2.4.6's prompt.hints).
+    const hints = (configRevision(), config.promptHints !== false)
+    const commands = hints && take(shortcut("command.palette.show").length + 9)
+    const agents = hints && width() >= 44 && take(shortcut("agent.cycle").replace("shift+tab", "tab").length + 7)
     return { fiveHour: !!shown.fiveHour, week: !!shown.week, scoped: !!shown.scoped, compact, mini, go, commands, agents }
   })
 

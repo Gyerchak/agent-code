@@ -748,9 +748,15 @@ export function DialogPrompt(props                                              
           setTimeout(() => !r.isDestroyed && r.focus(), 1)
         }}
       />
-      <text fg={theme.text}>
-        enter <span style={{ fg: theme.textMuted }}>confirm</span>
-      </text>
+      {/* opencode 2.4's prompt dialogs end with a Submit button: on the hint's own row, so nothing moves. */}
+      <box flexDirection="row" justifyContent="space-between">
+        <text fg={theme.text}>
+          enter <span style={{ fg: theme.textMuted }}>confirm</span>
+        </text>
+        <box paddingLeft={1} paddingRight={1} backgroundColor={theme.primary} onMouseUp={() => props.onConfirm(input?.value ?? "")}>
+          <text fg={theme.selectedListItemText}>Submit</text>
+        </box>
+      </box>
     </box>
   )
 }

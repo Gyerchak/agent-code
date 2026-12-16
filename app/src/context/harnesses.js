@@ -1,8 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { createSignal } from "solid-js"
 import { AcpClient } from "./acp"
+import { forgetHarnessSession, harnessHome, prepareHarnessHome } from "./harnesshome"
 import { log } from "./log"
 import { stateDir } from "./paths"
 import { findBinary } from "./platform"
@@ -40,23 +40,28 @@ export const HARNESSES = [
     name: "Codex (OpenAI)",
     bin: "codex-acp",
     args: [],
-    install: "npm i -g @openai/codex @agentclientprotocol/codex-acp   (then `codex login`, or an OpenAI key in /connect)",
+    // @agentclientprotocol/codex-acp is the maintained adapter (@zed-industries/codex-acp is deprecated in its favour).
+    install: "npm i -g @openai/codex @agentclientprotocol/codex-acp   (then /login → Codex, or an OpenAI key in /connect)",
     env: { OPENAI_API_KEY: "openai", CODEX_API_KEY: "openai" },
   },
 ]
 
 export const harnessById = (id) => HARNESSES.find((harness) => harness.id === id)
 
-/** How to start a harness, or undefined while it isn't installed. */
+/**
+ * How to start a harness, or undefined while it isn't installed. Its sessions go to Agent Code's own store for it
+ * (harnesshome.js: the main window's, or the box's).
+ */
 export function harnessLaunch(harness, keyFor) {
   const command = findBinary(harness.bin)
   if (!command) return undefined
-  const env = { ...(harness.fixedEnv ?? {}) }
+  const home = prepareHarnessHome(harness.id)
+  const env = { ...(harness.fixedEnv ?? {}), ...home.env }
   for (const [name, provider] of Object.entries(harness.env)) {
     const key = keyFor?.(provider)
     if (key) env[name] = key
   }
-  return { command, args: harness.args, env }
+  return { command, args: [...harness.args, ...home.args], env }
 }
 
 // ---------------------------------------------------------------------------
@@ -110,9 +115,14 @@ export function acpEffort(result) {
   return option?.options?.length ? { configId: option.id, values: flatOptions(option.options).map((item) => item.value) } : undefined
 }
 
-/** The mode option (build/plan, read-only, …) of an ACP session. */
+/**
+ * The mode option (build/plan, read-only, …) of an ACP session. An option with a real "plan" value comes first: Codex
+ * has both an approval mode (read-only … full access) and a collaboration mode (default/plan).
+ */
 export function acpModes(result) {
-  const option = (result?.configOptions ?? []).find((item) => item.id === "mode" || item.category === "mode")
+  const all = result?.configOptions ?? []
+  const planning = all.find((item) => /mode/.test(`${item.id} ${item.category ?? ""}`) && flatOptions(item.options ?? []).some((choice) => choice?.value === "plan"))
+  const option = planning ?? all.find((item) => item.id === "mode" || item.category === "mode")
   if (option?.options?.length) return { via: "config", configId: option.id, values: flatOptions(option.options).map((item) => item.value) }
   const modes = result?.modes?.availableModes
   return modes?.length ? { via: "set_mode", values: modes.map((item) => item.id) } : undefined
@@ -145,19 +155,27 @@ export function discoverHarness(harness, keyFor, force = false) {
   if (inflight.has(harness.id)) return inflight.get(harness.id)
   const launch = harnessLaunch(harness, keyFor)
   if (!launch) return Promise.resolve(undefined)
+  // Its own folder inside the harness's isolated home: no throwaway session lands in a real project (or in ~).
+  const cwd = path.join(harnessHome(harness.id), "discovery")
+  try {
+    mkdirSync(cwd, { recursive: true })
+  } catch {}
   const job = new Promise((resolve) => {
     let done = false
+    let throwaway
     const finish = (value) => {
       if (done) return
       done = true
       clearTimeout(timer)
       client.close()
+      // Its files go once the harness has ended (it may still write them while closing).
+      if (throwaway) setTimeout(() => forgetHarnessSession(harness.id, throwaway), 6000).unref?.()
       cache = { ...load(), [harness.id]: { ...value, time: Date.now() } }
       save()
       resolve(cache[harness.id])
     }
     const client = new AcpClient(
-      os.tmpdir(),
+      cwd,
       { update: () => {}, request: async () => ({ outcome: { outcome: "cancelled" } }), exit: (error) => finish({ models: entry?.models ?? [], error: error ?? "exited" }) },
       launch,
       harness.name,
@@ -165,8 +183,21 @@ export function discoverHarness(harness, keyFor, force = false) {
     const timer = setTimeout(() => finish({ models: entry?.models ?? [], error: "no answer within 45 s" }), 45_000)
     ;(async () => {
       try {
-        await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} })
-        const result = await client.request("session/new", { cwd: os.tmpdir(), mcpServers: [] })
+        const hello = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} })
+        const caps = hello?.agentCapabilities?.sessionCapabilities ?? {}
+        let result
+        // session/options (Codex) previews the options without a session, and without a login.
+        if (caps.options) result = await client.request("session/options", { cwd }).catch(() => undefined)
+        if (!acpModels(result)) {
+          result = await client.request("session/new", { cwd, mcpServers: [] })
+          // The throwaway session goes again: deleted where the harness can, else closed and its files removed.
+          const sessionId = result?.sessionId
+          if (sessionId) {
+            if (caps.delete) await client.request("session/delete", { sessionId }).catch(() => {})
+            else if (caps.close) await client.request("session/close", { sessionId }).catch(() => {})
+            throwaway = sessionId
+          }
+        }
         const models = acpModels(result)
         finish({ models: models?.list ?? [], efforts: acpEffort(result)?.values, error: models ? undefined : "lists no models" })
       } catch (error) {

@@ -39,6 +39,7 @@ If `TOOLS.md` exists, it is the inventory of what this machine can run. Read it 
   work/                     one-off tasks: work/YYYYMMDD-HHMM-<slug>/
   sessions/
     claude → ~/.claude/projects/<box>   the box's Claude Code sessions (link)
+    harnesses/              the box's own sessions of the other harnesses (DeepSeek Harness, opencode, Codex)
     state/                  Agent Code state (tabs, log)
   cfg/agent-code/     the box's own Agent Code settings (only with "Box: own settings" on)
   .claude/

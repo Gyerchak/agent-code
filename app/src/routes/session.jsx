@@ -1,4 +1,5 @@
 import { RGBA, TextAttributes } from "@opentui/core"
+import { spawn } from "node:child_process"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js"
 import { actions, refs, SIDEBAR_DOCK_WIDTH, setSidebarOpen, showScrollbar, showThinking, sidebarShown, transcriptDetail } from "../context/app"
@@ -18,6 +19,7 @@ import { Sidebar, SIDEBAR_WIDTH } from "./sidebar"
 import { ElicitationPrompt, PermissionPrompt, QuestionPrompt } from "./permission"
 import { Slot } from "../plugin/slots"
 import { CodeModeView } from "../component/codeterm"
+import { openCommand } from "../context/platform"
 
 /** When a message was sent: "14:32" today, "Wed 14:32" this week, "19 Nov 14:32" before. */
 export function messageTime(ms) {
@@ -258,6 +260,11 @@ export function Session() {
               scroll = r
               refs.scroll = r
               r.verticalScrollBar.on("change", updateAway)
+              // Content that shrinks under the reader (a folded activity row) scrolls nothing, so no scroll event
+              // would take "Jump to latest" away (opencode 2.4.3).
+              r.content?.on?.("resize", () => {
+                if (awayFromBottom() && !r.isDestroyed) setAwayFromBottom(r.scrollTop + r.viewport.height < r.scrollHeight - 2)
+              })
             }}
             viewportOptions={{ paddingRight: showScrollbar() ? 1 : 0 }}
             verticalScrollbarOptions={{
@@ -577,6 +584,50 @@ function PasteBlock(props                  ) {
   )
 }
 
+// Bare http(s) URLs in a prompt, cut like opencode's urlRanges: trailing punctuation is not part of the link.
+function urlParts(text        ) {
+  const parts = []
+  let at = 0
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`]+/g)) {
+    const href = match[0].replace(/[),.;:!?\]]+$/, "")
+    if (!URL.canParse(href)) continue
+    if (match.index > at) parts.push({ text: text.slice(at, match.index) })
+    parts.push({ text: href, href })
+    at = match.index + href.length
+  }
+  if (at < text.length) parts.push({ text: text.slice(at) })
+  return parts
+}
+
+/** A prompt's text with its bare URLs drawn as links (the terminal knows them too: OSC 8). */
+function LinkedText(props                  ) {
+  const parts = createMemo(() => urlParts(props.text))
+  return (
+    <Show when={parts().some((part) => part.href)} fallback={<text fg={theme.text}>{props.text}</text>}>
+      <text fg={theme.text}>
+        <For each={parts()}>
+          {(part) =>
+            part.href ? (
+              <a href={part.href} style={{ fg: theme.markdownLink, attributes: TextAttributes.UNDERLINE }}>
+                {part.text}
+              </a>
+            ) : (
+              <span>{part.text}</span>
+            )
+          }
+        </For>
+      </text>
+    </Show>
+  )
+}
+
+function openLink(url        ) {
+  try {
+    const [command, args] = openCommand(url)
+    spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true }).unref()
+  } catch {}
+}
+
 function UserMessageView(props                          ) {
   const renderer = useRenderer()
   const [hover, setHover] = createSignal(false)
@@ -592,10 +643,13 @@ function UserMessageView(props                          ) {
         <box
           onMouseOver={() => setHover(true)}
           onMouseOut={() => setHover(false)}
-          onMouseUp={() => {
+          onMouseUp={(event) => {
             // Like opencode: a click opens the message actions, unless it ended a text selection.
             // Queued (not yet delivered) messages open it too, with the actions that apply to them.
             if (renderer.getSelection()?.getSelectedText() || store.child || dialog.open) return
+            // A click on a link in the message opens the link instead (opencode 2.4.3).
+            const href = event && renderer.getLinkAt?.(event.x, event.y)
+            if (href) return openLink(href)
             actions.message(props.message.id)
           }}
           paddingTop={1}
@@ -607,7 +661,7 @@ function UserMessageView(props                          ) {
           <Show when={props.message.text.trim()}>
             <For each={pasteSegments(props.message.text, props.message.pastes)}>
               {(segment) => (
-                <Show when={segment.paste !== undefined} fallback={<Show when={segment.text.trim()}><text fg={theme.text}>{segment.text.replace(/^\n+|\n+$/g, "")}</text></Show>}>
+                <Show when={segment.paste !== undefined} fallback={<Show when={segment.text.trim()}><LinkedText text={segment.text.replace(/^\n+|\n+$/g, "")} /></Show>}>
                   <PasteBlock text={segment.paste } />
                 </Show>
               )}
@@ -627,7 +681,7 @@ function UserMessageView(props                          ) {
             <box flexDirection="row" paddingTop={1} gap={1} flexWrap="wrap">
               <Show when={props.message.unsent}>
                 <text fg={theme.background}>
-                  <span style={{ bg: theme.error, fg: theme.background, bold: true }}> {store.authRequired ? "NOT SENT · waiting for /login" : "NOT SENT · reconnecting"} </span>
+                  <span style={{ bg: theme.error, fg: theme.background, bold: true }}> {store.authRequired ? "NOT SENT · waiting for /login" : (props.message.unsentNote ?? "NOT SENT · reconnecting")} </span>
                 </text>
               </Show>
               <Show when={props.message.queued}>
@@ -891,7 +945,7 @@ function TextPartView(props                    ) {
         content={props.part.text.trim()}
         streaming={!props.part.done}
         internalBlockMode="top-level"
-        tableOptions={{ style: "grid", cellPaddingX: 1 }}
+        tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border }}
         conceal={true}
         fg={theme.markdownText}
         bg={theme.background}

@@ -19,7 +19,8 @@ only inside this folder and its scratch folder). Created by `acode-box`.
   it its own copy (`cfg/agent-code/`, started from the box's defaults in `box/settings.json`); "Box: reset to factory
   default" goes back to Agent Code's (the own copy is kept as a dated backup). Keys and MCP servers are always
   Agent Code's shared `~/.local/share/agent-code/auth.json`.
-- `sessions/` — Agent Code state, and a link to the box's Claude Code sessions
+- `sessions/` — Agent Code state, a link to the box's Claude Code sessions, and the box's own sessions of the other
+  harnesses (`harnesses/`: DeepSeek Harness, opencode, Codex)
 - `.claude/` — permissions and the write-boundary hook
 
 The folder can be moved or renamed; every path is recomputed on start (re-create the `.desktop` file

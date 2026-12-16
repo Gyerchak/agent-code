@@ -121,7 +121,9 @@ function pluginDefault(id        ) {
 
 export function parseBinding(value        )            {
   if (!value || value === "none") return []
-  return value.split(",").map((item) => {
+  // "none" inside a list ("ctrl+f,none") drops that entry instead of becoming a key named "none" (opencode 2.4.3).
+  const items = value.split(",").filter((item) => item.trim() && item.trim() !== "none")
+  return items.map((item) => {
     let text = item.trim()
     let leader = false
     if (text.startsWith("<leader>")) {
@@ -321,6 +323,11 @@ export function dispatchKey(event          ) {
       event.preventDefault()
       return
     }
+  }
+  // A leader sequence that names no command doesn't type its last key into the prompt (opencode 2.4.3).
+  if (leader) {
+    event.preventDefault()
+    return
   }
   if (!leader && matchesId(event, "leader")) {
     event.preventDefault()

@@ -372,6 +372,27 @@ function touchInput(client) {
 
 // Devices with no open event stream and no request for a while are gone; devices revoked in another window too.
 let sweepTimer
+
+// "Local network": the address the server was bound to is gone (a new DHCP lease, another network), or there was none
+// yet when it started (a background start before the network was up fell back to 127.0.0.1): bind again. Runs from a
+// start until the server is stopped on purpose, so a bind that failed is tried again at the next change.
+let boundHost
+let addressTimer
+let rebinding = false
+function watchAddress() {
+  clearInterval(addressTimer)
+  addressTimer = setInterval(() => {
+    if (rebinding || !boundHost || remoteSettings().host !== "lan") return
+    const now = lanAddress()
+    if (now === boundHost) return
+    rebinding = true
+    log("remote server: the local network address changed from", boundHost, "to", now)
+    startRemoteServer()
+      .catch((error) => log("remote server rebind", String(error?.message ?? error)))
+      .finally(() => (rebinding = false))
+  }, 10_000)
+  addressTimer.unref?.()
+}
 function sweep() {
   const now = Date.now()
   for (const client of remoteClients.values()) {
@@ -411,6 +432,7 @@ let source
 export function setRemoteScreen(next) {
   source = next && typeof next.capture === "function" ? next : undefined
   frameText = ""
+  lastFrame = undefined
   // Devices may be watching already (a window registers its screen after the server started).
   clearInterval(screenTimer)
   screenTimer = undefined
@@ -427,16 +449,27 @@ const rgb = (color) => {
 let frameText = ""
 let frameId = 0
 /** The screen now, as plain JSON (a new id whenever it changed). */
+let lastFrame
 function captureFrame() {
   if (!source) return undefined
-  const frame = source.capture()
+  let frame
+  try {
+    frame = source.capture()
+  } catch (error) {
+    // The renderer is drawing right now (OpenTUI: "acquire_buffer_lease failed: OutputBusy"): the last frame stands,
+    // the next tick reads the new one. Throwing here answered /screen with a 500 (acode-connect then showed
+    // "reconnecting") and stopped the "screen" events for every device.
+    if (lastFrame && /OutputBusy|buffer_lease/i.test(String(error?.message ?? error))) return lastFrame
+    throw error
+  }
   const lines = frame.lines.map((line) => (line.spans ?? line).map((span) => (Array.isArray(span) ? span : [span.text, rgb(span.fg), rgb(span.bg), span.attributes ?? 0])))
   const text = JSON.stringify(lines)
   if (text !== frameText) {
     frameText = text
     frameId++
   }
-  return { id: frameId, cols: frame.cols, rows: frame.rows, cursor: frame.cursor, cursorVisible: frame.cursorVisible !== false, lines }
+  lastFrame = { id: frameId, cols: frame.cols, rows: frame.rows, cursor: frame.cursor, cursorVisible: frame.cursorVisible !== false, lines }
+  return lastFrame
 }
 
 // While a device watches the screen: "screen" events when it changed, at most 25 a second.
@@ -804,7 +837,9 @@ async function handle(request, response, mode) {
     response.writeHead(200, { "content-type": MIME[path.extname(file)] ?? "application/octet-stream", "cache-control": "no-cache" })
     createReadStream(file).on("error", () => response.destroy()).pipe(response)
   } catch (error) {
-    if (error?.status) return void (!response.headersSent && json(response, error.status, { error: error.status === 413 ? "too large" : "bad request" }))
+    // Only readBody's own errors carry an HTTP status (others may have a `status` of their own, e.g. a native -13,
+    // which writeHead refused with a RangeError that left the request unanswered).
+    if (error?.status === 400 || error?.status === 413) return void (!response.headersSent && json(response, error.status, { error: error.status === 413 ? "too large" : "bad request" }))
     log(`${mode} server error`, error)
     if (!response.headersSent) json(response, 500, { error: String(error?.message ?? error) })
   }
@@ -871,8 +906,11 @@ const listen = (made, port, host) =>
   })
 
 /** Start (or restart) the Remote server with the current settings: the first free port from the configured one. */
+let startGen = 0
 export async function startRemoteServer() {
   stopRemoteServer(false)
+  // Two starts at once (a quick off/on, a rebind): only the newest keeps its server; an older one closes its own.
+  const gen = ++startGen
   listenToSessions()
   watchDialogs()
   const s = remoteSettings()
@@ -887,6 +925,8 @@ export async function startRemoteServer() {
     throw error
   }
   const host = bindHost(s.host)
+  boundHost = host
+  watchAddress()
   serverLoopback = LOOPBACK.has(host)
   for (let port = s.port; port < s.port + PORT_TRIES && port < 65536; port++) {
     const made = tls ? https.createServer(tls, (request, response) => void handle(request, response, "remote")) : http.createServer((request, response) => void handle(request, response, "remote"))
@@ -895,6 +935,10 @@ export async function startRemoteServer() {
     made.requestTimeout = 10 * 60_000
     try {
       await listen(made, port, host)
+      if (gen !== startGen || server) {
+        made.close()
+        return state()
+      }
       server = made
       serverPort = port
       break
@@ -970,6 +1014,11 @@ export function runningPairings() {
 }
 
 export function stopRemoteServer(quiet = false) {
+  // A start still waiting for its port gives up (it would bring the server back after this stop).
+  startGen++
+  clearInterval(addressTimer)
+  addressTimer = undefined
+  boundHost = undefined
   if (!server) return
   clearInterval(pairingTimer)
   pairingTimer = undefined
@@ -1386,6 +1435,8 @@ function webSocket(socket, on) {
         fragments = []
       }
       fragments.push(data)
+      // A message is at most 16 MB in all its fragments (a signed-in device could otherwise fill the memory).
+      if (fragments.reduce((sum, part) => sum + part.length, 0) > 16 * 1024 * 1024) return peer.close(1009)
       if (!fin) continue
       const message = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments)
       fragments = []

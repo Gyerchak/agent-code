@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { createInterface } from "node:readline"
+import { harnessEnv } from "./harnesshome"
 import { log } from "./log"
 import { findBinary, spawnOptions } from "./platform"
 
@@ -110,8 +111,13 @@ export class AcpClient {
     const waiter = this.waiting.get(message.id)
     if (!waiter) return
     this.waiting.delete(message.id)
-    if (message.error) waiter.reject(new Error(message.error.message ?? `${this.label} error`))
-    else waiter.resolve(message.result)
+    if (message.error) {
+      // The JSON-RPC code tells a refused request (invalid params, auth required) from one that failed on the way.
+      const error = new Error(message.error.message ?? `${this.label} error`)
+      error.code = message.error.code
+      error.data = message.error.data
+      waiter.reject(error)
+    } else waiter.resolve(message.result)
   }
 
   close() {
@@ -133,11 +139,14 @@ export class AcpClient {
   }
 }
 
-/** Call opencode's local server (`opencode api METHOD PATH`), returning the parsed JSON body. */
+/**
+ * Call opencode (`opencode api METHOD PATH`), returning the parsed JSON body. A private server on Agent Code's own
+ * opencode database (harnesshome.js): the shared background service runs on opencode's global one.
+ */
 export function opencodeApi(cwd        , method        , route        , body          )               {
-  const args = ["api", method, route, ...(body === undefined ? [] : ["-d", JSON.stringify(body)])]
+  const args = ["api", "--standalone", method, route, ...(body === undefined ? [] : ["-d", JSON.stringify(body)])]
   return new Promise((resolve, reject) => {
-    execFile(opencodeBinary() ?? "opencode", args, { cwd, timeout: 60_000, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(opencodeBinary() ?? "opencode", args, { cwd, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...harnessEnv("opencode") } }, (error, stdout, stderr) => {
       if (error) {
         // opencode 2.3.2 answers a server error with JSON ({ message, ref }): show its message.
         const raw = (stderr || stdout || error.message).trim()
@@ -186,10 +195,13 @@ const TOOL_NAMES                         = {
   skill: "Skill",
 }
 
+/** Tools a harness names by what they do ("Read file 'x'", Codex), drawn by their ACP kind. */
+const KIND_NAMES = { execute: "Bash", read: "Read", edit: "Edit", search: "Grep", fetch: "WebFetch" }
+
 export function acpToolName(name                    , kind         ) {
   const key = (name ?? "").toLowerCase()
   if (TOOL_NAMES[key]) return TOOL_NAMES[key]
-  if (kind === "execute") return "Bash"
+  if (KIND_NAMES[kind ?? ""] && (kind === "execute" || !name || /\s/.test(name))) return KIND_NAMES[kind]
   return name || kind || "tool"
 }
 
@@ -206,6 +218,9 @@ export function acpToolInput(name        , raw                                 )
   if (name === "Agent") {
     input.subagent_type = input.subagent_type ?? input.subagentType ?? input.agent
   }
+  // Codex: a command as an argument list, a search as a query.
+  if (name === "Bash" && Array.isArray(input.command)) input.command = input.command.join(" ")
+  if (name === "Grep" && input.pattern === undefined && typeof input.query === "string") input.pattern = input.query
   return input
 }
 
