@@ -465,16 +465,33 @@ function renderPanels() {
   if (thought >= 1000) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}`)
   renderControls()
   $("context").innerHTML = context.map((line) => `<div>${escape(line)}</div>`).join("") || "<div>—</div>"
+  renderUsage()
+  $("tasks").innerHTML = (tab?.tasks ?? []).map((task) => `<div>● ${escape(task.description ?? task.type ?? "task")}</div>`).join("") || "<div>none running</div>"
+}
+
+/** The plan meters, to one decimal like the terminal's (readings plus the live estimate between them). */
+function renderUsage() {
   const limits = state.boot?.limits ?? {}
   const bar = (label, window) => {
     if (!window) return ""
-    const used = Math.round(window.utilization ?? 0)
+    const raw = window.resetsAt && window.resetsAt <= Date.now() ? 0 : (window.utilization ?? 0)
+    const used = window.hit || raw >= 100 ? 100 : Math.floor(raw * 10) / 10
     const reset = window.resetsAt ? new Date(window.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : ""
-    return `<div>${escape(label)} ${used}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${reset ? `resets ${escape(reset)}` : ""}</div>`
+    return `<div>${escape(label)} ${used >= 100 ? "100" : used.toFixed(1)}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${reset ? `resets ${escape(reset)}` : ""}</div>`
   }
-  $("usage").innerHTML = bar("5-hour", limits.fiveHour) + bar("Weekly", limits.week) + (limits.scoped ?? []).map((window) => bar(window.name, window)).join("") || "<div>—</div>"
-  $("tasks").innerHTML = (tab?.tasks ?? []).map((task) => `<div>● ${escape(task.description ?? task.type ?? "task")}</div>`).join("") || "<div>none running</div>"
+  const box = $("usage")
+  if (box) box.innerHTML = bar("5-hour", limits.fiveHour) + bar("Weekly", limits.week) + (limits.scoped ?? []).map((window) => bar(window.name, window)).join("") || "<div>—</div>"
 }
+// The meters move every few seconds while the page is open.
+setInterval(() => {
+  if (!state.boot || document.visibilityState !== "visible") return
+  void get("web/limits")
+    .then((limits) => {
+      state.boot.limits = limits
+      renderUsage()
+    })
+    .catch(() => {})
+}, 3000)
 
 /** The terminal sidebar's control rows: a click, a right click and ctrl+click run the same commands as there. */
 function renderControls() {

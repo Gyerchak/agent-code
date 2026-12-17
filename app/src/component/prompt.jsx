@@ -1145,10 +1145,11 @@ export function barUsed(window) {
   return window.resetsAt && window.resetsAt <= clock() ? 0 : window.utilization
 }
 
-/** "42%", or "~42.7%" while the meter carries the estimate since the last reading. */
+/** "42.7%": the reading plus the estimate since it (see liveWindow), to one decimal. */
 export function usedText(window) {
+  // One decimal always (the width stays put while the meter moves); a full window says 100%.
   const used = barUsed(window)
-  return window.estimated ? `~${used.toFixed(1)}%` : `${Math.round(used)}%`
+  return window.hit || used >= 100 ? "100%" : `${(Math.floor(used * 10) / 10).toFixed(1)}%`
 }
 
 /** Columns a footer UsageBar takes: "5h ▰▰▰▱▱▱ 42%" and, with `reset`, " 2h13m". */

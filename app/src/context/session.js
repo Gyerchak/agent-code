@@ -30,7 +30,8 @@ import { ensureHarnessSession, markHarnessSession } from "./harnesshome"
 import { modelVariants } from "./variants"
 import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
-import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, notePlanSpend, onSharedPlanUsage, planDetails, planPerPercent, publishPlanUsage, samplePlanRate } from "./usage"
+import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
+import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
 // renames every Claude alias to that provider's model (and drops some), so those tabs use this list.
@@ -727,7 +728,6 @@ export async function pollPlanUsage(force = false) {
     if (usage) {
       applyUsage(usage)
       checkFableReturn()
-      if (catalog.plan && !usage.week?.hit) samplePlanRate(usage.week?.utilization, catalog.planLabel ?? catalog.plan, usage.fiveHour?.hit ? undefined : usage.fiveHour?.utilization)
     }
     // At the 5-hour wall Anthropic may offer a reset: look (at most once a minute).
     if (limits.rolling !== false && (limits.fiveHour?.utilization ?? 0) >= 99) void checkResetOffer()
@@ -854,42 +854,53 @@ function shareLimits() {
  * Take a reading from Anthropic (or another Agent Code window). A plan without a rolling window (Ultra) has no 5-hour
  * meter at all; a weekly window missing from one reading keeps its last value instead of vanishing.
  */
-// The plan meters between readings: what this Agent Code spent on Claude since the reading last changed, turned into
-// percent with the measured dollars per 1 % (plan-rate.json). Readings come once a minute while working (faster
-// polling gets refused); this keeps the meters moving in between, and the next reading replaces the estimate.
-const [settledSince, setSettledSince] = createSignal(0)
-const liveAtReading = new WeakMap()
-let readingPrint = ""
-function newReading() {
-  setSettledSince(0)
-  for (const session of allSessions) liveAtReading.set(session, session.store.livePlanCost ?? 0)
+// The plan meters between readings: what every Claude session on this computer spent since the reading last changed
+// (main chats, subagents, background agents, other windows; from Claude Code's transcripts, see planspend.js), turned
+// into percent with the dollars per 1 % measured from the same transcripts against the reading itself. Readings
+// come about once a minute (faster polling gets refused); this keeps the meters moving every few seconds in
+// between, and each new reading starts the estimate over from the real number.
+const readingBase = {}
+const measuredPer = {}
+function calibrate(kind, window) {
+  // The whole window's spend over its reading (measured again at every change, so an early, rough one is soon
+  // replaced); an empty or full window says nothing.
+  const span = kind === "fiveHour" ? 5 * 3_600_000 : 7 * 86_400_000
+  if (!window.resetsAt || window.utilization < 1 || window.utilization >= 100) return
+  const dollars = spendBetween(window.resetsAt - span)
+  if (!(dollars > 0)) return
+  measuredPer[kind] = dollars / window.utilization
+  const five = measuredPer.fiveHour
+  const week = measuredPer.week
+  queueMicrotask(() => {
+    storeSpendRate(kind, measuredPer[kind])
+    // How the two windows compare, for a 5-hour window too young to measure (just after a reset).
+    if (five && week) storeSpendRate("ratio", five / week)
+  })
 }
-function planSpendSince() {
-  let live = 0
-  for (const session of allSessions) live += Math.max(0, (session.store.livePlanCost ?? 0) - (liveAtReading.get(session) ?? 0))
-  return settledSince() + live
-}
-/** A finished turn: its Claude spend counts as settled (minus what the last reading already held). */
-function settlePlanSpend(session, dollars) {
-  const before = liveAtReading.get(session) ?? 0
-  liveAtReading.set(session, 0)
-  if (dollars > before) setSettledSince((value) => value + dollars - before)
+/** Dollars per 1 % of a window: measured now, else the last measurement, else (5-hour) the weekly one scaled. */
+function perPercentOf(kind) {
+  const own = measuredPer[kind] ?? spendRate(kind)
+  if (own || kind !== "fiveHour") return own
+  const week = measuredPer.week ?? spendRate("week")
+  // 0.12: what one 5-hour percent was worth in weekly ones on a Max 5x plan (Dec 2026), until this account measures it.
+  return week ? week * (spendRate("ratio") ?? 0.12) : undefined
 }
 /** A plan window with the estimate since the last reading added (`estimated` set); the reading itself otherwise. */
 export function liveWindow(window, kind) {
-  if (!window || window.hit || (window.resetsAt && window.resetsAt <= Date.now())) return window
-  const per = planPerPercent()[kind === "fiveHour" ? "five" : "week"]
-  const spent = planSpendSince()
-  if (!per || !(spent > 0)) return window
-  return { ...window, utilization: Math.min(100, (window.utilization ?? 0) + spent / per), estimated: true }
+  spendTick()
+  if (!window || window.hit || (window.resetsAt && window.resetsAt <= Date.now()) || !spendReady()) return window
+  let base = readingBase[kind]
+  if (!base || base.utilization !== window.utilization || base.resetsAt !== window.resetsAt) {
+    base = readingBase[kind] = { utilization: window.utilization, resetsAt: window.resetsAt, at: Date.now() }
+    calibrate(kind, window)
+  }
+  const per = perPercentOf(kind)
+  const extra = per ? spendBetween(base.at) / per : 0
+  if (!(extra > 0)) return window
+  return { ...window, utilization: Math.min(100, (window.utilization ?? 0) + extra), estimated: true }
 }
 
 function applyUsage(usage) {
-  const print = `${usage.fiveHour?.utilization}|${usage.week?.utilization}`
-  if (print !== readingPrint) {
-    readingPrint = print
-    newReading()
-  }
   // Only an Ultra plan has no rolling limit. A reading without the 5-hour window (the API leaves it out now and then,
   // and an older Agent Code may share such a reading as "no rolling limit") doesn't hide the 5-hour meter any more:
   // the last known window stays, or 0% once it has reset.
@@ -1218,6 +1229,7 @@ function applySharedUsage(usage                             ) {
 function startPlanPoll() {
   if (planPoll) return
   onSharedPlanUsage(applySharedUsage)
+  startSpendLedger()
   void pollPlanUsage()
   // Not forced: forcing skips the shared cache, so every open window hit the endpoint itself and earned 429s.
   let ticks = 0
@@ -5222,7 +5234,6 @@ export function createSession(seed             ) {
     }
     spend.clear()
     batch(() => {
-      settlePlanSpend(self, plan)
       setStore("subCost", (value) => value + sub)
       setStore("liveCost", 0)
       setStore("liveSubCost", 0)
@@ -5767,8 +5778,6 @@ export function createSession(seed             ) {
         // Read what subagents wrote last, then let Claude Code's exact total stand for all of it.
         readSubagentSpend()
         settleSpend()
-        // Claude on the plan: count it toward the plan's measured worth (see planRate).
-        if (catalog.plan && !splitModel(store.model)) notePlanSpend(delta)
       }
       finishTurn({ error: error && !interrupted ? error : undefined })
       setStore("compacting", false)

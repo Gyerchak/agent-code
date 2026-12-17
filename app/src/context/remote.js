@@ -1715,8 +1715,13 @@ async function webApi(request, response, url, parts, who) {
   const { app, closeTab, focusTab, openSession, refreshSessions, active } = await import("./tabs")
   const what = parts[2]
   if (request.method === "GET") {
+    // The plan meters alone (the page asks every few seconds while it is open): readings plus the live estimate.
+    if (what === "limits") {
+      const { limits, liveWindow } = await import("./session")
+      return json(response, 200, { fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
+    }
     if (what === "boot") {
-      const { agentList, limits } = await import("./session")
+      const { agentList, limits, liveWindow } = await import("./session")
       // The access settings are for the page's tab (`tab`), else the focused one.
       const forTab = (findSession(url.searchParams.get("tab") ?? "") ?? activeTab())?.store
       return json(response, 200, {
@@ -1732,7 +1737,7 @@ async function webApi(request, response, url, parts, who) {
             ? { key: item.key, title: `${item.title} (${accessEngineName(forTab)})`, value: !!accessFor(forTab)[item.key] }
             : { key: item.key, title: item.title, value: config[item.key] ?? item.fallback },
         ),
-        limits: { fiveHour: limits.fiveHour, week: limits.week, scoped: limits.scoped },
+        limits: { fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped },
         tabs: tabs().map((session) => webTab(session, false)),
         active: active()?.key,
         defaultModel: config.model ?? "haiku",

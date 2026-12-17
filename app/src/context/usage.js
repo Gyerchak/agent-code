@@ -263,81 +263,42 @@ export async function fetchPlanUsage(force = false, maxAge = 100_000)           
 }
 
 // ---------------------------------------------------------------------------
-// What the plan is worth. Claude Code prices every turn at API rates (total_cost_usd); set against how far the
-// weekly meter moved meanwhile, that gives "API dollars per 1 % of the weekly limit" for this account, and from
-// the plan's price the share of the API price a plan token really costs. Shared by every Agent Code window; work done
-// outside Agent Code (claude.ai, another Claude Code) also moves the meter, so the estimate errs on the expensive side.
+// What the plan is worth: API dollars per 1 % of the 5-hour and of the weekly window, measured from Claude Code's
+// transcripts (every Claude request on this computer in the window, at API prices) against Anthropic's reading of
+// that window (see planspend.js and liveWindow in session.js). Shared by every Agent Code window. Work done
+// elsewhere (claude.ai, another computer) also moves the meters, so the numbers err on the cheap side.
+// (Format 2: the earlier format summed turn totals, which counted resumed sessions' old costs again and came out
+// 50-100 times too high; it is ignored.)
 // ---------------------------------------------------------------------------
 
 const rateFile = () => path.join(sharedDir, "plan-rate.json")
+let rateCache
 function readRate() {
+  if (rateCache && Date.now() - rateCache.read < 10_000) return rateCache.rate
+  let rate = {}
   try {
-    return JSON.parse(readFileSync(rateFile(), "utf8")) ?? {}
-  } catch {
-    return {}
-  }
+    rate = JSON.parse(readFileSync(rateFile(), "utf8")) ?? {}
+  } catch {}
+  if (rate.v !== 2) rate = { v: 2 }
+  rateCache = { read: Date.now(), rate }
+  return rate
 }
-function writeRate(rate) {
+
+/** The last measured API dollars per 1 % of a window ("fiveHour" | "week"), from any window on this computer. */
+export function spendRate(kind) {
+  return readRate()[kind]
+}
+
+/** A new measurement of a window's dollars per 1 %. */
+export function storeSpendRate(kind, value) {
+  if (!(value > 0)) return
+  const rate = { ...readRate(), v: 2, [kind]: value, time: Date.now() }
+  rate.samples = (rate.samples ?? 0) + (kind === "week" ? 1 : 0)
+  rateCache = { read: Date.now(), rate }
   try {
     mkdirSync(sharedDir, { recursive: true })
     writeFileSync(rateFile(), JSON.stringify(rate))
   } catch {}
-}
-
-/** A plan-billed Claude turn cost `dollars` at API prices. */
-export function notePlanSpend(dollars) {
-  if (!(dollars > 0)) return
-  const rate = readRate()
-  writeRate({ ...rate, spent: (rate.spent ?? 0) + dollars, spent5: (rate.spent5 ?? 0) + dollars })
-  rateCache = undefined
-}
-
-let rateCache
-/** The measured API dollars per 1 % of the weekly and of the 5-hour window (read at most every 10 s). */
-export function planPerPercent() {
-  if (!rateCache || Date.now() - rateCache.time > 10_000) {
-    const rate = readRate()
-    rateCache = { time: Date.now(), week: rate.perPercent, five: rate.perPercent5 }
-  }
-  return rateCache
-}
-
-/** "Max" (read without its multiple, or the bare type "max") and "Max 5×" are one plan; "Max 5×" and "Max 20×" are not. */
-function samePlan(a, b) {
-  const x = String(a ?? "").toLowerCase()
-  const y = String(b ?? "").toLowerCase()
-  return x === y || (!!x && !!y && (x === y.split(" ")[0] || y === x.split(" ")[0]))
-}
-
-/** A fresh weekly reading (percent): once it moved 2 points, fold the dollars spent meanwhile into the estimate. */
-export function samplePlanRate(week, plan, five) {
-  rateCache = undefined
-  // The 5-hour window the same way: a reset (or first reading) starts over, 2 points of growth make a sample.
-  if (typeof five === "number") {
-    const now = readRate()
-    const other = !samePlan(now.plan, plan)
-    if (now.base5 === undefined || five < now.base5 || other) writeRate({ ...now, base5: five, spent5: 0, ...(other ? { perPercent5: undefined } : {}) })
-    else if (five - now.base5 >= 2) {
-      const sample = now.spent5 > 0 ? now.spent5 / (five - now.base5) : undefined
-      writeRate({ ...now, base5: five, spent5: 0, ...(sample ? { perPercent5: now.perPercent5 ? now.perPercent5 * 0.7 + sample * 0.3 : sample } : {}) })
-    }
-  }
-  if (typeof week !== "number") return
-  const rate = readRate()
-  // The same plan now read with its multiple ("Max" → "Max 5×"): the calibration stays, under the fuller label.
-  if (rate.plan && rate.plan !== plan && samePlan(rate.plan, plan) && String(plan).length > String(rate.plan).length) {
-    rate.plan = plan
-    writeRate(rate)
-  }
-  const other = !samePlan(rate.plan, plan)
-  // A new plan or a weekly reset starts over from here.
-  if (rate.base === undefined || week < rate.base || other) return writeRate({ ...rate, base: week, spent: 0, plan: other ? plan : rate.plan, ...(other ? { perPercent: undefined, samples: 0 } : {}) })
-  const grew = week - rate.base
-  if (grew < 2) return
-  if (!(rate.spent > 0)) return writeRate({ ...rate, base: week, spent: 0 })
-  const sample = rate.spent / grew
-  const perPercent = rate.perPercent ? rate.perPercent * 0.7 + sample * 0.3 : sample
-  writeRate({ ...rate, base: week, spent: 0, perPercent, samples: (rate.samples ?? 0) + 1, time: Date.now() })
 }
 
 // Monthly list prices of the claude.ai plans (USD); `planPrice` in the config overrides them.
@@ -350,12 +311,12 @@ const PLAN_PRICES = { pro: 20, "max 5×": 100, "max 20×": 200, max: 100 }
  */
 export function planRate(label, price) {
   const rate = readRate()
-  if (!rate.perPercent || (label && rate.plan && !samePlan(rate.plan, label))) return undefined
-  const monthly = rate.perPercent * 100 * (30.44 / 7)
+  if (!rate.week) return undefined
+  const monthly = rate.week * 100 * (30.44 / 7)
   const cost = price ?? PLAN_PRICES[String(label ?? "").toLowerCase()]
-  // Shown only once it is believable: a few readings, and a plan that comes out cheaper than the API.
-  const factor = cost && (rate.samples ?? 1) >= 3 && cost / monthly < 1 ? cost / monthly : undefined
-  return { perPercent: rate.perPercent, monthly, factor, samples: rate.samples ?? 1 }
+  // Shown only once it is believable: a plan that comes out cheaper than the API.
+  const factor = cost && cost / monthly < 1 ? cost / monthly : undefined
+  return { perPercent: rate.week, monthly, factor, samples: rate.samples ?? 1 }
 }
 
 // ---------------------------------------------------------------------------
