@@ -7,6 +7,7 @@ import { opencodeApi } from "./acp"
 import { log } from "./log"
 import { allWindowTabs, otherWindows, publishTabs, tabOffset } from "./windows"
 import { createSession, DEFAULT_MODEL, onSessionEvent, storedEffort, storeEffort,                                 } from "./session"
+import { listHarnessSessions } from "./harnesssessions"
 
 // ---------------------------------------------------------------------------
 // Tab registry: every open tab owns a Session with its own Claude Code process.
@@ -353,12 +354,14 @@ export function moveTabTo(session, index) {
 }
 
 export async function refreshSessions() {
+  let list = []
   try {
-    const list = await listSessions({ dir: app.cwd })
-    setApp("sessions", reconcile(list.sort((a, b) => b.lastModified - a.lastModified)))
+    list = await listSessions({ dir: app.cwd })
   } catch (error) {
     log("listSessions error", error)
   }
+  const all = [...list, ...listHarnessSessions(app.cwd)].sort((a, b) => b.lastModified - a.lastModified)
+  setApp("sessions", reconcile(all))
 }
 
 export function disposeAll() {
@@ -543,5 +546,4 @@ export async function setEffort(value                         ) {
   storeEffort(active().store.model, value)
   await active().setEffort(value)
 }
-
 

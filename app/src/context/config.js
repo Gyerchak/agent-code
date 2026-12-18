@@ -144,6 +144,7 @@ export function reloadConfig() {
 
 const STATE_KEYS = new Set([
   "tabs",
+  "harnessTitles",
   "sessionModels",
   "sessionEffort",
   "sessionAgentMode",
@@ -290,7 +291,6 @@ function writeConfig() {
     timer = setTimeout(writeConfig, 3000)
   }
 }
-
 
 
 

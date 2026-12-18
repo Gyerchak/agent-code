@@ -3,6 +3,8 @@ import { dataDir } from "./context/paths"
 import { ACCESS, accessEngine, accessEngineName, accessEngines, accessFor, setAccess, syncAccess } from "./context/access"
 import { TextAttributes } from "@opentui/core"
 import { authFile, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshProviders, saveKey, splitModel } from "./context/providers"
+import { harnessById } from "./context/harnesses"
+import { deleteHarnessSession, renameHarnessSession } from "./context/harnesssessions"
 import { knownSessionSpend, scanAllSpend } from "./context/spendhistory"
 import { otherWindows, sendTabs } from "./context/windows"
 import { billingLabel, catalog, CLAUDE_IDS, contextText, modelMeta, priceText, refreshCatalog, SUBAGENT_TIERS, tierModels } from "./context/catalog"
@@ -1468,19 +1470,23 @@ function DialogSessions() {
   onMount(() => void refreshSessions())
   const [typed, setTyped] = createSignal("")
   const options = createMemo(() => {
-    const list = app.sessions.map((session) => ({
-      title: (session.customTitle ?? session.summary ?? session.firstPrompt ?? session.sessionId).replace(/\s+/g, " "),
-      value: session.sessionId,
-      category: dayCategory(session.lastModified),
-      footer: (() => {
-        // What the session has cost (its subagents included), as last counted.
-        const spent = knownSessionSpend(app.cwd, session.sessionId)
-        const money = spent ? ` · $${(spent.main + spent.sub).toFixed(2)}` : ""
-        return (findTab(session.sessionId) ? "open · " : "") + relativeTime(session.lastModified) + money
-      })(),
-      // A session can be found by its id (or the start of it), as in opencode 2.3.
-      keywords: session.sessionId,
-    }))
+    const list = app.sessions.map((session) => {
+      const harness = session.engine ? (harnessById(session.engine)?.name ?? session.engine) : undefined
+      return {
+        title: (session.customTitle ?? session.summary ?? session.firstPrompt ?? session.sessionId).replace(/\s+/g, " "),
+        value: session.sessionId,
+        category: dayCategory(session.lastModified),
+        footer: (() => {
+          // What the session has cost (its subagents included), as last counted.
+          const spent = knownSessionSpend(app.cwd, session.sessionId)
+          const money = spent ? ` · $${(spent.main + spent.sub).toFixed(2)}` : ""
+          return (harness ? `${harness} · ` : "") + (findTab(session.sessionId) ? "open · " : "") + relativeTime(session.lastModified) + money
+        })(),
+        // A session can be found by its id (or the start of it), as in opencode 2.3.
+        keywords: session.sessionId,
+        engine: session.engine,
+      }
+    })
     // A full session id that isn't listed (a child session of this folder, or one from another folder).
     const id = typed().trim()
     if (SESSION_ID.test(id) && !list.some((item) => item.value === id)) {
@@ -1513,7 +1519,8 @@ function DialogSessions() {
               toast.show({ variant: "warning", message: "Close its tab before deleting this session" })
               return
             }
-            void deleteSession(option.value, { dir: app.cwd }).then(() => refreshSessions())
+            if (option.engine) void deleteHarnessSession(option.value, option.engine).then(() => refreshSessions())
+            else void deleteSession(option.value, { dir: app.cwd }).then(() => refreshSessions())
           },
         },
         {
@@ -1525,8 +1532,14 @@ function DialogSessions() {
                 title="Rename session"
                 value={option.title}
                 onConfirm={(value) => {
-                  void renameSession(option.value, value, { dir: app.cwd }).then(() => refreshSessions())
-                  findTab(option.value)?.rename(value)
+                  if (option.engine) {
+                    renameHarnessSession(option.value, value)
+                    findTab(option.value)?.rename(value)
+                    void refreshSessions()
+                  } else {
+                    void renameSession(option.value, value, { dir: app.cwd }).then(() => refreshSessions())
+                    findTab(option.value)?.rename(value)
+                  }
                   dialog.replace(() => <DialogSessions />, undefined, "large")
                 }}
               />
@@ -2279,7 +2292,7 @@ function DialogFind() {
     setBusy(true)
     const others = []
     for (const info of app.sessions) {
-      if (info.sessionId === store.sessionID) continue
+      if (info.sessionId === store.sessionID || info.engine) continue
       const items = await transcriptOf(info.sessionId)
       if (mine !== run) return
       for (const item of [...items].reverse()) {
@@ -3538,7 +3551,10 @@ export function App() {
             value={store.title}
             onConfirm={(value) => {
               const id = store.sessionID
-              if (id) void renameSession(id, value, { dir: store.cwd })
+              if (id) {
+                if (store.engine) renameHarnessSession(id, value)
+                else void renameSession(id, value, { dir: store.cwd })
+              }
               active().rename(value)
               dialog.clear()
             }}

@@ -27,6 +27,7 @@ import { acodeMcpServers } from "./mcp"
 import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshProviders, routerEnv, splitModel } from "./providers"
 import { acpEffort, acpModels, acpModes, harnessById, harnessInfo, harnessLaunch, harnessModelName } from "./harnesses"
 import { ensureHarnessSession, markHarnessSession } from "./harnesshome"
+import { harnessSessionEngine } from "./harnesssessions"
 import { modelVariants } from "./variants"
 import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
@@ -2226,6 +2227,8 @@ export function harnessSession(id                    ) {
   if (id.startsWith("ses_")) return "opencode"
   // Older sessions have no record: one Claude Code wrote a transcript for is Claude Code's, whatever its model now.
   if (claudeTranscriptExists(id)) return undefined
+  const stored = harnessSessionEngine(id)
+  if (stored) return stored
   return harnessModel(config.sessionModels?.[id])?.harness.id
 }
 

@@ -198,15 +198,19 @@ export async function ensureHarnessSession(id, sessionId) {
   if (!sessionId || !["dsh", "opencode"].includes(id)) return
   prepareHarnessHome(id)
   await migrateHarness(id)
-  if (checked(id, sessionId)) return
   try {
     if (id === "dsh") {
-      if (!findDshSession(path.join(harnessHome("dsh"), "sessions"), sessionId)) copyDshSession(sessionId)
-    } else if (id === "opencode") await copyOpencodeSession(sessionId)
+      if (findDshSession(path.join(harnessHome("dsh"), "sessions"), sessionId)) return markHarnessSession(id, sessionId)
+      if (copyDshSession(sessionId)) return markHarnessSession(id, sessionId)
+      return
+    }
+    if (checked(id, sessionId)) return
+    if (id === "opencode") {
+      if (await copyOpencodeSession(sessionId)) markHarnessSession(id, sessionId)
+    }
   } catch (error) {
     log("harness session copy", id, sessionId, String(error))
   }
-  markHarnessSession(id, sessionId)
 }
 
 // DeepSeek Harness: sessions/<escaped cwd>/<id>/ folders, copied as they are (without the lock file).
