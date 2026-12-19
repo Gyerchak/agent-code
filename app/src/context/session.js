@@ -2590,9 +2590,10 @@ export function createSession(seed             ) {
   let draftTimer
   function saveDraft(text) {
     clearTimeout(draftTimer)
+    const target = store.sessionID
     draftTimer = setTimeout(() => {
       const id = store.sessionID
-      if (!id) return
+      if (!id || draft.text !== text || (target && target !== id && !sessionChain(id).includes(target))) return
       const all = { ...(config.sessionDrafts ?? {}) }
       if (text.trim()) all[id] = text
       else if (!(id in all)) return

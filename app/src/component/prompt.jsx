@@ -932,9 +932,12 @@ export function Prompt(props                                         ) {
               ]}
               onContentChange={() => {
                 const value = input.plainText
+                // OpenTUI emits an empty change on mount. A slow session/load
+                // can still be fetching the draft when the debounce expires.
+                const initialBlank = !value && !draft.text && !session.store.ready
                 setStore("text", value)
                 draft.text = value
-                session.saveDraft?.(value)
+                if (!initialBlank) session.saveDraft?.(value)
                 if (draft.pastes.size) markPastes()
                 void updateAutocomplete()
               }}

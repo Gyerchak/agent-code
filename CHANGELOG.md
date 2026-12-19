@@ -1,5 +1,9 @@
 # Changelog
 
+## v5.47.1 — 2026-12-19
+
+- Keep saved drafts while a slow harness reconnects. Ignore the empty prompt event during startup and prevent delayed saves from overwriting a different conversation.
+
 ## v5.47.0 — 2026-12-19
 
 - Click the footer context count or open /context-limit to choose a model default or a session override. Codex uses the full supported window by default, Claude follows Small sessions, and other ACP harnesses offer optional warnings.
