@@ -1,3 +1,4 @@
+import { shownContext } from "../context/meter-motion"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { displayQuota } from "../context/codexusage"
 import { isWindows } from "../context/platform"
@@ -641,9 +642,10 @@ export function Prompt(props                                         ) {
 
   const usage = createMemo(() => {
     const parts           = []
-    if (store.context?.tokens && showDetails()) {
+    const context = shownContext(store)
+    if (context?.tokens && showDetails()) {
       parts.push(
-        `${store.context.tokens.toLocaleString()}${store.context.percent ? ` (${store.context.percent}%)` : ""}`,
+        `${context.estimated ? "~" : ""}${context.tokens.toLocaleString()}${context.percent ? ` (${context.percent}%)` : ""}`,
       )
     }
     return parts
@@ -1175,7 +1177,7 @@ export function usedText(window) {
   const used = barUsed(window)
   if (window.resetsAt && window.resetsAt <= clock()) return "0.0%"
   if (window.hit || used >= 100) return "100%"
-  return window.estimated ? `~${Math.min(99.999, used).toFixed(3)}%` : `${(Math.floor(used * 10) / 10).toFixed(1)}%`
+  return window.estimated ? `~${Math.min(99.99, used).toFixed(2)}%` : `${(Math.floor(used * 10) / 10).toFixed(1)}%`
 }
 
 /** Columns a footer UsageBar takes: "5h ▰▰▰▱▱▱ 42%" and, with `reset`, " 2h13m". */

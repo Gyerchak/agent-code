@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.42.0 — 2026-12-19
+
+- Schedule recurring stops, resumes and overnight breaks by weekday. Left-click switches to toggle them and right-click for options.
+- Show local Codex usage estimates to 0.01%, smooth the context counter and share aggregate meter readings across boxes. Confirmed Codex limits can trigger scheduled stops.
+- Separate Codex permission presets from Plan mode and Agent Code access settings. Show native worker activity, saved Codex children and child failures in Tasks.
+
 ## v5.41.0 — 2026-12-19
 
 - Click Preferences in the sidebar to pause or resume the selected entries. Right-click for five strength levels. The default treats entries as background information.

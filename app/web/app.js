@@ -494,16 +494,25 @@ const span = (ms) => {
 }
 const money = (value) => (value < 0.01 ? "<$0.01" : `$${value.toFixed(2)}`)
 
-function renderPanels() {
+function renderContext() {
   const tab = state.tab
   const context = []
-  if (tab?.context?.tokens) context.push(`${tab.context.tokens.toLocaleString()} tokens`, `${tab.context.percent ?? 0}% used`)
+  if (tab?.context?.tokens) {
+    const { tokens, max, percent, estimated } = tab.context
+    const mark = estimated ? "~" : ""
+    context.push(mark + tokens.toLocaleString() + " tokens", mark + (max ? (100 * tokens / max).toFixed(2) : percent ?? 0) + "% used")
+  }
   if (tab?.cost) context.push(`${money(tab.cost)} spent${tab.subCost ? ` · subagents ${money(tab.subCost)}` : ""}`)
   // Thinking, all agents together (two subagents thinking a minute each are two minutes).
   const thought = (tab?.thinkingMs ?? 0) + (tab?.subThinkingMs ?? 0)
   if (thought >= 1000) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}`)
-  renderControls()
   $("context").innerHTML = context.map((line) => `<div>${escape(line)}</div>`).join("") || "<div>—</div>"
+}
+
+function renderPanels() {
+  const tab = state.tab
+  renderControls()
+  renderContext()
   renderUsage()
   $("tasks").innerHTML = (tab?.tasks ?? []).map((task) => `<div>● ${escape(task.description ?? task.type ?? "task")}</div>`).join("") || "<div>none running</div>"
 }
@@ -515,16 +524,33 @@ function renderUsage() {
     if (!window) return ""
     const expired = window.resetsAt && window.resetsAt <= Date.now()
     const used = expired ? 0 : window.hit ? 100 : (window.utilization ?? 0)
-    const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + Math.min(99.999, used).toFixed(3) : (Math.floor(used * 10) / 10).toFixed(1)
-    const learning = !expired && window.learningTokens ? `+${Number(window.learningTokens).toLocaleString()} tokens · calibrating · ` : ""
+    const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + Math.min(99.99, used).toFixed(2) : (Math.floor(used * 10) / 10).toFixed(1)
+    const learning = !expired && window.intervalTokens ? `~${Number(window.intervalTokens).toLocaleString()} tokens since last % change · ` : !expired && window.learningTokens ? `+${Number(window.learningTokens).toLocaleString()} tokens · calibrating · ` : ""
     const reset = window.resetsAt ? new Date(window.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : ""
     return `<div>${escape(label)} ${percent}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${learning}${reset && !expired ? `resets ${escape(reset)}` : ""}</div>`
   }
   const box = $("usage")
-  if (box && state.tab?.quota) {
-    box.innerHTML = state.tab.quota.map((meter) => bar(meter.name, meter)).join("") || "<div>—</div>"
+  if (!box) return
+  if (state.tab?.quota) {
+    const html = state.tab.quota.map((meter) => bar(meter.name, meter)).join("") || "<div>—</div>"
+    const key = JSON.stringify([state.active, ...state.tab.quota.map((meter) => [meter.name, meter.resetsAt])])
+    if (box.dataset.meters !== key) {
+      box.dataset.meters = key
+      box.innerHTML = html
+    } else {
+      const next = document.createElement("template")
+      next.innerHTML = html
+      Array.from(next.content.children).forEach((item, index) => {
+        const current = box.children[index]
+        if (item.classList.contains("bar")) {
+          current.firstChild.style.width = item.firstChild.style.width
+          current.firstChild.className = item.firstChild.className
+        } else if (current.textContent !== item.textContent) current.textContent = item.textContent
+      })
+    }
     return
   }
+  delete box.dataset.meters
   if (!state.tab || state.tab.modelValue?.includes("/")) {
     box.textContent = "No usage reported"
     return
@@ -606,7 +632,11 @@ setInterval(async () => {
     const limits = await get(`web/limits?tab=${encodeURIComponent(key ?? "")}`)
     if (key !== state.active) return
     state.boot.limits = limits
-    if (state.tab && state.tab.key === key && limits.model === state.tab.modelValue) state.tab.quota = limits.quota
+    if (state.tab && state.tab.key === key && limits.model === state.tab.modelValue) {
+      state.tab.quota = limits.quota
+      state.tab.context = limits.context
+      renderContext()
+    }
     renderUsage()
     followBuild(limits.release)
   } catch {} finally {
@@ -629,6 +659,17 @@ function renderControls() {
     div.oncontextmenu = (event) => {
       event.preventDefault()
       void runCommandId(row.right ?? row.click)
+    }
+    if (row.right && row.right !== row.click) {
+      const options = document.createElement("button")
+      options.className = "ctl-options"
+      options.textContent = "⋯"
+      options.setAttribute("aria-label", row.label + " options")
+      options.onclick = (event) => {
+        event.stopPropagation()
+        void runCommandId(row.right)
+      }
+      div.append(options)
     }
     box.append(div)
   }

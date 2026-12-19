@@ -147,6 +147,20 @@ textarea#input { width: 100%; resize: none; border: 0; outline: none; background
 .facts { color: var(--muted); font-size: 13px; font-family: var(--mono); display: flex; flex-direction: column; gap: 3px; }
 .bar { height: 6px; background: var(--element); border-radius: 4px; overflow: hidden; margin: 2px 0 4px; }
 .bar i { display: block; height: 100%; background: var(--success); }
+@media (prefers-reduced-motion: no-preference) {
+  .bar i { transition: width 420ms ease-out; }
+}
+.controls .ctl .ctl-options {
+  margin-left: auto;
+  padding: 0 6px;
+  min-width: 28px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font-size: 18px;
+  cursor: pointer;
+}
+.controls .ctl .ctl-options:hover { background: var(--element); }
 .bar i.warn { background: var(--warning); } .bar i.bad { background: var(--error); }
 .row-buttons { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .row-buttons button, .row-buttons input { background: var(--element); border: 1px solid var(--border); border-radius: 9px; padding: 6px 10px; outline: none; }

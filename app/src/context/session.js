@@ -1,3 +1,4 @@
+import { breakEnd, nextWeekly, weeklyLabel } from "./weekly"
 import { pathToFileURL } from "node:url"
 import { acpTools } from "./acptools"
 import { linkConversation, memoryEnabled, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
@@ -37,7 +38,7 @@ import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
 import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
 import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
-import { startCodexLedger } from "./codexusage"
+import { indexedChildren, startCodexLedger } from "./codexusage"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
 // renames every Claude alias to that provider's model (and drops some), so those tabs use this list.
@@ -947,16 +948,26 @@ export const LEVELS = ["low", "medium", "high", "xhigh", "max"]
 // `frozen`: kept, not acted on.
 // ---------------------------------------------------------------------------
 
-const PLAN_WINDOWS = { fiveHour: "5-hour", week: "weekly", fable: "Fable" }
+const PLAN_WINDOWS = { codexWeek: "Codex weekly", codexFive: "Codex 5-hour", fiveHour: "5-hour", week: "weekly", fable: "Fable" }
 const fableWindow = () => (limits.scoped ?? []).find((window) => /fable/i.test(window.name ?? ""))
 export const planWindowOf = (key) => (key === "fable" ? fableWindow() : limits[key])
 export const hasFableWindow = () => !!fableWindow()
 /** How full a plan window is now, as a stop sees it: the live estimate; 0 once the window has reset; undefined
  *  before the first reading. */
-export function stopLevel(key) {
-  const exact = planWindowOf(key)
+function stopReading(key, store) {
+  if (key === "codexWeek" || key === "codexFive") {
+    const label = key === "codexWeek" ? "wk" : "5h"
+    return store?.engine === "codex" ? store.quota?.find((w) => w.primary && w.label === label) : undefined
+  }
+  if (store?.engine || (store?.model && splitModel(store.model))) return
+  return planWindowOf(key)
+}
+
+export function stopLevel(key, store) {
+  const exact = stopReading(key, store)
   if (exact?.utilization == null) return undefined
   if (exact.resetsAt && exact.resetsAt <= Date.now()) return 0
+  if (store?.engine) return exact.utilization
   return liveWindow(exact, key === "fable" ? "week" : key)?.utilization ?? 0
 }
 
@@ -1016,7 +1027,14 @@ export function setSchedule(sessionID, list) {
 }
 
 /** What an entry does, in a few words ("Stop at 22:00", "Resume at Wed 09:00"). */
+export function applicableSchedule(entry, store) {
+  if (entry.guard) return !store.engine && !store.model?.includes("/")
+  if (!entry.window) return true
+  return entry.window.startsWith("codex") ? store.engine === "codex" : !store.engine && !store.model?.includes("/")
+}
+
 export function describeEntry(entry) {
+  if (entry.weekly) return weeklyLabel(entry)
   if (entry.kind === "resume") return `Resume at ${whenText(entry.at)}`
   if (entry.guard) return `Stop near any limit at ${entry.guard}%`
   if (entry.window) return `Stop at ${PLAN_WINDOWS[entry.window]} ${entry.percent}%`
@@ -1032,7 +1050,7 @@ export function guardFor(sessionID) {
 /** The next planned resume (not a break's): automatic continues wait for it. */
 export function resumeHold(sessionID, now = Date.now()) {
   const times = scheduleOf(sessionID)
-    .filter((entry) => !entry.frozen && entry.kind === "resume" && !entry.group && entry.at > now)
+    .filter((entry) => !entry.frozen && entry.kind === "resume" && !entry.group && !entry.weekly && entry.at > now)
     .map((entry) => entry.at)
   return times.length ? Math.min(...times) : undefined
 }
@@ -1045,7 +1063,11 @@ function checkSchedules() {
     const list = scheduleOf(id)
     if (!list.length) continue
     let keep = list
-    const drop = (entry) => (keep = keep.filter((item) => item !== entry))
+    const drop = (entry) => {
+      const next = entry.weekly && nextWeekly(entry.weekly, now)
+      keep = next ? keep.map((item) => item === entry ? { ...entry, at: next } : item)
+        : keep.filter((item) => item !== entry)
+    }
     for (const entry of list) {
       if (entry.frozen) continue
       if (entry.kind === "stop" && entry.at) {
@@ -1053,13 +1075,14 @@ function checkSchedules() {
         drop(entry)
         // Checked every 10 s while the tab is open: a time this far past was missed while it was closed.
         if (now - entry.at > 120_000 || session.store.pause) continue
-        const back = entry.group ? list.find((item) => item.group === entry.group && item.kind === "resume" && !item.frozen)?.at : undefined
+        const back = entry.weekly ? breakEnd(entry) : entry.group ? list.find((item) => item.group === entry.group && item.kind === "resume" && !item.frozen)?.at : undefined
+        if (back && back <= now) continue
         session.pause(back, entry.group ? "break" : "stop", undefined, entry.group)
         session.notice?.(`${entry.group ? "Break" : "Stopped"} (schedule)${back ? `: goes on ${whenText(back)}` : ": resume when you want"}.`, "info")
       } else if (entry.kind === "stop" && entry.window && entry.percent) {
-        if (splitModel(session.store.model) || session.store.pause || (stopLevel(entry.window) ?? 0) < entry.percent) continue
+        if (session.store.pause || (stopLevel(entry.window, session.store) ?? 0) < entry.percent) continue
         drop(entry)
-        const exact = planWindowOf(entry.window)
+        const exact = stopReading(entry.window, session.store)
         const until = exact?.resetsAt && exact.resetsAt > now ? exact.resetsAt + 30_000 : undefined
         session.pause(until, "stop", [{ key: entry.window, resetsAt: exact?.resetsAt }])
         session.notice?.(`Stopped at ${PLAN_WINDOWS[entry.window]} ${entry.percent}% (schedule)${until ? `: goes on when it resets, ${whenText(until)}` : ""}.`, "info")
@@ -1068,7 +1091,7 @@ function checkSchedules() {
         // Like a stop: a time this far past was missed while the tab was closed, it doesn't resume today's pause.
         if (now - entry.at > 120_000) continue
         const pause = session.store.pause
-        if (!pause || (entry.group && pause.reason !== "break")) continue
+        if (!pause || (entry.group && pause.group !== entry.group) || (entry.weekly && pause.reason === "break")) continue
         // A limit not reset yet: a planned resume can't come earlier than the limit allows.
         if (pause.reason === "limit" && pause.until && pause.until > now) continue
         session.resume()
@@ -2732,6 +2755,7 @@ export function createSession(seed             ) {
       setStore("booting", true)
       setStore("localTools", [])
       setStore("quota", [])
+      setStore("approvalOption", undefined)
       setStore("codexStream", undefined)
       setStore("compacting", false)
       compactRequested = false
@@ -2961,6 +2985,19 @@ export function createSession(seed             ) {
     writeConversation(id, store.cwd, target?.harness, replay)
   }
 
+  function disconnectChildren(session) {
+    for (const key of session?.agents?.values() ?? []) {
+      if (!store.tasks[key]) continue
+      setStore("tasks", produce((tasks) => { delete tasks[key] }))
+      updateTool(key, (part) => {
+        part.background = false
+        part.status = "error"
+        part.error = "Harness disconnected before reporting the worker's result."
+        part.end = Date.now()
+      })
+    }
+  }
+
   function stop() {
     if (oc) {
       generation++
@@ -2972,6 +3009,7 @@ export function createSession(seed             ) {
           void oc.client.request("session/close", { sessionId: oc.id }).catch(() => {})
         } catch {}
       }
+      disconnectChildren(oc)
       saveHistory()
       oc.bridge?.close()
       oc.client.close()
@@ -3069,6 +3107,7 @@ export function createSession(seed             ) {
     const resume = [options.resume, store.sessionID].find(own)
     const previous = store.engine !== harness.id ? handOver(harness.name) : undefined
     setStore("engine", harness.id)
+    if (harness.id === "codex") startCodexLedger(codexActivity)
     setStore("commands", [])
     setStore("mcp", [])
     setStore("agents", [])
@@ -3135,16 +3174,16 @@ export function createSession(seed             ) {
     }
     const quota = (snapshot) => {
       if (gen !== generation || oc?.client !== client) return
-      setStore("quota", quotaWindows(snapshot))
-      if (harness.id === "codex") startCodexLedger(codexActivity)
+      setStore("quota", reconcile(quotaWindows(snapshot)))
+      if (store.sessionID && !store.booting) checkSchedules()
     }
     client = new AcpClient(store.cwd, {
       quota,
       update: (sessionId, update) => {
         // Subagent (child session) updates carry their own session id.
         if (gen !== generation || oc?.client !== client) return
-        if (update.sessionUpdate === "subagent_update" && (sessionId === oc.id || oc.agents.has(sessionId))) return acpAgent(update)
-        if (oc.id && sessionId !== oc.id) return acpChild(sessionId, update)
+        if (update.sessionUpdate === "subagent_update" && (!oc.id || sessionId === oc.id || oc.agents.has(sessionId))) return acpAgent(update, sessionId)
+        if (oc.agents.has(sessionId) || (oc.id && sessionId !== oc.id)) return acpChild(sessionId, update)
         handleAcp(update)
         // A turn the harness starts by itself (opencode 2.3: a background subagent or shell reporting in after
         // the prompt ended): shown as running, and ended once it goes quiet.
@@ -3154,6 +3193,7 @@ export function createSession(seed             ) {
       exit: (error) => {
         if (gen !== generation) return
         const was = oc
+        disconnectChildren(was)
         if (ocQueue.length) holdRefused(ocQueue.splice(0), false)
         ocPrompting = false
         oc = undefined
@@ -3174,7 +3214,7 @@ export function createSession(seed             ) {
     setStore("localTools", bridge ? tools.map((t) => t.name) : [])
     const learn = (result     ) => {
       if (!result || gen !== generation || oc?.client !== client) return
-      oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
+      oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result, oc.harness) ?? oc.caps.modes }
       oc.modeValue = modeValue(result, oc.caps.modes) ?? oc.modeValue
       learnSpeed(result)
     }
@@ -3362,9 +3402,34 @@ export function createSession(seed             ) {
 
   function learnSpeed(result) {
     if (!result?.configOptions) return
+    if (oc?.harness === "codex") {
+      const mode = result.configOptions.find((item) => item.id === "mode")
+      if (mode?.options?.length) {
+        const choices = mode.options.flatMap((group) => group.options ?? [group]).filter((item) => typeof item.value === "string")
+        setStore("approvalOption", reconcile({ id: mode.id, currentValue: mode.currentValue, options: choices }))
+      }
+    }
     const option = result.configOptions.find((item) => item.category === "speed" || item.id === "fast-mode")
     if (option?.options?.length) setStore("speedOption", reconcile(option))
     else setStore("speedOption", undefined)
+  }
+
+  // A native preset belongs to this Codex thread. Never infer it from an
+  // Agent Code toggle, copy it between harnesses, or widen it on leaving Plan.
+  async function setApproval(value, thread) {
+    const session = oc
+    const option = store.approvalOption
+    if (!session?.id || session.id !== thread || session.harness !== "codex" ||
+      store.status !== "idle" || !option?.options.some((item) => item.value === value)) return false
+    try {
+      const result = await session.client.request("session/set_config_option", { sessionId: thread, configId: option.id, value })
+      if (session !== oc) return false
+      if (result?.configOptions) learnSpeed(result)
+      return store.approvalOption?.currentValue === value
+    } catch (error) {
+      pushNotice("Codex preset unchanged. " + errorMessage(error), "warning")
+      return false
+    }
   }
 
   async function setSpeed(value) {
@@ -3504,7 +3569,7 @@ export function createSession(seed             ) {
 
   // ACP v1 sends a parent announcement, then updates addressed to the child's own session.
   // Keep the same Agent row and drill-down view used for Claude, including nested workers.
-  function acpAgent(update) {
+  function acpAgent(update, parent) {
     const id = update.sessionId
     if (!id || id === oc.id) return
     const key = "acp:" + id
@@ -3518,13 +3583,14 @@ export function createSession(seed             ) {
     const state = update.state?.state
     if (state === "idle") finishChild(key)
     updateTool(key, (part) => {
+      if (parent && parent !== oc.id) part.parentAgent = parent
       if (update.title) part.input.subagent_type = update.title
       if (update.description) part.input.description = update.description
       if (state === "idle") {
         const reason = update.state.stopReason
         part.background = false
         part.end = Date.now()
-        part.status = reason === "error" || reason === "cancelled" ? "error" : "completed"
+        part.status = update.state.error || reason === "error" || reason === "cancelled" ? "error" : "completed"
         part.error = part.status === "error" ? update.state.error?.message ?? reason : undefined
         const messages = store.children[key] ?? []
         part.output = messages.at(-1)?.parts?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
@@ -3534,12 +3600,24 @@ export function createSession(seed             ) {
         part.end = part.error = undefined
       }
     })
+    const part = findToolPart(key)
+    if (state === "idle") setStore("tasks", produce((tasks) => { delete tasks[key] }))
+    else if (part?.background && (!replaying || state === "running" || state === "requires_action")) {
+      setStore("tasks", key, {
+        toolUseId: key, type: "subagent", start: part.start, background: true,
+        description: [part.input.subagent_type || "Agent", part.input.description].filter(Boolean).join(" · "),
+      })
+    }
   }
 
   function acpChild(id, update) {
     const key = oc.agents.get(id)
     if (!key) return
     const kind = update.sessionUpdate
+    if (kind === "usage_update" && Number.isFinite(update.used)) {
+      updateTool(key, (part) => { part.childTokens = update.used })
+      return
+    }
     if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
       const text = update.content?.text
       if (!text) return
@@ -3597,7 +3675,7 @@ export function createSession(seed             ) {
         const text = update.content?.type === "text" ? (update.content.text ?? "") : ""
         if (!text) return
         if (!liveBase) liveBase = store.context?.tokens ?? 0
-        liveTokens(text.length)
+        if (!replaying) liveTokens(text.length)
         const source = `${update.messageId ?? ""}#`
         updateTurn((turn) => {
           turn.retry = undefined
@@ -3651,6 +3729,12 @@ export function createSession(seed             ) {
           }
         })
         const part = findToolPart(id)
+        // Tool results enter the following inference. Count only new content
+        // and reconcile against the adapter's next authoritative usage update.
+        if (store.engine === "codex" && !replaying && ocPrompting && status === "completed" && part?.output && !part.countedOutput) {
+          liveTokens(Math.min(48000, part.output.length), true)
+          updateTool(id, (tool) => { tool.countedOutput = true })
+        }
         if (status === "completed" && part) trackToolSideEffects(part.name, part.input, part.result)
         return
       }
@@ -3669,12 +3753,12 @@ export function createSession(seed             ) {
         // Exact numbers from opencode: the live estimate starts again from here.
         if (typeof update.used === "number") {
           liveBase = update.used
-          liveOutput = 0
+          liveInput = liveOutput = 0
           setStore("codexStream", undefined)
         }
         batch(() => {
           if (typeof update.used === "number" && update.size)
-            setStore("context", { tokens: update.used, percent: Math.round((update.used / update.size) * 100), max: update.size })
+            setStore("context", { estimated: false, tokens: update.used, percent: Math.round((update.used / update.size) * 100), max: update.size })
           if (typeof update.cost?.amount === "number") setStore("cost", update.cost.amount)
         })
         return
@@ -3687,7 +3771,7 @@ export function createSession(seed             ) {
       case "current_mode_update":
         // Only where plan is one of the ACP modes: Codex's ACP modes are its approval presets (read-only … full
         // access), its plan mode is a config option (below).
-        if (oc?.caps?.modes?.via === "config") return
+        if (oc?.harness === "codex" || oc?.caps?.modes?.via === "config") return
         followPlan(update.currentModeId === "plan")
         return
       case "compaction_update": {
@@ -3719,7 +3803,7 @@ export function createSession(seed             ) {
         if (oc && update.configOptions) {
           const result = { configOptions: update.configOptions }
           learnSpeed(result)
-          oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
+          oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result, oc.harness) ?? oc.caps.modes }
           // The harness changed its own plan mode (Codex's /plan): the tab follows. Only a change counts (every
           // update lists all options, a model switch too).
           const value = modeValue(result, oc.caps.modes)
@@ -3741,6 +3825,7 @@ export function createSession(seed             ) {
     if (gen !== generation) return { outcome: { outcome: "cancelled" } }
     const call = params?.toolCall ?? {}
     const id = String(call.toolCallId ?? randomUUID())
+    if (call.kind === "fetch" && !accessFor(store).web) return { outcome: { outcome: "cancelled" } }
     const child = oc?.agents?.get(params?.sessionId)
     const known = child ? store.children[child]?.flatMap((m) => m.parts ?? []).find((p) => p.id === id) : findToolPart(id)
     const name = known?.name ?? acpToolName(call.name ?? call.title, call.kind)
@@ -3833,13 +3918,24 @@ export function createSession(seed             ) {
       if (rule.enabled) {
         lines.push("When native subagents are available, coordinate independent subtasks and integrate the results.", ORCH_DELEGATION.find((item) => item.key === rule.delegation).text)
         if (rule.maxAtOnce) lines.push("Maximum concurrent agents: " + rule.maxAtOnce + ".")
+        if (rule.strategy === "model") lines.push("Keep the session reasoning level for native workers.")
+        if (rule.strategy === "effort") lines.push("Keep the session model for native workers.")
+        else if (policy.models && policy.pick) {
+          const native = (oc?.caps.models?.list ?? []).map((item) => item.id)
+          const matches = (list, model) => list.includes(model) || list.includes(store.engine + "/" + model)
+          const choices = native.filter((model) => !matches(rule.excluded, model) && (rule.pool !== "selected" || matches(rule.selected, model)))
+          if (rule.pool === "selected" && !choices.length) lines.push("No selected worker model is available. Handle the task directly.")
+          else if (choices.length && (rule.pool === "selected" || rule.excluded.length)) lines.push("Allowed native worker models: " + JSON.stringify(choices) + ".")
+          else lines.push("Choose a suitable native worker model if the harness supports model selection.")
+        }
+        lines.push("Wait for delegated results before reporting completion. State clearly if delegation was unavailable.")
         if (rule.maxPerMessage) lines.push("Maximum agents per user message: " + rule.maxPerMessage + ".")
         if (rule.review) lines.push("Review each result before relying on it.")
         if (!rule.higherEffort) lines.push("Do not exceed the session reasoning level.")
         if (!rule.strongerModels) lines.push("Do not use stronger models than the current model.")
       }
     }
-    if (policy.enabled && subagentRouting().enabled && policy.effort && policy.pick) {
+    if (policy.enabled && subagentRouting().enabled && policy.effort && policy.pick && (!rule.enabled || rule.strategy !== "model")) {
       const supported = modelVariants(store.model) ?? []
       for (const slot of routeSlots()) {
         if (slot.effort && supported.includes(slot.effort) && (!rule.enabled || rule.higherEffort ||
@@ -3904,7 +4000,8 @@ export function createSession(seed             ) {
       rememberAgentMode()
     }
     const gen = generation
-    liveOutput = 0
+    const previousContext = store.context && { ...store.context }
+    liveInput = liveOutput = 0
     liveBase = store.context?.tokens ?? 0
     ensureTurn(new Set(items.map((item) => item.id)))
     let result
@@ -3912,10 +4009,11 @@ export function createSession(seed             ) {
     let refused
     try {
       ocPrompting = true
+      if (!native && liveBase) liveTokens(prompt.reduce((n, item) => n + (item.type === "text" ? item.text?.length ?? 0 : 0), 0), true)
       result = await session.client.request("session/prompt", { sessionId: session.id, prompt })
       if (memory && result?.stopReason !== "refusal" && result?.stopReason !== "cancelled") memory.accept()
       session.contextQueue.splice(0, queued)
-      if (note) {
+      if (note && result?.stopReason !== "refusal" && result?.stopReason !== "cancelled") {
         session.baseline = promptRecord(parts)
         rememberPromptParts(session.id, parts)
       }
@@ -3930,6 +4028,7 @@ export function createSession(seed             ) {
     }
     if (gen !== generation) return
     if (refused) {
+      setStore("context", reconcile(previousContext))
       modeNote ??= pendingMode
       carryNote ??= carry
       holdRefused([...items, ...ocQueue.splice(0)], refused === "auth")
@@ -4149,7 +4248,7 @@ export function createSession(seed             ) {
     log("resume", store.sessionID, was.reason)
     setStore("pause", undefined)
     // A break that ends (at its time or by hand): what is left of it in the schedule goes too.
-    if (was.group && store.sessionID) setSchedule(store.sessionID, scheduleOf(store.sessionID).filter((entry) => entry.group !== was.group))
+    if (was.group && store.sessionID) setSchedule(store.sessionID, scheduleOf(store.sessionID).filter((entry) => entry.weekly || entry.group !== was.group))
     rememberPause()
     // Resumed by hand before the reset: the user chose to go on up to 100 % of these windows.
     if (was.reason === "limit" && (!was.until || Date.now() < was.until - 30_000)) {
@@ -4204,7 +4303,7 @@ export function createSession(seed             ) {
    */
   function pauseNearLimit() {
     const rule = guardFor(store.sessionID)
-    if (!rule.on || splitModel(store.model) || store.pause) return
+    if (!rule.on || store.engine || splitModel(store.model) || store.pause) return
     const at = rule.at
     const own = (limits.scoped ?? []).filter((w) => onModel(store, w.name))
     const windows = [
@@ -5036,11 +5135,11 @@ export function createSession(seed             ) {
         toolUseID: opts.toolUseID,
       })
     }
-    if (store.mode !== "plan" && [...autoAllows.values()].some((check) => check(toolName, input))) {
+    if (store.approvalOption?.currentValue !== "read-only" && store.mode !== "plan" && [...autoAllows.values()].some((check) => check(toolName, input))) {
       return Promise.resolve({ behavior: "allow", updatedInput: input, toolUseID: opts.toolUseID })
     }
     // "Allow everything" setting: approve every tool except the ones that need the user (questions, leaving plan mode).
-    if (access.autoAllow && toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode" && store.mode !== "plan") {
+    if (access.autoAllow && store.approvalOption?.currentValue !== "read-only" && toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode" && store.mode !== "plan") {
       return Promise.resolve({ behavior: "allow", updatedInput: input, toolUseID: opts.toolUseID })
     }
     return new Promise((resolve) => {
@@ -5244,7 +5343,18 @@ export function createSession(seed             ) {
 
   /** Open a subagent in this tab's subagent view; one whose conversation isn't in memory comes from its saved log. */
   function openSubagent(id) {
-    if (id && !store.children[id]?.length && store.sessionID) {
+    if (id?.startsWith("acp:") && store.engine === "codex" && !store.children[id]?.length) {
+      const row = indexedChildren(store).find((child) => "acp:" + child.id === id)
+      if (row) {
+        const saved = nativeHistory("codex", row.id, store.cwd)
+        if (saved?.length) setStore("children", id, saved)
+        if (!findToolPart(id)) setStore("logParts", id, {
+          type: "tool", name: "Agent", id, input: { subagent_type: row.agent_role || "Codex", description: row.agent_nickname || row.model },
+          status: "completed", output: saved?.length ? undefined : "No local transcript available.",
+        })
+      }
+    }
+    if (id && !id.startsWith("acp:") && !store.children[id]?.length && store.sessionID) {
       const log = subagentLogs(store.cwd, store.sessionID).find((item) => item.toolUseId === id)
       if (log) return showSubagentLog(log)
     }
@@ -5350,7 +5460,7 @@ export function createSession(seed             ) {
     try {
       const usage = await source.q.getContextUsage()
       if (source !== current || !usage?.totalTokens) return
-      setStore("context", { tokens: usage.totalTokens, percent: Math.round(usage.percentage), max: usage.maxTokens })
+      setStore("context", { estimated: false, tokens: usage.totalTokens, percent: Math.round(usage.percentage), max: usage.maxTokens })
     } catch (error) {
       log("context error", error)
       return
@@ -5619,6 +5729,7 @@ export function createSession(seed             ) {
   // Live context while a reply streams: the request's input tokens (message_start) plus an estimate of the
   // output so far (~4 characters a token). The exact numbers replace it when the step ends.
   let liveBase = 0
+  let liveInput = 0
   let liveOutput = 0
   let liveShown = 0
 
@@ -5848,23 +5959,24 @@ export function createSession(seed             ) {
     // the main chat is mid-turn (their requests don't send the main chat's live rate-limit events).
     const tasks = Object.keys(store.tasks).length
     if (tasks) lastWork = Date.now()
-    if (store.status === "running" || tasks) readSubagentSpend()
+    if (!store.engine && (store.status === "running" || tasks)) readSubagentSpend()
   }, 2000)
   spendPoll.unref?.()
 
-  function liveTokens(chars        ) {
+  function liveTokens(chars, input = false) {
     if (!chars) return
-    liveOutput += chars / 4
+    if (input) liveInput += chars / 4
+    else liveOutput += chars / 4
     if (currentStreamMessage) noteSpend(currentStreamMessage, store.modelId, { output_tokens: Math.round(liveOutput) })
     // At most a few updates a second.
-    if (Date.now() - liveShown < 250) return
+    if (Date.now() - liveShown < (store.engine ? 80 : 250)) return
     liveShown = Date.now()
     if (store.engine === "codex" && !replaying && ocPrompting) {
-      setStore("codexStream", { since: store.codexStream?.since ?? liveShown, tokens: Math.round(liveOutput) })
+      setStore("codexStream", { since: store.codexStream?.since ?? liveShown, tokens: Math.round(liveInput + liveOutput), units: liveInput + liveOutput * 5 })
     }
     if (!liveBase) return
-    const tokens = Math.round(liveBase + liveOutput)
-    setStore("context", (prev) => ({ tokens, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
+    const tokens = Math.round(liveBase + liveInput + liveOutput)
+    setStore("context", (prev) => ({ tokens, estimated: true, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
   }
 
   let streamFirst = 0
@@ -5877,10 +5989,10 @@ export function createSession(seed             ) {
         const usage = event.message?.usage
         noteSpend(currentStreamMessage, event.message?.model, usage)
         const input = (usage?.input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0)
-        liveOutput = 0
+        liveInput = liveOutput = 0
         if (input > 0) {
           liveBase = input
-          setStore("context", (prev) => ({ tokens: input, percent: prev?.max ? Math.round((input / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
+          setStore("context", (prev) => ({ estimated: false, tokens: input, percent: prev?.max ? Math.round((input / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
         } else liveBase = store.context?.tokens ?? 0
         return
       }
@@ -6104,11 +6216,11 @@ export function createSession(seed             ) {
     if (msg?.id && msg.usage && msg.model !== "<synthetic>") noteSpend(msg.id, msg.model, msg.usage)
     if (message.context_usage) {
       const usage = message.context_usage
-      setStore("context", { tokens: usage.total_tokens, percent: usage.percentage, max: usage.raw_max_tokens })
+      setStore("context", { estimated: false, tokens: usage.total_tokens, percent: usage.percentage, max: usage.raw_max_tokens })
     } else if (msg.usage) {
       const u = msg.usage
       const tokens = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0)
-      if (tokens > 0) setStore("context", (prev) => ({ tokens, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
+      if (tokens > 0) setStore("context", (prev) => ({ estimated: false, tokens, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
     }
     if (msg.model && msg.model !== "<synthetic>") setStore("modelId", msg.model)
     updateTurn((turn) => {
@@ -6330,6 +6442,7 @@ export function createSession(seed             ) {
     setEffort,
     setFast,
     setSpeed,
+    setApproval,
     forkAcp,
     setMode,
     cycleAgent,

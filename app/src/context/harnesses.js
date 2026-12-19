@@ -119,9 +119,10 @@ export function acpEffort(result) {
  * The mode option (build/plan, read-only, …) of an ACP session. An option with a real "plan" value comes first: Codex
  * has both an approval mode (read-only … full access) and a collaboration mode (default/plan).
  */
-export function acpModes(result) {
+export function acpModes(result, harness) {
   const all = result?.configOptions ?? []
   const planning = all.find((item) => /mode/.test(`${item.id} ${item.category ?? ""}`) && flatOptions(item.options ?? []).some((choice) => choice?.value === "plan"))
+  if (harness === "codex" && !planning) return undefined
   const option = planning ?? all.find((item) => item.id === "mode" || item.category === "mode")
   if (option?.options?.length) return { via: "config", configId: option.id, values: flatOptions(option.options).map((item) => item.value) }
   const modes = result?.modes?.availableModes

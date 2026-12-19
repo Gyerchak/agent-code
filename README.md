@@ -152,6 +152,23 @@ manual memory edits send no prompt. Model inference and content sent with a futu
 - `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
   routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
   tools determine what they can enforce.
+- **Sidebar switches** toggle on left-click. Right-click for options or tap **⋯** on the web.
+  Access and Remote connect open menus. Ctrl+click Access to copy Agent Code settings.
+- **Schedules** opens with `/schedules`. Choose a weekly stop, resume or break, pick local times and
+  weekdays, then save. An earlier end time means the following day. Left-click a saved rule to
+  pause it, right-click to edit. Break toggles an immediate pause. Keep the tab open for events.
+  Missed events older than two minutes are skipped. A recurring resume never delays a limit reset.
+- **Codex usage** shows confirmed percentages and local estimates such as `~4.12%`. A tilde also
+  marks approximate context counts between usage reports. Estimates require calibration and may
+  change when the provider reports usage. Windows and boxes share aggregate meter data by reset
+  time. Chat records stay in each store. Codex percentage stops rely on confirmed readings.
+- **Codex permissions** are under `/access` in a connected Codex thread. The adapter supplies the
+  available sandbox and approval presets. Changing a preset requires confirmation. Syncing Agent
+  Code preferences leaves the native preset alone. Install, download, test and question settings
+  guide the agent. They cannot guarantee that the harness asks before each action.
+- **Tasks** shows live subagents reported by the harness. Codex children found only in the local
+  index appear as saved threads. Orchestrator limits are requests to native agents. Availability,
+  model choice and the permissions inherited by workers depend on the adapter and parent session.
 - **Preferences** in the sidebar switches all selected preferences off or on with a left click.
   Right-click to choose **Be aware** (background information, the default), **When best**,
   **When necessary**, **Whenever possible** or **Only**. Ctrl+click or type `/preferences` to

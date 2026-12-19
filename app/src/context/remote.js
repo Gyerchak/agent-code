@@ -733,7 +733,7 @@ function checkChanges() {
     try {
       controls = JSON.stringify(controlRows(session.store, phoneServerState()).map(({ color, ...row }) => row))
     } catch {}
-    const sig = `${controls}:${messages.length}:${last?.type === "assistant" ? last.parts.length : 0}:${grows}:${last?.error ?? ""}:${flags}:${session.store.status}:${session.store.permissions.length}:${!!session.store.pause}`
+    const sig = `${controls}:${Object.keys(session.store.tasks ?? {}).join(",")}:${messages.length}:${last?.type === "assistant" ? last.parts.length : 0}:${grows}:${last?.error ?? ""}:${flags}:${session.store.status}:${session.store.permissions.length}:${!!session.store.pause}`
     if (signatures.get(session.key) !== sig) {
       signatures.set(session.key, sig)
       broadcast("tab", { key: session.key })
@@ -1681,7 +1681,7 @@ function webQuota(s) {
   const go = s.model?.startsWith("opencode-go/") && !s.engine
   return go
     ? ["rolling", "weekly", "monthly"].filter((key) => catalog.go?.[key]).map((key) => ({ name: key, ...catalog.go[key] }))
-    : s.engine ? displayQuota(s) : undefined
+    : s.engine ? displayQuota(s, false) : undefined
 }
 
 function webTab(session, full) {
@@ -1757,7 +1757,7 @@ async function webApi(request, response, url, parts, who) {
     if (what === "limits") {
       const { limits, liveWindow } = await import("./session")
       const tab = findSession(url.searchParams.get("tab") ?? "")?.store
-      return json(response, 200, { release: webRelease(), quota: webQuota(tab), model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
+      return json(response, 200, { release: webRelease(), quota: webQuota(tab), context: tab?.context, model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
     }
     if (what === "boot") {
       const { agentList, limits, liveWindow } = await import("./session")

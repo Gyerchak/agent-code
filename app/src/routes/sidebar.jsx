@@ -1,3 +1,4 @@
+import { shownContext } from "../context/meter-motion"
 import { PlanRow } from "../component/control-row"
 import { TextAttributes } from "@opentui/core"
 import { accessEngineName } from "../context/access"
@@ -105,12 +106,12 @@ export function ContextSection() {
         <text fg={theme.text}>
           <b>Context</b>
         </text>
-        <Show when={store.context}>
+        <Show when={shownContext(store)}>
           {(context                                                        ) => (
             <>
-              <text fg={theme.textMuted}>{context().tokens.toLocaleString()} tokens</text>
+              <text fg={theme.textMuted}>{context().estimated ? "~" : ""}{context().tokens.toLocaleString()} tokens</text>
               <Show when={context().percent}>
-                <text fg={theme.textMuted}>{context().percent}% used</text>
+                <text fg={theme.textMuted}>{context().estimated ? "~" : ""}{context().percent}% used</text>
               </Show>
             </>
           )}
@@ -138,6 +139,9 @@ function Meter(props                                             ) {
       {(w                       ) => (
         <box>
           <UsageBar label={props.label} window={w()} width={Math.max(4, Math.min(18, 26 - props.label.length))} reset={false} />
+          <Show when={w().intervalTokens && w().resetsAt > clock()}>
+            <text fg={theme.textMuted}>~{w().intervalTokens.toLocaleString()} tokens since last % change</text>
+          </Show>
           <Show when={w().learningTokens && w().resetsAt > clock()}>
             <text fg={theme.textMuted}>+{w().learningTokens.toLocaleString()} tokens · calibrating</text>
           </Show>
@@ -281,7 +285,7 @@ export function TasksSection() {
                   <box flexDirection="row" gap={1} onMouseUp={() => (entry.part ? openChild(entry.part) : runCommand("tasks.list"))}>
                     <Show
                       when={entry.running}
-                      fallback={<text flexShrink={0} fg={entry.failed ? theme.error : theme.textMuted}>{entry.failed ? "✗" : "✓"}</text>}
+                      fallback={<text flexShrink={0} fg={entry.failed ? theme.error : theme.textMuted}>{entry.indexed ? "◇" : entry.failed ? "✗" : "✓"}</text>}
                     >
                       <Spinner color={entry.kind === "subagent" || entry.kind === "remote" ? theme.secondary : theme.textMuted} />
                     </Show>
@@ -467,13 +471,13 @@ function ControlRow(props) {
   )
 }
 
-/** Schedules: how much is planned for this tab; a click lists it all, a right click freezes / unfreezes it all. */
+/** Schedules: how much is planned for this tab; click to toggle, right click to edit. */
 export const SchedulesRow = () => <ControlRow id="schedules" />
 /** Resume at: the next planned resume (a break's own is on the Break row). */
 export const ResumeRow = () => <ControlRow id="resume" />
 /** Stop at: the closest planned stop (a time, then a limit level, then near any limit). */
 export const StopAfterRow = () => <ControlRow id="stop" />
-/** Break (it was "Pause"): stop, then resume; ctrl+click stops at once; on a break a click goes on now. */
+/** Break (it was "Pause"): click to pause or resume, right click to schedule. */
 export const PauseBar = () => <ControlRow id="break" />
 
 /** One switch row of the sidebar's footer: a click runs `toggle`, a right click `settings`. */
@@ -510,7 +514,7 @@ export function AutoResumeToggle() {
     <SwitchRow
       on={on()}
       label={on() ? `Auto-resume on · ${one() ? "one at a time" : "all tabs"}` : "Auto-resume off"}
-      hint={one() ? "all tabs" : "one at a time"}
+      hint="options"
       toggle="auto.resume.toggle"
       settings="auto.resume.mode"
     />
@@ -544,20 +548,16 @@ export function FableReturnToggle() {
   )
 }
 
-/**
- * Orchestrator mode (with Subagent routing): a click opens its settings — the "Usage" and "Subagent routing" tabs —
- * a right click turns orchestrator mode on or off.
- */
 export function OrchestratorToggle() {
-  const on = () => (configRevision(), orchestrator().enabled)
+  const on = () => (configRevision(), config.subagents !== false && orchestrator().enabled)
   const routing = () => (configRevision(), subagentRouting().enabled)
   return (
     <SwitchRow
-      on={on() || routing()}
-      label={`Orchestrator mode ${on() ? "on" : "off"}${routing() ? " · routing on" : ""}`}
-      hint="on/off"
-      toggle="orchestrator.settings"
-      settings="orchestrator.toggle"
+      on={on()}
+      label={`Orchestrator mode ${on() ? "on" : "off"}${!store.engine && routing() ? " · routing on" : ""}`}
+      hint="options"
+      toggle="orchestrator.toggle"
+      settings="orchestrator.settings"
     />
   )
 }
@@ -592,8 +592,7 @@ export function RemoteConnectRow() {
 }
 
 /**
- * Access settings of the tab's harness, right above the harness line: a click opens them (a tab per harness), a right
- * click copies them to the other harnesses (after a yes/no, with the harnesses to pick).
+ * Access settings of the tab's harness, right above the harness line: a click opens them (a tab per harness), a Ctrl+click copies them to the other harnesses (after a yes/no, with the harnesses to pick).
  */
 export function AccessRow() {
   const [hover, setHover] = createSignal(false)
@@ -604,13 +603,13 @@ export function AccessRow() {
       backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
       onMouseOver={() => setHover(true)}
       onMouseOut={() => setHover(false)}
-      onMouseUp={(event) => runCommand(event?.button === 2 ? "access.sync" : "access.settings")}
+      onMouseUp={(event) => runCommand(event?.modifiers?.ctrl ? "access.sync" : "access.settings")}
     >
       <text fg={theme.text} wrapMode="none" truncate>
         <span style={{ fg: theme.primary }}>⚙</span>
         {`  Access · ${accessEngineName(store)}`}
         <Show when={hover()}>
-          <span style={{ fg: theme.textMuted }}> (right click: copy to the others)</span>
+          <span style={{ fg: theme.textMuted }}> (Ctrl+click to copy)</span>
         </Show>
       </text>
     </box>

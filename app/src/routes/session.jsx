@@ -1,3 +1,4 @@
+import { indexedChildren } from "../context/codexusage"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { spawn } from "node:child_process"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
@@ -87,9 +88,21 @@ export function taskEntries()              {
     title: subagentTitle(part),
     running: isRunning(part),
     failed: part.status === "error",
-    detail: isRunning(part) ? part.childTitle?.slice(0, 30) : part.children ? `${part.children} tools` : undefined,
+    detail: [isRunning(part) ? part.childTitle?.slice(0, 24) : part.children ? part.children + " tools" : "",
+      part.childTokens ? part.childTokens.toLocaleString() + " ctx" : ""].filter(Boolean).join(" · "),
     part: part.id,
   }))
+  for (const child of indexedChildren(store)) {
+    const id = "acp:" + child.id
+    if (agents.some((part) => part.id === id)) continue
+    // An indexed thread can be open but idle. Only adapter events establish
+    // that an agent is currently working.
+    out.push({
+      key: "agent:" + id, part: id, kind: "subagent", indexed: true, running: false,
+      title: child.agent_nickname || child.agent_role || "Codex " + child.id.slice(0, 8),
+      detail: [child.model, (child.tokens_used ?? 0).toLocaleString() + " tokens"].filter(Boolean).join(" · "),
+    })
+  }
   // Background shells, monitors and workflows from the conversation itself, so they stay listed once finished.
   const toolTasks = new Set()
   for (const message of store.messages) {
@@ -132,7 +145,7 @@ export function titlecase(text        ) {
 
 export function subagentTitle(part          ) {
   const type = titlecase(typeof part.input.subagent_type === "string" ? part.input.subagent_type : "General")
-  return `${type} Subagent — ${part.input.description ?? ""}`
+  return (part.parentAgent ? "↳ " : "") + type + " Subagent" + (part.input.description ? " — " + part.input.description : "")
 }
 
 /** Subagent result text without Claude Code's hand-back framing and trailing agent id. */

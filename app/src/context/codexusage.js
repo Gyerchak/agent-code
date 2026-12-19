@@ -1,4 +1,9 @@
-import { stat } from "node:fs/promises"
+import { createHash } from "node:crypto"
+import { readdir, readFile, stat } from "node:fs/promises"
+import { atomicText } from "./conversations"
+import { stateDir } from "./paths"
+import { meterValue } from "./meter-motion"
+import { codexChildRows } from "./harnesssessions"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { createSignal } from "solid-js"
@@ -12,14 +17,85 @@ const root = harnessHome("codex")
 const sessions = path.resolve(root, "sessions") + path.sep
 const files = new Map()
 const [samples, publish] = createSignal(new Map())
+const [indexed, setIndexed] = createSignal([])
+export function indexedChildren(store) {
+  if (store.engine !== "codex" || !store.sessionID) return []
+  return indexed().filter((child) => child.parent === store.sessionID && child.cwd === store.cwd)
+}
 let listed = 0
 let started = false
 let active = []
+
+// One small aggregate per store, shared by windows and boxes. No session ids,
+// paths, prompts, tool data or individual transcript entries leave their store.
+const directory = path.join(process.env.ACODE_SHARED_STATE || stateDir, "codex-meters")
+const filename = createHash("sha256").update(root).digest("hex").slice(0, 20) + ".json"
+let lastSaved
+let local = new Map()
+let lastShared = 0
+
+// Reset timestamps can vary by several seconds between successive updates.
+function matching(map, key) {
+  if (map.has(key)) return map.get(key)
+  const [id, reset] = key.split("/")
+  for (const [other, value] of map) {
+    const [meter, time] = other.split("/")
+    if (id === meter && Math.abs(Number(reset) - Number(time)) <= 5000) return value
+  }
+}
+
+async function share() {
+  lastShared = Date.now()
+  const combined = new Map()
+  const merge = (entries) => {
+    for (const [key, s] of entries) {
+      if (!(Number(key.split("/")[1]) > Date.now()) || !Number.isFinite(s?.time) || !Number.isFinite(s.units) || !Number.isFinite(s.tokens)) continue
+      const prior = matching(combined, key)
+      if (!prior) combined.set(key, { ...s })
+      else {
+        const rate = prior.steps?.length > (s.steps?.length ?? 0) ? prior.per : s.per || prior.per
+        if (s.used === prior.used) {
+          prior.units += s.units
+          prior.tokens += s.tokens
+          prior.time = Math.max(prior.time, s.time)
+          prior.changedAt = Math.max(prior.changedAt, s.changedAt)
+        } else if (s.time > prior.time) Object.assign(prior, s)
+        prior.per = rate
+      }
+    }
+  }
+  merge(local)
+  try {
+    if (!lastSaved && local.size) {
+      try {
+        const prior = new Map(JSON.parse(await readFile(path.join(directory, filename), "utf8")))
+        for (const [key, s] of local) {
+          const previous = matching(prior, key)
+          if (!s.steps.length && previous?.per > 0) {
+            s.per = previous.per
+            matching(combined, key).per = previous.per
+          }
+        }
+      } catch {}
+    }
+    const data = JSON.stringify([...local])
+    if (data !== lastSaved && (local.size || lastSaved)) {
+      atomicText(path.join(directory, filename), data)
+      lastSaved = data
+    }
+    for (const file of await readdir(directory)) {
+      if (file === filename || !/^[a-f0-9]{20}\.json$/.test(file)) continue
+      try { merge(JSON.parse(await readFile(path.join(directory, file), "utf8"))) } catch {}
+    }
+  } catch {}
+  publish(combined)
+}
 
 function discover() {
   let db
   try {
     db = new DatabaseSync(path.join(root, "state_5.sqlite"), { readOnly: true })
+    try { setIndexed(codexChildRows(db)) } catch {}
     // Include child threads and resumed conversations even in older date folders.
     const rows = db.prepare(`select rollout_path from threads where archived = 0
       and updated_at >= ? order by updated_at desc limit 64`).all(Math.floor(Date.now() / 1000) - 7 * 86400)
@@ -87,11 +163,12 @@ function calculate() {
     const fingerprint = [key, time, used, units].join(":")
     if (seen.has(fingerprint)) continue
     seen.add(fingerprint)
-    let s = result.get(key)
-    if (!s || used < s.used) {
+    let s = matching(result, key)
+    if (!s) {
       result.set(key, { used, time, changedAt: time, units: 0, tokens: 0, steps: [] })
       continue
     }
+    if (used < s.used) continue
     s.units += units
     s.tokens += tokens
     s.time = time
@@ -110,7 +187,12 @@ function calculate() {
     s.used = used
     s.units = s.tokens = 0
   }
-  publish(result)
+  for (const [key, s] of result) {
+    // The rolling file tail can eventually lose the last full interval.
+    const previous = matching(local, key)
+    if (!s.steps.length && previous?.per) s.per = previous.per
+  }
+  local = result
 }
 
 // One reader per process regardless of tab count. An idle window still follows
@@ -125,29 +207,31 @@ export function startCodexLedger(activity) {
       return
     }
     try {
-      const refresh = Date.now() - listed > (running ? 2000 : 15000)
+      const refresh = Date.now() - listed > (running ? 1200 : 8000)
       if (refresh) discover()
       let changed = false
       for (const file of refresh ? active : active.slice(0, 12)) {
         try { if (await ingest(file)) changed = true } catch {}
       }
       if (changed || refresh) calculate()
+      if (changed || refresh || Date.now() - lastShared > 900) await share()
     } catch {
       // The state DB may not exist yet or may be locked by Codex.
       listed = Date.now()
     }
-    setTimeout(tick, running ? 250 : 1500).unref?.()
+    setTimeout(tick, running ? 200 : 1100).unref?.()
   }
   void tick()
 }
 
-export function displayQuota(store) {
+export function displayQuota(store, animate = true) {
   const quota = store.quota ?? []
   if (store.engine !== "codex") return quota
   const latest = samples()
   return quota.map((meter) => {
     if (!meter.primary || !(meter.resetsAt > Date.now()) || !Number.isInteger(meter.utilization) || meter.utilization >= 100) return meter
-    const s = latest.get(meter.meterId + "/" + meter.resetsAt)
+    const key = meter.meterId + "/" + meter.resetsAt
+    const s = matching(latest, key)
     if (!s) return meter
     // Another tab can receive a new whole reading first. An ACP correction
     // always wins over a prior local record from that same window.
@@ -156,10 +240,16 @@ export function displayQuota(store) {
     if (s.used >= 100) return base
     // Drop the provisional output as soon as the inference appears on disk
     // or an ACP usage_update retires it, whichever happens first.
-    const pending = store.codexStream?.since > s.time ? store.codexStream.tokens : 0
+    const stream = store.codexStream?.since > s.time ? store.codexStream : undefined
+    const pending = stream?.tokens ?? 0
     if (!s.tokens && !pending) return base
     if (!s.per) return { ...base, learningTokens: s.tokens + pending }
-    const extra = Math.min(0.999, (s.units + pending * 5) / s.per)
-    return { ...base, utilization: s.used + extra, estimated: true }
+    // Ease toward the next boundary instead of pinning the estimate at .99
+    // for the remainder of an unusually long interval.
+    const ratio = (s.units + (stream?.units ?? pending * 5)) / s.per
+    const extra = ratio <= 0.9 ? ratio : 1 - 0.1 / (1 + (ratio - 0.9) * 10)
+    const target = s.used + Math.min(0.99, extra)
+    const display = animate ? meterValue("quota/" + store.sessionID + "/" + key, target, 750) : target
+    return { ...base, utilization: Math.max(s.used, display), estimated: true, intervalTokens: s.tokens + pending }
   })
 }

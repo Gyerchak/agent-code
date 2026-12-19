@@ -1,3 +1,5 @@
+import { openWeekly } from "./component/weekly"
+import { freezeEntry, weeklyLabel } from "./context/weekly"
 import { copyText } from "./context/clipboard"
 import { forgetConversation, memoryEnabled } from "./context/conversations"
 import { currentClaudeModels, modelOrder, providerOrder } from "./context/modelpicker"
@@ -53,7 +55,7 @@ import {
   toggleThinking,
 } from "./context/app"
 import { allCommands, dispatchKey, leaderActive, onCommandError, runCommand, shortcut, useLayer } from "./context/keymap"
-import { AGENTS, agentIndex, agentList, autoResumeChanged, claudeModelList, FABLE_FAMILIES, fableFallback, fableUpgrade, limits, limitWasReset, onSessionEvent, ORCH_DELEGATION, ORCH_POOLS, ORCH_STRATEGIES, orchestrator, describeEntry, guardFor, hasFableWindow, newEntryId, scheduleOf, setSchedule, stopLevel, untilText, whenText, pollPlanUsage, ROUTE_KINDS, ROUTE_LEVELS, strongerModel, subagentRouting, useLimitReset } from "./context/session"
+import { AGENTS, agentIndex, agentList, autoResumeChanged, claudeModelList, FABLE_FAMILIES, fableFallback, fableUpgrade, limits, limitWasReset, onSessionEvent, ORCH_DELEGATION, ORCH_POOLS, ORCH_STRATEGIES, orchestrator, applicableSchedule, describeEntry, guardFor, hasFableWindow, newEntryId, scheduleOf, setSchedule, stopLevel, untilText, whenText, pollPlanUsage, ROUTE_KINDS, ROUTE_LEVELS, strongerModel, subagentRouting, useLimitReset } from "./context/session"
 import {
   active,
   app,
@@ -439,7 +441,7 @@ function parseWhen(text, from = Date.now()) {
   return undefined
 }
 
-const WINDOW_TITLES = { fiveHour: "5-hour limit", week: "weekly limit", fable: "Fable limit" }
+const WINDOW_TITLES = { codexWeek: "Codex weekly limit", codexFive: "Codex 5-hour limit", fiveHour: "5-hour limit", week: "weekly limit", fable: "Fable limit" }
 
 // ---------------------------------------------------------------------------
 // Schedules (sidebar rows above Access: Schedules, Resume at, Stop at, Break)
@@ -476,12 +478,22 @@ function askTime(title, then, from) {
 function freezeKind(kind) {
   const sid = store.sessionID
   const list = scheduleOf(sid)
-  const hit = (entry) => kind === "all" || kindOf(entry) === kind
+  const hit = (entry) => applicableSchedule(entry, store) && (kind === "all" || kindOf(entry) === kind)
   const chosen = list.filter(hit)
-  if (!chosen.length) return toast.show({ variant: "info", message: "Nothing planned there yet" })
+  if (!chosen.length) return runCommand(kind === "all" ? "schedules" : "schedule." + kind)
   const freeze = chosen.some((entry) => !entry.frozen)
-  setSchedule(sid, list.map((entry) => (hit(entry) ? { ...entry, frozen: freeze || undefined } : entry)))
+  setSchedule(sid, list.map((entry) => (hit(entry) ? freezeEntry(entry, freeze) : entry)))
   toast.show({ variant: "info", message: `${freeze ? "Frozen (kept, not acted on)" : "Active again"}: ${chosen.length} planned ${kind === "all" ? "" : `${kind} `}entr${chosen.length === 1 ? "y" : "ies"}` })
+}
+
+function weeklySchedule(kind, edit, done) {
+  openWeekly(kind, edit?.weekly, (weekly, at) => {
+    const group = kind === "break" ? edit?.group ?? newEntryId() : undefined
+    const entry = { id: edit?.id ?? newEntryId(), kind: group ? "stop" : kind, group, weekly, at, frozen: edit?.frozen }
+    addToSchedule([entry], edit ? [edit.id] : [])
+    toast.show({ variant: "success", message: weeklyLabel(entry) })
+    done?.()
+  })
 }
 
 const openSchedules = () => dialog.push(() => <DialogSchedules />, undefined, "large")
@@ -495,7 +507,7 @@ function DialogSchedules() {
   const refresh = () => setTick((n) => n + 1)
   const list = () => (tick(), configRevision(), scheduleOf(store.sessionID))
   const options = createMemo(() => {
-    const all = list()
+    const all = list().filter((entry) => applicableSchedule(entry, store))
     const rows = []
     const seen = new Set()
     for (const entry of [...all].sort(entryOrder)) {
@@ -507,7 +519,7 @@ function DialogSchedules() {
         const back = parts.find((item) => item.kind === "resume")
         const frozen = parts.every((item) => item.frozen)
         rows.push({
-          title: `Break ${stop ? whenText(stop.at) : "(on now)"} → ${back ? whenText(back.at) : "until you resume"}`,
+          title: stop?.weekly ? weeklyLabel(stop) : `Break ${stop ? whenText(stop.at) : "(on now)"} → ${back ? whenText(back.at) : "until you resume"}`,
           value: `group:${entry.group}`,
           category: "Breaks",
           footer: frozen ? "frozen" : untilText((stop ?? back).at),
@@ -526,6 +538,7 @@ function DialogSchedules() {
     }
     return [
       ...rows,
+      ...["stop", "resume", "break"].map((kind) => ({ title: "Weekly " + kind + "…", value: "weekly:" + kind, category: "Repeat by weekday" })),
       { title: "Plan a stop…", value: "add:stop", category: "Add", description: "a time, a limit level, or near any limit each time", gutter: <text fg={theme.textMuted}>{" + "}</text> },
       { title: "Plan a resume…", value: "add:resume", category: "Add", description: "automatic continues wait for it, never earlier", gutter: <text fg={theme.textMuted}>{" + "}</text> },
       { title: "Plan a break…", value: "add:break", category: "Add", description: "stop now or later, then resume (or not)", gutter: <text fg={theme.textMuted}>{" + "}</text> },
@@ -549,6 +562,7 @@ function DialogSchedules() {
     const ids = idsOf(value)
     if (!ids.length) return false
     const entry = list().find((item) => item.id === ids[0])
+    if (entry.weekly) return weeklySchedule(kindOf(entry), entry, refresh)
     if (entry.group) dialog.push(() => <DialogBreak edit={entry.group} onDone={refresh} />)
     else if (entry.kind === "resume") dialog.push(() => <DialogAddResume edit={entry} onDone={refresh} />)
     else dialog.push(() => <DialogAddStop edit={entry} onDone={refresh} />)
@@ -561,6 +575,7 @@ function DialogSchedules() {
       emptyText="Nothing planned"
       onSelect={(option) => {
         const [type, id] = option.value.split(":")
+        if (type === "weekly") return weeklySchedule(id, undefined, refresh)
         if (type === "add") {
           if (id === "stop") return dialog.push(() => <DialogAddStop onDone={refresh} />)
           if (id === "resume") return dialog.push(() => <DialogAddResume onDone={refresh} />)
@@ -568,13 +583,13 @@ function DialogSchedules() {
         }
         if (type === "push") return dialog.push(() => <DialogPushSchedules />)
         if (type === "clear") {
-          setSchedule(store.sessionID, [])
-          toast.show({ variant: "info", message: "Nothing planned for this tab now" })
+          setSchedule(store.sessionID, list().filter((entry) => !applicableSchedule(entry, store)))
+          toast.show({ variant: "info", message: "Cleared visible schedules" })
           return refresh()
         }
         const ids = idsOf(option.value)
         const freeze = list().some((entry) => ids.includes(entry.id) && !entry.frozen)
-        setSchedule(store.sessionID, list().map((entry) => (ids.includes(entry.id) ? { ...entry, frozen: freeze || undefined } : entry)))
+        setSchedule(store.sessionID, list().map((entry) => (ids.includes(entry.id) ? freezeEntry(entry, freeze) : entry)))
         refresh()
       }}
       onRightClick={(option) => editRow(option.value)}
@@ -597,8 +612,8 @@ function DialogSchedules() {
  */
 function DialogAddStop(props) {
   const sid = store.sessionID
-  const known = (key) => stopLevel(key) !== undefined
-  const used = (key) => Math.round(stopLevel(key) ?? 0)
+  const known = (key) => stopLevel(key, store) !== undefined
+  const used = (key) => Math.round(stopLevel(key, store) ?? 0)
   const guard = guardFor(sid)
   const done = (entries, message, replace = []) => {
     addToSchedule(entries, [...(props.edit ? [props.edit.id] : []), ...replace])
@@ -640,13 +655,20 @@ function DialogAddStop(props) {
       />
     ))
   const atTime = (time) => done([{ id: newEntryId(), kind: "stop", at: time }], `Stop at ${whenText(time)} (${untilText(time)})`)
-  const options = []
-  const near = "Near any limit · each time (5-hour, weekly, Fable)"
+  const options = [
+    { title: "Weekly stop…", value: "weekly", category: "Repeat by weekday" },
+    { title: "At a time…", value: "time", category: "Once", description: "HH:MM or minutes from now" },
+    ...[15, 30, 60, 120].map((minutes) => ({ title: "In " + (minutes < 60 ? minutes + " minutes" : minutes === 60 ? "1 hour" : "2 hours"), value: "in:" + minutes, category: "Once" })),
+  ]
+  const timedCount = options.length
+  const near = "Claude plan · every reset"
   for (const level of [80, 90, 95, 98, 99])
     options.push({ title: `At ${level}%`, value: `guard:${level}`, category: near, description: level === 95 ? "default" : undefined, gutter: <text fg={guard.on && guard.at === level ? theme.primary : theme.textMuted}>{guard.on && guard.at === level ? "(•)" : "( )"}</text> })
   options.push({ title: "At an exact %…", value: "guard:exact", category: near, description: guard.on && ![80, 90, 95, 98, 99].includes(guard.at) ? `now ${guard.at}%` : "from 50 to 100" })
   options.push({ title: "Off", value: "guard:off", category: near, gutter: <text fg={!guard.on ? theme.primary : theme.textMuted}>{!guard.on ? "(•)" : "( )"}</text> })
-  const windows = [...(limits.rolling === false ? [] : ["fiveHour"]), "week", ...(hasFableWindow() ? ["fable"] : [])]
+  if (store.engine || store.model?.includes("/")) options.splice(timedCount)
+  const windows = store.engine === "codex" ? ["codexWeek", "codexFive"].filter(known)
+    : store.engine || store.model?.includes("/") ? [] : [...(limits.rolling === false ? [] : ["fiveHour"]), "week", ...(hasFableWindow() ? ["fable"] : [])]
   for (const key of windows) {
     const now = used(key)
     const title = `Once · ${WINDOW_TITLES[key]} ${known(key) ? `(now ${now}%)` : "(not read yet)"}`
@@ -654,14 +676,13 @@ function DialogAddStop(props) {
     for (const level of (key === "fiveHour" ? [70, 80, 90, 95] : [50, 75, 90]).filter((level) => level > now)) options.push({ title: `At ${level}%`, value: `level:${key}:${level}`, category: title })
     if (key === "fiveHour" && known(key)) for (const more of [5, 10, 20].filter((more) => now + more <= 100)) options.push({ title: `${more}% more from now`, value: `level:${key}:${now + more}`, category: title, description: `at ${now + more}%` })
   }
-  for (const [minutes, label] of [[15, "In 15 minutes"], [30, "In 30 minutes"], [60, "In 1 hour"], [120, "In 2 hours"]]) options.push({ title: label, value: `in:${minutes}`, category: "At a time" })
-  options.push({ title: "At a time…", value: "time", category: "At a time", description: "HH:MM, or a number of minutes" })
   return (
     <DialogSelect
       title={props.edit ? `Change: ${describeEntry(props.edit)}` : "Plan a stop"}
       options={options}
       onSelect={(option) => {
         const [kind, key, value] = option.value.split(":")
+        if (kind === "weekly") return weeklySchedule("stop", props.edit, () => { dialog.pop(); props.onDone?.() })
         if (kind === "guard") return key === "exact" ? nearExact() : setGuard(key === "off" ? 0 : Number(key))
         if (kind === "exact") return exact(key)
         if (kind === "level") return done([{ id: newEntryId(), kind: "stop", window: key, percent: Number(value) }], `Stop once at ${WINDOW_TITLES[key]} ${value}%`)
@@ -670,7 +691,7 @@ function DialogAddStop(props) {
       }}
       footer={
         <text fg={theme.text}>
-          enter <span style={{ fg: theme.textMuted }}>plan it · a limit stop goes on when that limit resets</span>
+          enter <span style={{ fg: theme.textMuted }}>{store.engine === "codex" ? "plan · stops use confirmed readings" : "plan · limit stops resume after reset"}</span>
         </text>
       }
     />
@@ -690,10 +711,11 @@ function DialogAddResume(props) {
     <DialogSelect
       title={props.edit ? `Change: ${describeEntry(props.edit)}` : `Plan a resume${paused ? ` · now ${paused.until ? `paused until ${whenText(paused.until)}` : "paused until you resume"}` : ""}`}
       options={[
+        { title: "Weekly resume…", value: "weekly", category: "Repeat by weekday" },
         ...[[15, "In 15 minutes"], [30, "In 30 minutes"], [60, "In 1 hour"], [120, "In 2 hours"], [240, "In 4 hours"]].map(([minutes, label]) => ({ title: label, value: String(minutes), category: "Resume" })),
         { title: "At a time…", value: "time", category: "Resume", description: "HH:MM, or a number of minutes" },
       ]}
-      onSelect={(option) => (option.value === "time" ? askTime("Resume at (HH:MM) or after N minutes", done) : done(Date.now() + Number(option.value) * 60_000))}
+      onSelect={(option) => option.value === "weekly" ? weeklySchedule("resume", props.edit, () => { dialog.pop(); props.onDone?.() }) : (option.value === "time" ? askTime("Resume at (HH:MM) or after N minutes", done) : done(Date.now() + Number(option.value) * 60_000))}
       footer={
         <text fg={theme.text}>
           <span style={{ fg: theme.textMuted }}>it ends a stop or pause then; a continue after a limit waits for it (never earlier)</span>
@@ -726,7 +748,8 @@ function DialogBreak(props) {
   const options = createMemo(() =>
     step() === 1
       ? [
-          { title: "Now", value: "now", category: "Stop when?", description: "ctrl+click on Break does this at once" },
+          ...(!props.edit ? [{ title: "Weekly break…", value: "weekly", category: "Repeat by weekday" }] : []),
+          { title: "Now", value: "now", category: "Stop when?", description: "left click on Break does this at once" },
           ...[[15, "In 15 minutes"], [30, "In 30 minutes"], [60, "In 1 hour"]].map(([minutes, label]) => ({ title: label, value: String(minutes), category: "Stop when?" })),
           { title: "At a time…", value: "time", category: "Stop when?", description: "HH:MM, or a number of minutes" },
         ]
@@ -741,6 +764,7 @@ function DialogBreak(props) {
       title={props.edit ? "Change the break" : "Break (stop, then resume)"}
       options={options()}
       onSelect={(option) => {
+        if (option.value === "weekly") return weeklySchedule("break", undefined, () => { dialog.pop(); props.onDone?.() })
         if (step() === 1) {
           // The second step is a dialog of its own (a fresh search line: what was typed for the first doesn't stay).
           const next = (time) => {
@@ -785,7 +809,8 @@ function DialogPushSchedules() {
   ])
   const push = () => {
     const pick = (entry) => what() === "all" || kindOf(entry) === what()
-    const mine = scheduleOf(sid).filter(pick)
+    const mine = scheduleOf(sid).filter((entry) => applicableSchedule(entry, store) && pick(entry))
+    if (!mine.length) return toast.show({ variant: "info", message: "No matching schedules to copy" })
     const targets = [...new Set([...(to().has("open") ? openIds() : []), ...(to().has("all") ? folderIds() : [])])]
     if (!targets.length && !to().has("new")) return toast.show({ variant: "warning", message: "Tick where to push it, or choose No" })
     const copies = () => {
@@ -794,7 +819,7 @@ function DialogPushSchedules() {
     }
     const apply = (id) => {
       let theirs = scheduleOf(id)
-      if (how() === "replace") theirs = theirs.filter((entry) => !pick(entry))
+      if (how() === "replace") theirs = theirs.filter((entry) => !applicableSchedule(entry, store) || !pick(entry))
       // One near-any-limit stop per tab: a pushed one replaces theirs.
       if (mine.some((entry) => entry.guard)) theirs = theirs.filter((entry) => !entry.guard)
       setSchedule(id, [...theirs, ...copies()])
@@ -1791,9 +1816,9 @@ function DialogTasks() {
       .map((entry) => ({
         title: entry.title,
         value: entry.key,
-        category: `${TASK_KINDS.find((kind) => kind.id === entry.kind).title}${entry.running ? " · running" : " · finished"}`,
+        category: `${TASK_KINDS.find((kind) => kind.id === entry.kind).title}${entry.running ? " · running" : entry.indexed ? " · saved" : " · finished"}`,
         footer: entry.failed ? "failed" : entry.detail,
-        gutter: <text fg={entry.running ? theme.secondary : entry.failed ? theme.error : theme.textMuted}>{entry.running ? "●" : entry.failed ? "✗" : "✓"}</text>,
+        gutter: <text fg={entry.running ? theme.secondary : entry.failed ? theme.error : theme.textMuted}>{entry.running ? "●" : entry.indexed ? "◇" : entry.failed ? "✗" : "✓"}</text>,
         side: false,
       }))
     // The type filter, only when there is more than one type to choose from.
@@ -2875,7 +2900,9 @@ function DialogSettings() {
 /** Harnesses whose access settings changed while the dialog was open: their idle tabs start again. */
 const accessChanged = new Set()
 function restartForAccess(ids) {
-  for (const tab of tabs()) if (tab.live && tab.store.status === "idle" && ids.has(accessEngine(tab.store))) void tab.restart()
+  // ACP sends access changes with the next request. Preserve its native
+  // session, including permission profiles chosen independently by the user.
+  for (const tab of tabs()) if (tab.live && !tab.store.engine && ids.has(accessEngine(tab.store))) tab.refreshProfile({ sharedFile: true })
 }
 
 /** Open the access settings on the focused tab's harness (or `engine`). */
@@ -2896,13 +2923,37 @@ const ACCESS_NOTES = {
   claude: "Claude Code: instructions, plus permission checks and its web tools",
   opencode: "opencode: the instructions go with each conversation's first message (later, what changed)",
   dsh: "DeepSeek Harness: Agent Code's instructions in its AGENTS.md folder",
-  codex: "Codex: the instructions go with each conversation's first message (later, what changed)",
+  codex: "Agent Code · guidance and approval requests",
 }
 
 /**
  * What the agent may do, for each harness on its own: one tab per harness (the focused tab's first). Enter switches
  * a setting; "Sync to the other harnesses…" copies this harness's settings to the others you pick.
  */
+function DialogCodexApproval() {
+  const tab = active()
+  const thread = tab.store.sessionID
+  const option = () => tab.store.approvalOption
+  return <DialogSelect
+    title="Codex · native permissions for this thread"
+    current={option()?.currentValue}
+    options={(option()?.options ?? []).map((item) => ({ title: item.name ?? item.value, value: item.value, description: item.description }))}
+    onSelect={(item) => {
+      if (item.value === option()?.currentValue) return dialog.pop()
+      if (tab.store.status !== "idle") return toast.show({ variant: "info", message: "Change permissions when this turn finishes" })
+      dialog.push(() => <DialogConfirm
+        title={"Change Codex permissions to " + item.title + "?"}
+        message={item.description || "This changes the native sandbox and approval policy for this thread."}
+        onConfirm={async () => {
+          dialog.pop()
+          if (await tab.setApproval(item.value, thread)) toast.show({ variant: "success", message: "Codex confirmed " + item.title })
+          else toast.show({ variant: "warning", message: "Codex did not confirm the requested permission preset" })
+        }}
+      />)
+    }}
+  />
+}
+
 function DialogAccess(props) {
   const [engine, setEngineNow] = createSignal(accessTab ?? (props.engine ? accessEngine(props.engine) : accessEngine(store)))
   const setEngine = (value) => {
@@ -2918,10 +2969,16 @@ function DialogAccess(props) {
     const isProvider = accessEngines().find((item) => item.id === engine())?.provider
     const note = isProvider ? ACCESS_NOTES.provider : `${installed(engine()) ? "" : "Not installed · "}${ACCESS_NOTES[engine()] ?? "Access"}`
     return [
+      ...(engine() === "codex" ? [{
+        title: "Native permissions", value: "native",
+        category: "Codex · this thread",
+        description: store.engine === "codex" && store.approvalOption ? "sandbox and approvals" : "available in a connected Codex thread",
+        footer: store.engine === "codex" ? store.approvalOption?.options.find((item) => item.value === store.approvalOption.currentValue)?.name : undefined,
+      }] : []),
       ...ACCESS.map((item) => ({
-        title: item.title,
+        title: engine() === "codex" && item.key === "autoAllow" ? "Auto-approve ACP requests" : item.title,
         value: item.key,
-        description: item.description,
+        description: engine() === "codex" && item.key === "autoAllow" ? "native sandbox still applies" : item.description,
         category: note,
         footer: access[item.key] ? "on" : "off",
         gutter: <text fg={access[item.key] ? theme.success : theme.textMuted}>{access[item.key] ? "[x]" : "[ ]"}</text>,
@@ -2938,6 +2995,10 @@ function DialogAccess(props) {
       onTab={setEngine}
       options={options()}
       onSelect={(option) => {
+        if (option.value === "native") {
+          if (store.engine === "codex" && store.approvalOption) return dialog.push(() => <DialogCodexApproval />)
+          return toast.show({ variant: "info", message: "No native permission choices reported for this tab" })
+        }
         if (option.value === "sync") return dialog.push(() => <DialogAccessSync from={engine()} onDone={() => setTick((n) => n + 1)} />)
         setAccess(engine(), option.value, !accessFor(engine())[option.value])
         accessChanged.add(engine())
@@ -3022,7 +3083,7 @@ function openOrchestrator(back, tab = "usage") {
       back?.()
       if (!orchestratorChanged && !routingChanged) return
       orchestratorChanged = routingChanged = false
-      for (const item of tabs()) if (item.live && item.store.status === "idle") void item.restart()
+      for (const item of tabs()) if (item.live && !item.store.engine) item.refreshProfile({ sharedFile: true })
     },
   )
 }
@@ -3101,7 +3162,7 @@ function DialogOrchestrator(props) {
     const usesModels = rule.strategy !== "effort"
     const counts = `${rule.selected.length} selected · ${rule.excluded.length} excluded`
     return [
-      { title: "Orchestrator mode", value: "enabled", description: "the main chat plans and delegates to subagents", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
+      { title: "Orchestrator mode", value: "enabled", description: store.engine ? "native agents · delegation and limits are guidance" : "the main chat plans and delegates to subagents", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
       ...ORCH_STRATEGIES.map((item) => ({ title: item.title, value: `strategy:${item.key}`, category: "Subagents use", gutter: dot(rule.strategy === item.key) })),
       ...(usesLevels
         ? [{ title: "Higher reasoning than the orchestrator", value: "higherEffort", description: own, category: "Reasoning", footer: rule.higherEffort ? "allowed" : "off", gutter: box(rule.higherEffort) }]
@@ -3114,7 +3175,7 @@ function DialogOrchestrator(props) {
           ]
         : []),
       { title: "Delegation", value: "delegation", category: "Way of working", description: "enter: next", footer: ORCH_DELEGATION.find((item) => item.key === rule.delegation).title, gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> },
-      { title: "Max subagents at once", value: "maxAtOnce", category: "Way of working", description: "more wait for a free place", footer: limitText(rule.maxAtOnce, "one at a time"), gutter: <text fg={theme.textMuted}>{" # "}</text> },
+      { title: "Max subagents at once", value: "maxAtOnce", category: "Way of working", description: store.engine ? "requested concurrency" : "more wait for a free place", footer: limitText(rule.maxAtOnce, "one at a time"), gutter: <text fg={theme.textMuted}>{" # "}</text> },
       { title: "Max subagents per message", value: "maxPerMessage", category: "Way of working", description: "after that it does the rest itself", footer: limitText(rule.maxPerMessage), gutter: <text fg={theme.textMuted}>{" # "}</text> },
       { title: "Check results", value: "review", category: "Way of working", description: "the orchestrator verifies each result", footer: rule.review ? "on" : "off", gutter: box(rule.review) },
     ]
@@ -3122,7 +3183,7 @@ function DialogOrchestrator(props) {
   const routing = () => {
     const rule = subagentRouting()
     return [
-      { title: "Subagent routing", value: "routing", description: "exact model and variant per kind of task (with or without orchestrator mode)", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
+      { title: "Subagent routing", value: "routing", description: store.engine ? "supported reasoning levels only · native model control" : "exact model and variant per kind of task", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
       ...ROUTE_KINDS.map((item) => ({
         title: item.title,
         value: `kind:${item.key}`,
@@ -3842,6 +3903,8 @@ export function App() {
     { id: "schedules", title: "Schedules (this tab): stops, resumes, breaks", category: "Session", slash: "schedules", slashAliases: ["stopafter", "schedule"], run: () => openSchedules() },
     { id: "schedule.stop", title: "Plan a stop…", category: "Session", slash: "stopat", run: () => dialog.push(() => <DialogAddStop />, undefined, "large") },
     { id: "schedule.resume", title: "Plan a resume…", category: "Session", slash: "resumeat", run: () => dialog.push(() => <DialogAddResume />) },
+    { id: "schedule.break", title: "Plan a break…", category: "Session", run: () => dialog.push(() => <DialogBreak />, undefined, "large") },
+    { id: "pause.toggle", title: "Pause or resume now", category: "Session", run: () => store.pause ? active().resume() : active().pause() },
     { id: "pause.now", title: "Break now (until you resume)", category: "Session", slash: "breaknow", run: () => active().pause() },
     { id: "schedule.freeze.all", title: "Freeze / unfreeze everything planned (this tab)", category: "Session", run: () => freezeKind("all") },
     { id: "schedule.freeze.stop", title: "Freeze / unfreeze the planned stops", category: "Session", run: () => freezeKind("stop") },
@@ -3852,9 +3915,10 @@ export function App() {
       title: orchestrator().enabled ? "Turn off orchestrator mode" : "Turn on orchestrator mode",
       category: "Session",
       run: () => {
-        const on = !orchestrator().enabled
+        const on = config.subagents === false || !orchestrator().enabled
         saveOrchestrator({ enabled: on })
-        for (const tab of tabs()) if (tab.live && tab.store.status === "idle") void tab.restart()
+        orchestratorChanged = false
+        for (const tab of tabs()) if (tab.live && !tab.store.engine) tab.refreshProfile({ sharedFile: true })
         toast.show({ variant: "info", message: on ? "Orchestrator mode on" : "Orchestrator mode off" })
       },
     },
@@ -3887,13 +3951,19 @@ export function App() {
     },
     {
       id: "auto.resume.mode",
-      title: config.autoResumeMode === "one" ? "Auto-resume: all waiting tabs at once" : "Auto-resume: one tab at a time",
+      title: "Auto-resume options",
       category: "Session",
-      run: () => {
-        config.autoResumeMode = config.autoResumeMode === "one" ? "all" : "one"
-        saveConfig()
-        toast.show({ variant: "info", message: config.autoResumeMode === "one" ? "Auto-resume: one tab at a time" : "Auto-resume: all waiting tabs at once" })
-      },
+      run: () => dialog.replace(() => <DialogSelect
+        title="Auto-resume after a limit"
+        current={config.autoResumeMode ?? "all"}
+        options={[{ title: "All waiting tabs", value: "all" }, { title: "One tab at a time", value: "one" }]}
+        onSelect={({ value }) => {
+          config.autoResumeMode = value
+          saveConfig()
+          autoResumeChanged()
+          dialog.clear()
+        }}
+      />),
     },
     {
       id: "fable.fallback.toggle",

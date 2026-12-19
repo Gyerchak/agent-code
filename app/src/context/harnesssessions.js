@@ -520,6 +520,20 @@ export async function deleteHarnessSession(id, engine = harnessSessionEngine(id)
 }
 
 /** Local snapshot only. Do not start a second writer or read prompt bodies for /codex. */
+export function codexChildRows(db, parent) {
+  const columns = new Set(db.prepare("PRAGMA table_info(threads)").all().map((row) => row.name))
+  const edges = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'").get()
+  const attached = columns.has("attached_thread_parent_id")
+  if (!edges && !attached) return []
+  const parentId = edges && attached ? "coalesce(e.parent_thread_id,t.attached_thread_parent_id)" : edges ? "e.parent_thread_id" : "t.attached_thread_parent_id"
+  const query = db.prepare(`SELECT t.id, t.cwd, t.model, t.agent_nickname, t.agent_role, t.tokens_used, ${parentId} AS parent,
+    ${edges ? "e.status" : "null"} AS status FROM threads t
+    ${edges ? "LEFT JOIN thread_spawn_edges e ON t.id = e.child_thread_id" : ""}
+    WHERE ${parentId} ${parent ? "= ?" : "IS NOT NULL"} AND coalesce(t.model, '') != 'codex-auto-review'
+    ORDER BY t.updated_at DESC LIMIT 256`)
+  return parent ? query.all(parent) : query.all()
+}
+
 export function codexStats(id, cwd) {
   if (!id) return
   let db
@@ -527,12 +541,7 @@ export function codexStats(id, cwd) {
     db = new DatabaseSync(path.join(harnessHome("codex"), "state_5.sqlite"), { readOnly: true })
     const thread = db.prepare("SELECT cwd, tokens_used, model, reasoning_effort, approval_mode, git_branch FROM threads WHERE id = ?").get(id)
     if (!sameDir(thread?.cwd, cwd)) return
-    const edges = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'").get()
-    const children = db.prepare(
-      "SELECT id, model, agent_nickname, agent_role, tokens_used FROM threads WHERE attached_thread_parent_id = $parent" +
-      (edges ? " OR id IN (SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = $parent)" : "") +
-      " ORDER BY updated_at DESC",
-    ).all({ $parent: id })
+    const children = codexChildRows(db, id).filter((child) => sameDir(child.cwd, cwd))
     return { ...thread, children }
   } catch {
     // Older versions may have no index, or lack child-session metadata.

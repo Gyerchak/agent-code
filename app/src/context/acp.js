@@ -193,6 +193,12 @@ const TOOL_NAMES                         = {
   todowrite: "TodoWrite",
   todoread: "TodoRead",
   task: "Agent",
+  spawn_agent: "Agent",
+  spawnagent: "Agent",
+  subagent: "Agent",
+  request_user_input: "AskUserQuestion",
+  web_search: "WebSearch",
+  web_fetch: "WebFetch",
   question: "AskUserQuestion",
   skill: "Skill",
 }
@@ -218,7 +224,8 @@ export function acpToolInput(name        , raw                                 )
   if (Array.isArray(input.edits))
     input.edits = input.edits.map((edit     ) => ({ old_string: edit.oldString ?? edit.old_string, new_string: edit.newString ?? edit.new_string }))
   if (name === "Agent") {
-    input.subagent_type = input.subagent_type ?? input.subagentType ?? input.agent
+    input.subagent_type = input.subagent_type ?? input.subagentType ?? input.agent_type ?? input.agent
+    input.description ??= typeof input.message === "string" ? input.message.split("\n")[0].slice(0, 120) : undefined
   }
   // Codex: a command as an argument list, a search as a query.
   if (name === "Bash" && Array.isArray(input.command)) input.command = input.command.join(" ")

@@ -1,3 +1,4 @@
+import { breakEnd } from "./weekly"
 // The control rows of a tab, as data: the terminal's sidebar draws them, the web app's side panel too, so both show
 // and do the same. Each row: { id, icon, label, extra, on, highlight, click, right, ctrl, hint } — click / right /
 // ctrl are command ids (a click, a right click, ctrl+click).
@@ -6,16 +7,16 @@ import { catalog } from "./catalog"
 import { preferenceControl, memoryControl } from "./preferences"
 import { config } from "./config"
 import { providerKind } from "./providers"
-import { describeEntry, fableFallback, fableUpgrade, orchestrator, scheduleOf, subagentRouting, untilText, whenText } from "./session"
+import { applicableSchedule, describeEntry, fableFallback, fableUpgrade, orchestrator, scheduleOf, subagentRouting, untilText, whenText } from "./session"
 
 const nextOf = (list) => list.filter((entry) => entry.at).sort((a, b) => a.at - b.at)[0]
 
 /** Schedules, Resume at, Stop at and Break of a tab (its store). */
 export function scheduleControls(s) {
-  const planned = scheduleOf(s.sessionID)
+  const planned = scheduleOf(s.sessionID).filter((entry) => applicableSchedule(entry, s))
   const live = planned.filter((entry) => !entry.frozen)
   const count = new Set(live.map((entry) => entry.group ?? entry.id)).size
-  const frozen = planned.length - live.length
+  const frozen = new Set(planned.filter((entry) => entry.frozen).map((entry) => entry.group ?? entry.id)).size
   const resumes = planned.filter((entry) => entry.kind === "resume" && !entry.group)
   const nextResume = nextOf(resumes.filter((entry) => !entry.frozen))
   const stops = planned.filter((entry) => entry.kind === "stop" && !entry.group)
@@ -24,7 +25,7 @@ export function scheduleControls(s) {
   const guard = liveStops.find((entry) => entry.guard)
   const breaks = live.filter((entry) => entry.group)
   const breakStop = nextOf(breaks.filter((entry) => entry.kind === "stop"))
-  const breakBack = breakStop && breaks.find((entry) => entry.group === breakStop.group && entry.kind === "resume")
+  const breakBack = breakStop?.weekly ? { at: breakEnd(breakStop) } : breakStop && breaks.find((entry) => entry.group === breakStop.group && entry.kind === "resume")
   const pause = s.pause
   return [
     {
@@ -34,9 +35,9 @@ export function scheduleControls(s) {
       color: "primary",
       label: `Schedules · ${count ? `${count} planned` : "none"}`,
       extra: frozen ? ` · ${frozen} frozen` : "",
-      hint: "list · right click: freeze all",
-      click: "schedules",
-      right: "schedule.freeze.all",
+      hint: "right click for schedules",
+      click: "schedule.freeze.all",
+      right: "schedules",
     },
     {
       id: "resume",
@@ -45,9 +46,9 @@ export function scheduleControls(s) {
       color: "success",
       label: nextResume ? `Resume at ${whenText(nextResume.at)}` : resumes.length ? "Resume at: frozen" : "Resume at: none",
       extra: nextResume ? ` · ${untilText(nextResume.at)}` : "",
-      hint: "plan · right click: freeze",
-      click: "schedule.resume",
-      right: "schedule.freeze.resume",
+      hint: "right click to plan",
+      click: "schedule.freeze.resume",
+      right: "schedule.resume",
     },
     {
       id: "stop",
@@ -60,24 +61,24 @@ export function scheduleControls(s) {
         : firstStop && !firstStop.guard && guard
           ? ` · any ${guard.guard}%`
           : "",
-      hint: "plan · right click: freeze",
-      click: "schedule.stop",
-      right: "schedule.freeze.stop",
+      hint: "right click to plan",
+      click: "schedule.freeze.stop",
+      right: "schedule.stop",
     },
     {
       id: "break",
       icon: pause ? "▶" : "⏸",
-      on: !!pause || !!breakStop,
+      on: !!pause,
       highlight: !!pause,
       color: "warning",
       label: pause
         ? `${pause.reason === "break" ? "On break" : pause.reason === "limit" || pause.reason === "stop" ? "Stopped" : "Paused"} · ${pause.until ? `until ${whenText(pause.until)}` : "until you resume"}`
         : "Break",
       extra: !pause && breakStop ? ` · ${whenText(breakStop.at)} → ${breakBack ? whenText(breakBack.at) : "until resumed"}` : "",
-      hint: pause ? (pause.reason === "limit" ? "click: go on to 100%" : "click: go on now") : "plan · ctrl+click: now · right click: freeze",
-      click: "session.pause",
-      ctrl: pause ? "session.pause" : "pause.now",
-      right: "schedule.freeze.break",
+      hint: "left click to pause or resume · right click to plan",
+      click: "pause.toggle",
+      ctrl: "schedule.freeze.break",
+      right: "schedule.break",
     },
   ]
 }
@@ -92,7 +93,7 @@ export function showFableControls(s) {
 export function controlRows(s, phone) {
   const fallback = fableFallback()
   const back = fableUpgrade()
-  const orch = orchestrator().enabled
+  const orch = config.subagents !== false && orchestrator().enabled
   const routing = subagentRouting().enabled
   const resumeOn = config.autoResume !== false
   return [
@@ -113,13 +114,13 @@ export function controlRows(s, phone) {
     ] : []),
     {
       id: "orchestrator",
-      icon: orch || routing ? "◉" : "○",
-      on: orch || routing,
+      icon: orch ? "◉" : "○",
+      on: orch,
       color: "success",
-      label: `Orchestrator mode ${orch ? "on" : "off"}${routing ? " · routing on" : ""}`,
-      hint: "settings · right click: on/off",
-      click: "orchestrator.settings",
-      right: "orchestrator.toggle",
+      label: `Orchestrator mode ${orch ? "on" : "off"}${routing && !s.engine ? " · routing on" : ""}`,
+      hint: "right click for options",
+      click: "orchestrator.toggle",
+      right: "orchestrator.settings",
     },
     ...(phone
       ? [
@@ -127,6 +128,6 @@ export function controlRows(s, phone) {
           { id: "remoteconnect", icon: "⇄", on: false, color: "primary", label: "Remote connect", click: "remote.connect", right: "remote.connect" },
         ]
       : []),
-    { id: "access", icon: "⚙", on: true, color: "primary", label: `Access · ${accessEngineName(s)}`, hint: "right click: copy to the others", click: "access.settings", right: "access.sync" },
+    { id: "access", icon: "⚙", on: true, color: "primary", label: `Access · ${accessEngineName(s)}`, hint: "settings · Ctrl+click to copy", click: "access.settings", right: "access.settings", ctrl: "access.sync" },
   ]
 }
