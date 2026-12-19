@@ -98,6 +98,9 @@ button { cursor: pointer; }
 .tool summary .name { color: var(--secondary); flex: none; }
 .tool summary .what { color: #bbb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool summary .state { margin-left: auto; color: var(--muted); flex: none; }
+.tool summary:has(.progress) { flex-wrap: wrap; }
+.tool summary .progress { flex: 0 0 100%; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tool[open] .progress { display: none; }
 .tool.error summary .state { color: var(--error); }
 .tool pre { margin: 0; padding: 8px 10px; border-top: 1px solid var(--border); max-height: 360px; overflow: auto; white-space: pre-wrap; color: #cfcfcf; }
 .steps { color: var(--muted); font-size: 12px; font-family: var(--mono); cursor: pointer; user-select: none; }

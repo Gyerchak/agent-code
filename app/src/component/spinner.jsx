@@ -6,6 +6,21 @@ import { createColors, createFrames } from "../ui/scanner"
 
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
+// Mount only for visible, active work. A restored step may have no start time.
+export function Elapsed(props) {
+  const [now, setNow] = createSignal(Date.now())
+  const timer = setInterval(() => setNow(Date.now()), 1000)
+  onCleanup(() => clearInterval(timer))
+  const seconds = () => Math.floor((now() - (props.start || now())) / 1000)
+  return (
+    <Show when={seconds() > 0}>
+      <text selectable={false} flexShrink={0} fg={theme.textMuted}>
+        {seconds() >= 60 ? Math.floor(seconds() / 60) + "m " : ""}{seconds() % 60}s
+      </text>
+    </Show>
+  )
+}
+
 function useFrame(count        , interval        ) {
   const [frame, setFrame] = createSignal(0)
   const timer = setInterval(() => setFrame((value) => (value + 1) % count), interval)

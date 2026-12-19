@@ -10,7 +10,7 @@ import { active, store } from "../context/tabs"
 import { agentIndex, isSubagentTool, prettyModel, agentName, subagentLogs } from "../context/session"
 import { agentColor, alpha, mutedSyntax, syntax, theme } from "../context/theme"
 import { Prompt } from "../component/prompt"
-import { Spinner } from "../component/spinner"
+import { Elapsed, Spinner } from "../component/spinner"
 import { SplitBorder } from "../ui/border"
 import { ShellDisplay, ToolView } from "./tools"
 import { AttachmentPreview } from "../component/attachment"
@@ -746,7 +746,8 @@ function AssistantView(props                               ) {
       run = []
     }
     for (const part of visibleParts()) {
-      const step = (part.type === "tool" && !isSubagentTool(part.name)) || part.type === "reasoning"
+      const step = (part.type === "tool" && part.status === "completed" && !part.result?.exitCode && !part.background && !isSubagentTool(part.name)) ||
+        (part.type === "reasoning" && part.end !== undefined)
       if (step) run.push(part)
       else flush()
     }
@@ -789,6 +790,15 @@ function AssistantView(props                               ) {
           )
         }}
       </For>
+      <Show when={store.engine && store.status === "running" && !store.child && props.message.end === undefined &&
+        !props.message.retry && !store.permissions.length && !store.pause && !store.compacting &&
+        !visibleParts().some((part) => part.type === "tool" ? !part.background && ["pending", "running"].includes(part.status)
+          : part.type === "reasoning" ? part.end === undefined : part.type === "text" && !part.done)}>
+        <box flexDirection="row" gap={1} paddingLeft={3} marginTop={1}>
+          <Spinner>Working</Spinner>
+          <Elapsed start={props.message.start} />
+        </box>
+      </Show>
       <Show when={props.message.retry}>
         {(retry                                              ) => (
           <box marginTop={1} paddingLeft={3}>
@@ -814,35 +824,18 @@ const stepName = (part) => {
   return mcp ? mcp[2] : part.name
 }
 
-/** A folded run of steps: how many, of which kinds, what is going on now, and what failed. */
+/** Only completed steps fold. Keep active work and errors visible. */
 function ActivityRow(props) {
   const summary = createMemo(() => {
     const counts = new Map()
     for (const part of props.parts) counts.set(stepName(part), (counts.get(stepName(part)) ?? 0) + 1)
     return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(" · ")
   })
-  const running = createMemo(() => props.parts.findLast((part) => (part.type === "tool" ? part.status === "running" || part.status === "pending" : part.end === undefined)))
-  const failed = createMemo(() => props.parts.filter((part) => part.type === "tool" && part.status === "error").length)
-  const now = () => {
-    const part = running()
-    if (!part) return ""
-    if (part.type === "reasoning") return "thinking"
-    const target = part.input?.file_path ?? part.input?.path ?? part.input?.pattern ?? part.input?.command ?? part.input?.description ?? part.input?.query
-    return `${stepName(part)}${target ? ` ${String(target).split("\n")[0].slice(0, 60)}` : ""}`
-  }
   return (
     <box paddingLeft={3} flexDirection="row" gap={1} onMouseUp={() => props.onToggle()}>
-      <Show when={running()} fallback={<text fg={theme.textMuted}>{props.open ? "▾" : "▸"}</text>}>
-        <Spinner color={theme.textMuted} />
-      </Show>
+      <text fg={theme.textMuted}>{props.open ? "▾" : "▸"}</text>
       <text fg={theme.textMuted} wrapMode="none" truncate>
         {props.parts.length} steps · {summary()}
-        <Show when={failed()}>
-          <span style={{ fg: theme.error }}> · {failed()} failed</span>
-        </Show>
-        <Show when={now()}>
-          <span style={{ fg: theme.text }}> · {now()}</span>
-        </Show>
       </text>
     </box>
   )
@@ -988,8 +981,9 @@ function ReasoningView(props                         ) {
         <Show
       when={done()}
       fallback={
-        <box flexDirection="row" overflow="hidden">
+        <box flexDirection="row" gap={1} overflow="hidden">
           <Spinner color={fg()}>{content() ? "Thinking: " + reasoningTitle(content()) : "Thinking"}</Spinner>
+          <Elapsed start={props.part.start} />
         </box>
       }
     >

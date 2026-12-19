@@ -85,7 +85,7 @@ function ThinkingTime() {
   const sub = () => (store.subThinkingMs ?? 0) + (store.subThinkingOpen ?? []).reduce((sum, start) => sum + Math.max(0, now() - start), 0)
   const thinkingNow = () => store.thinkingSince !== undefined || !!store.subThinkingOpen?.length
   return (
-    <Show when={main() + sub() >= 1000}>
+    <Show when={thinkingNow() || main() + sub() >= 1000}>
       <text fg={theme.textMuted}>
         {span(main() + sub())} thinking
         <Show when={sub() >= 1000}>
@@ -101,7 +101,7 @@ function ThinkingTime() {
 
 export function ContextSection() {
   return (
-    <Show when={store.context || (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0 || store.thinkingMs > 0 || store.subThinkingMs > 0}>
+    <Show when={store.context || (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0 || store.thinkingMs > 0 || store.subThinkingMs > 0 || store.thinkingSince !== undefined || store.subThinkingOpen?.length}>
       <box>
         <text fg={theme.text}>
           <b>Context</b>

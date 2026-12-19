@@ -1,5 +1,6 @@
 import { execFile, spawn } from "node:child_process"
 import { createInterface } from "node:readline"
+import { stripVTControlCharacters } from "node:util"
 import { harnessEnv } from "./harnesshome"
 import { log } from "./log"
 import { findBinary, spawnOptions } from "./platform"
@@ -105,7 +106,7 @@ export class AcpClient {
         try {
           this.handlers.update(message.params?.sessionId, message.params?.update ?? {})
         } catch (error) {
-          log("acp update error", error, line.slice(0, 1000))
+          log("acp update error", message.params?.update?.sessionUpdate, error)
         }
       }
       return
@@ -185,6 +186,8 @@ const TOOL_NAMES                         = {
   apply_patch: "Edit",
   bash: "Bash",
   shell: "Bash",
+  exec_command: "Bash",
+  run_command: "Bash",
   glob: "Glob",
   grep: "Grep",
   list: "LS",
@@ -208,6 +211,7 @@ const KIND_NAMES = { execute: "Bash", read: "Read", edit: "Edit", search: "Grep"
 
 export function acpToolName(name                    , kind         ) {
   const key = (name ?? "").toLowerCase()
+  if (key === "exec_command" && (kind === "read" || kind === "search")) return KIND_NAMES[kind]
   if (TOOL_NAMES[key]) return TOOL_NAMES[key]
   if (KIND_NAMES[kind ?? ""] && (kind === "execute" || !name || /\s/.test(name))) return KIND_NAMES[kind]
   return name || kind || "tool"
@@ -228,6 +232,7 @@ export function acpToolInput(name        , raw                                 )
     input.description ??= typeof input.message === "string" ? input.message.split("\n")[0].slice(0, 120) : undefined
   }
   // Codex: a command as an argument list, a search as a query.
+  if (name === "Bash" && input.cmd && !input.command) input.command = input.cmd
   if (name === "Bash" && Array.isArray(input.command)) input.command = input.command.join(" ")
   if (name === "Grep" && input.pattern === undefined && typeof input.query === "string") input.pattern = input.query
   return input
@@ -236,9 +241,37 @@ export function acpToolInput(name        , raw                                 )
 /** Plain text of an ACP tool_call content list. */
 export function acpContentText(content                   ) {
   return (content ?? [])
-    .map((item) => (item?.type === "content" && item.content?.type === "text" ? item.content.text : ""))
+    .map((item) => (item?.type === "content" && item.content?.type === "text" ? item.content.text : item?.type === "text" ? item.text : ""))
     .filter(Boolean)
     .join("\n")
+}
+
+// ACP content is a snapshot. Codex's command and MCP output events are appends.
+// The final event can contain just an exit code, including during session replay.
+const outputLimit = 64 * 1024
+export function acpToolProgress(part, update) {
+  if (update.title) part.title = update.title
+  if (update.rawInput && Object.keys(update.rawInput).length)
+    part.input = acpToolInput(part.name, { ...part.input, ...update.rawInput })
+  const location = update.locations?.[0]?.path
+  if (location && !part.input.file_path && ["Read", "Write", "Edit", "MultiEdit"].includes(part.name))
+    part.input.file_path = location
+
+  const meta = update._meta
+  const delta = meta?.terminal_output_delta?.data ?? meta?.terminal_output?.data ?? meta?.mcp_output_delta?.data
+  const text = acpContentText(update.content)
+  if (text) {
+    part.output = text
+    part.outputTruncated = false
+  } else if (typeof delta === "string" && delta) {
+    const chunk = stripVTControlCharacters(delta).replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "")
+    const output = (part.output ?? "") + chunk
+    if (output.length > outputLimit) part.outputTruncated = true
+    part.output = output.slice(-outputLimit)
+  }
+  const raw = update.rawOutput
+  const exit = meta?.terminal_exit?.exit_code ?? raw?.exit_code ?? raw?.exitCode ?? raw?.metadata?.exit
+  if (Number.isInteger(exit)) part.result = { ...part.result, exitCode: exit }
 }
 
 // ACP quota pools may include credits or currency. Only actual percentages are usage bars.

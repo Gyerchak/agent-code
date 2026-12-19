@@ -89,7 +89,10 @@ function renderChat() {
           .map((part) => {
             if (part.type === "text") return markdown(part.text)
             if (!prefs.showTools) return part.file ? fileLink(part.file) : ""
-            return `<div class="tool ${part.status}">${escape(part.name)} ${escape(part.title)}${part.status === "error" && part.output ? `<br>${escape(part.output)}` : ""}</div>${part.file && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(part.name) ? fileLink(part.file) : ""}`
+            if (part.type === "reasoning") return `<div class="tool ${part.done ? "" : "running"}">${part.done ? "Thought" : "Thinking…"} · ${escape(part.text)}</div>`
+            const exit = Number.isInteger(part.exit) ? " · exit " + part.exit : ""
+            const preview = part.progress || (part.status === "error" ? part.output : part.status === "running" && part.name === "Bash" ? part.output?.trim().split("\n").at(-1) : "")
+            return `<div class="tool ${part.status}">${escape(part.name)} ${escape(part.title)}${exit}${preview ? `<br>${escape(preview)}` : ""}</div>${part.file && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(part.name) ? fileLink(part.file) : ""}`
           })
           .join("")
         return `<div class="msg assistant">${parts}${message.error ? `<div class="notice error">${escape(message.error)}</div>` : ""}${message.done ? `<div class="meta">${escape(message.model ?? "")}</div>` : ""}</div>`

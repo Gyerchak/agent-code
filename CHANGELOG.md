@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.43.0 — 2026-12-19
+
+- Follow live Codex command output, tool progress, exit codes and worker activity in Agent Code and boxes. Other ACP harnesses share the same display when they send these events.
+- Keep active steps and errors visible even at low transcript detail. The terminal, web and phone views respect the Thinking blocks switch for provider summaries.
+- Count live summary time for both the main chat and background workers. Reopening a conversation restores the recorded totals without counting replayed events again.
+
 ## v5.42.0 — 2026-12-19
 
 - Schedule recurring stops, resumes and overnight breaks by weekday. Left-click switches to toggle them and right-click for options.

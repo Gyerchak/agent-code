@@ -326,13 +326,24 @@ function renderPart(part, key) {
   if (part.type === "reasoning") {
     const box = document.createElement("details")
     box.className = "thought"
-    box.innerHTML = `<summary>${part.done ? `Thought${part.at ? ` ${messageTime(part.at)}` : ""}${part.ms ? ` · ${Math.max(1, Math.round(part.ms / 1000))}s` : ""}` : "Thinking…"}</summary><pre>${escape(part.text)}</pre>`
+    const heading = part.done ? `Thought${part.at ? " " + messageTime(part.at) : ""}${part.ms ? " · " + span(part.ms) : ""}` : "Thinking…"
+    const preview = part.text.trim().split("\n")[0].replace(/^\*\*|\*\*$/g, "").slice(0, 100)
+    box.innerHTML = `<summary>${heading}${preview ? " · " + escape(preview) : ""}</summary><pre>${escape(part.text)}</pre>`
     return keepOpen(box, key)
   }
   const box = document.createElement("details")
   box.className = `tool${part.status === "error" ? " error" : ""}`
-  const state = part.status === "running" || part.status === "pending" ? "…" : part.status === "error" ? "✗" : "✓"
-  box.innerHTML = `<summary><span class="name">${escape(part.name.replace(/^mcp__(.+?)__/, "$1."))}</span><span class="what">${escape(part.title)}</span><span class="state">${state}</span></summary><pre>${escape(part.output || part.input)}</pre>`
+  const live = part.status === "running" || part.status === "pending"
+  const mark = live ? "…" : part.status === "error" ? "✗" : "✓"
+  const result = Number.isInteger(part.exit) ? "exit " + part.exit + " · " + mark : mark
+  const preview = part.progress || (live && part.name === "Bash" ? part.output.trim().split("\n").at(-1) : "")
+  const title = [part.title, part.count ? part.count + (part.count === 1 ? " tool" : " tools") : ""].filter(Boolean).join(" · ")
+  const body = [part.input === "{}" ? "" : part.input, part.truncated ? "… output shortened" : "", part.output].filter(Boolean).join("\n")
+  box.innerHTML = `<summary><span class="name">${escape(part.name.replace(/^mcp__(.+?)__/, "$1."))}</span><span class="what">${escape(title)}</span><span class="state">${result}</span>${preview ? `<span class="progress">↳ ${escape(preview.slice(-300))}</span>` : ""}</summary><pre>${escape(body)}</pre>`
+  if (live) requestAnimationFrame(() => {
+    const pre = box.querySelector("pre")
+    if (box.open) pre.scrollTop = pre.scrollHeight
+  })
   return keepOpen(box, key)
 }
 
@@ -391,17 +402,18 @@ function renderMessages() {
     } else if (message.type === "assistant") {
       const div = document.createElement("div")
       div.className = "msg-assistant"
-      const steps = message.parts.filter((part) => part.type === "tool")
+      const foldable = (part) => part.type === "tool" && part.status === "completed" && !part.worker && !part.exit
+      const steps = message.parts.filter(foldable)
       const open = state.openSteps.has(message.id)
       // Like the terminal's "low" detail: a run of tool calls folds into one line until clicked.
       let folded = false
       for (const [partIndex, part] of message.parts.entries()) {
-        if (part.type === "tool" && steps.length > 2 && !open) {
+        if (foldable(part) && steps.length > 2 && !open) {
           if (!folded) {
             folded = true
             const line = document.createElement("div")
             line.className = "steps"
-            line.textContent = `▸ ${steps.length} steps · ${stepLine(message.parts)}`
+            line.textContent = `▸ ${steps.length} steps · ${stepLine(steps)}`
             line.onclick = () => {
               state.openSteps.add(message.id)
               renderMessages()
@@ -505,7 +517,7 @@ function renderContext() {
   if (tab?.cost) context.push(`${money(tab.cost)} spent${tab.subCost ? ` · subagents ${money(tab.subCost)}` : ""}`)
   // Thinking, all agents together (two subagents thinking a minute each are two minutes).
   const thought = (tab?.thinkingMs ?? 0) + (tab?.subThinkingMs ?? 0)
-  if (thought >= 1000) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}`)
+  if (thought >= 1000 || tab?.thinkingNow) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}${tab?.thinkingNow ? " · now" : ""}`)
   $("context").innerHTML = context.map((line) => `<div>${escape(line)}</div>`).join("") || "<div>—</div>"
 }
 
@@ -625,7 +637,7 @@ let readingLimits = false
 let nextLimits = 0
 setInterval(async () => {
   if (readingLimits || !state.boot || document.visibilityState !== "visible") return
-  if (state.tab?.status !== "running" && Date.now() < nextLimits) return
+  if (state.tab?.status !== "running" && !state.tab?.thinkingNow && Date.now() < nextLimits) return
   const key = state.active
   readingLimits = true
   try {
@@ -635,6 +647,9 @@ setInterval(async () => {
     if (state.tab && state.tab.key === key && limits.model === state.tab.modelValue) {
       state.tab.quota = limits.quota
       state.tab.context = limits.context
+      state.tab.thinkingMs = limits.thinkingMs
+      state.tab.subThinkingMs = limits.subThinkingMs
+      state.tab.thinkingNow = limits.thinkingNow
       renderContext()
     }
     renderUsage()

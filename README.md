@@ -152,6 +152,12 @@ manual memory edits send no prompt. Model inference and content sent with a futu
 - `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
   routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
   tools determine what they can enforce.
+- **Live activity** shows running tools, command output and worker progress as the harness reports them.
+  Click a command to expand long output. Agent Code retains the latest 65,536 characters of a streamed
+  command. Web and phone views show shorter excerpts. Open a worker in the terminal for its transcript.
+  In Settings, **Thinking blocks** shows provider summaries and **Transcript detail** controls folding.
+  High detail opens summaries automatically in the terminal. Thinking time measures visible event
+  intervals, including concurrent workers. A provider can work silently between updates.
 - **Sidebar switches** toggle on left-click. Right-click for options or tap **⋯** on the web.
   Access and Remote connect open menus. Ctrl+click Access to copy Agent Code settings.
 - **Schedules** opens with `/schedules`. Choose a weekly stop, resume or break, pick local times and

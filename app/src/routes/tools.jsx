@@ -8,7 +8,7 @@ import { active, relative, store } from "../context/tabs"
 import { syntax, theme } from "../context/theme"
 import { SplitBorder } from "../ui/border"
 import { dialog } from "../ui/dialog"
-import { Spinner } from "../component/spinner"
+import { Elapsed, Spinner } from "../component/spinner"
 
 export const INLINE_TOOL_ICON_WIDTH = 2
 
@@ -101,12 +101,13 @@ function InlineTool(props
       }}
     >
       <Switch>
-        <Match when={props.spinner}>
+        <Match when={props.spinner || props.part.status === "running" && props.complete}>
           <box flexDirection="row" gap={1}>
             <Spinner color={fg()} />
             <box flexDirection="row" flexWrap="wrap" columnGap={1} flexGrow={1}>
               <text fg={fg()}>{props.children}</text>
               {props.status}
+              <Elapsed start={props.part.start} />
             </box>
           </box>
         </Match>
@@ -217,8 +218,19 @@ function BlockTool(props
 
 export function ToolView(props                    ) {
   const name = () => props.part.name
+  const missingTarget = () => {
+    const input = props.part.input
+    if (["Read", "Write", "Edit", "MultiEdit"].includes(name())) return !input.file_path
+    if (["Grep", "Glob"].includes(name())) return !input.pattern
+    if (name() === "WebSearch") return !input.query
+    if (name() === "WebFetch") return !input.url
+    return false
+  }
   return (
     <Switch fallback={<GenericTool part={props.part} />}>
+      <Match when={props.part.title && missingTarget()}>
+        <GenericTool part={props.part} />
+      </Match>
       <Match when={name() === "Bash"}>
         <Shell part={props.part} />
       </Match>
@@ -354,19 +366,26 @@ function CodeStep(props) {
 function GenericTool(props                    ) {
   const [expanded, setExpanded] = createSignal(false)
   const output = createMemo(() => props.part.output?.trim() ?? "")
+  const live = () => ["pending", "running"].includes(props.part.status)
   const entries = createMemo(() => Object.entries(props.part.input))
   return (
     <>
       <InlineTool
         icon={props.part.status === "error" ? "✗" : "⚙"}
-        pending={toolName(props.part.name)}
+        pending={props.part.title || toolName(props.part.name)}
         complete={props.part.status === "completed"}
         spinner={props.part.status === "running"}
         part={props.part}
         onClick={entries().length || output() ? () => setExpanded((value) => !value) : undefined}
       >
-        {`${toolName(props.part.name)} ${memorySummary(props.part.name, props.part.input) ?? primitiveSummary(props.part.input)}`.trim()}
+        {props.part.title && props.part.title !== props.part.name ? props.part.title :
+          `${toolName(props.part.name)} ${memorySummary(props.part.name, props.part.input) ?? primitiveSummary(props.part.input)}`.trim()}
       </InlineTool>
+      <Show when={live() && !expanded() && output()}>
+        <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
+          <text fg={theme.textMuted} wrapMode="none" truncate>{output().slice(-300).split("\n").at(-1)}</text>
+        </box>
+      </Show>
       <Show when={expanded()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
           <For each={entries()}>
@@ -387,7 +406,7 @@ function GenericTool(props                    ) {
                 output:{" "}
               </text>
               <text flexGrow={1} fg={theme.text} wrapMode="word">
-                {output().slice(0, 5000)}
+                {live() || props.part.outputTruncated ? output().slice(-5000) : output().slice(0, 5000)}
               </text>
             </box>
           </Show>
@@ -424,7 +443,11 @@ export function ShellDisplay(props
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => (props.command ? `${props.running ? "" : "$ "}${props.command}` : ""))
   const maxChars = createMemo(() => 10 * Math.max(20, dimensions().width - 12))
-  const collapsedOutput = createMemo(() => collapse(output(), 10, maxChars()))
+  const collapsedOutput = createMemo(() => {
+    if (!props.running) return collapse(output(), 10, maxChars())
+    const text = output().slice(-maxChars()).split("\n").slice(-10).join("\n")
+    return { text, overflow: text.length < output().length }
+  })
   const shownOutput = createMemo(() => (expanded() ? output() : collapsedOutput().text))
   const expandable = createMemo(() => collapsedOutput().overflow || input().split("\n").length > 2)
   return (
@@ -432,7 +455,7 @@ export function ShellDisplay(props
       <box gap={1}>
         <Show
           when={props.command}
-          fallback={props.running ? <Spinner color={color()}>Writing command…</Spinner> : <text fg={theme.textMuted}>Writing command…</text>}
+          fallback={props.running ? <Spinner color={color()}>Writing command…</Spinner> : <text fg={theme.textMuted}>Command</text>}
         >
           <Show
             when={props.running}
@@ -444,17 +467,24 @@ export function ShellDisplay(props
           >
             <box flexDirection="row" gap={1}>
               <Spinner color={color()} />
+              <Elapsed start={props.part?.start} />
               <text fg={color()} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2} flexGrow={1} minWidth={0}>
                 {input()}
               </text>
             </box>
           </Show>
-          <Show when={shownOutput()}>
-            <text fg={theme.textMuted}>{shownOutput()}</text>
-          </Show>
-          <Show when={!expanded() && collapsedOutput().overflow}>
-            <text fg={theme.textMuted}>… click to expand</text>
-          </Show>
+        </Show>
+        <Show when={props.part?.outputTruncated}>
+          <text fg={theme.textMuted}>… earlier output omitted</text>
+        </Show>
+        <Show when={shownOutput()}>
+          <text fg={theme.textMuted}>{shownOutput()}</text>
+        </Show>
+        <Show when={!expanded() && collapsedOutput().overflow}>
+          <text fg={theme.textMuted}>… click to expand</text>
+        </Show>
+        <Show when={!props.running && Number.isInteger(props.part?.result?.exitCode)}>
+          <text fg={props.part.result.exitCode ? theme.warning : theme.textMuted}>exit {props.part.result.exitCode}</text>
         </Show>
         <Show when={props.background}>
           <StatusBadge raised>Background</StatusBadge>
@@ -475,7 +505,7 @@ function Shell(props                    ) {
   return (
     <ShellDisplay
       part={props.part}
-      command={str(props.part.input.command)}
+      command={str(props.part.input.command) || props.part.title}
       running={props.part.status === "running" || props.part.status === "pending"}
       output={props.part.status === "error" ? undefined : output()}
       error={props.part.status === "error" ? props.part.error : undefined}
@@ -734,7 +764,7 @@ function Subagent(props                    ) {
         }}
         icon={props.part.status === "completed" ? "✓" : "│"}
         spinner={running()}
-        complete={props.part.input.description}
+        complete={props.part.input.description || props.part.input.subagent_type || !running()}
         pending="Delegating…"
         part={props.part}
         status={props.part.background || props.part.input.run_in_background ? <StatusBadge>Background</StatusBadge> : undefined}

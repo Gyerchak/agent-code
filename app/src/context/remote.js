@@ -220,7 +220,30 @@ function tabSummary(session) {
 
 const toolTitle = (part) => {
   const input = part.input ?? {}
-  return String(input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.description ?? input.query ?? "").split("\n")[0].slice(0, 160)
+  return String(input.command ?? input.file_path ?? input.pattern ?? input.url ?? input.description ?? input.query ?? part.title ?? input.subagent_type ?? "").split("\n")[0].slice(0, 160)
+}
+
+function remoteTool(part, limit) {
+  const live = part.status === "running" || part.status === "pending"
+  const output = part.error ?? part.output ?? ""
+  const tail = live || part.outputTruncated || part.status === "error"
+  return {
+    type: "tool", name: part.name, status: part.status, title: toolTitle(part),
+    progress: live ? part.childTitle : undefined, count: part.children,
+    exit: part.result?.exitCode, worker: !!part.background || ["Task", "Agent"].includes(part.name),
+    output: tail ? output.slice(-limit) : output.slice(0, limit),
+    truncated: !!part.outputTruncated || output.length > limit,
+  }
+}
+
+function visiblePart(part) {
+  return part.type !== "reasoning" || config.thinking !== "hide"
+}
+
+function remoteThought(part, limit) {
+  const done = part.end !== undefined
+  const text = part.text.length <= limit ? part.text : done ? part.text.slice(0, limit) + "…" : "…" + part.text.slice(-limit)
+  return { type: "reasoning", text, done, ms: part.end && part.start ? part.end - part.start : 0, at: part.start || part.end || undefined }
 }
 
 function plainMessages(session) {
@@ -241,11 +264,11 @@ function plainMessages(session) {
         time: message.end || message.start || undefined,
         error: message.error,
         parts: message.parts
-          .filter((part) => part.type === "text" || part.type === "tool")
+          .filter((part) => part.type === "text" || part.type === "tool" || (part.type === "reasoning" && visiblePart(part)))
           .map((part) =>
             part.type === "text"
               ? { type: "text", text: part.text }
-              : { type: "tool", name: part.name, title: toolTitle(part), status: part.status, file: part.input?.file_path, output: (part.error ?? part.output ?? "").slice(0, 600) },
+              : part.type === "reasoning" ? remoteThought(part, 600) : { ...remoteTool(part, 600), file: part.input?.file_path },
           ),
       }
     if (message.type === "notice") return { type: "notice", id: message.id, text: message.text, variant: message.variant }
@@ -733,7 +756,7 @@ function checkChanges() {
     try {
       controls = JSON.stringify(controlRows(session.store, phoneServerState()).map(({ color, ...row }) => row))
     } catch {}
-    const sig = `${controls}:${Object.keys(session.store.tasks ?? {}).join(",")}:${messages.length}:${last?.type === "assistant" ? last.parts.length : 0}:${grows}:${last?.error ?? ""}:${flags}:${session.store.status}:${session.store.permissions.length}:${!!session.store.pause}`
+    const sig = `${config.thinking}:${session.store.activityRevision}:${controls}:${Object.keys(session.store.tasks ?? {}).join(",")}:${messages.length}:${last?.type === "assistant" ? last.parts.length : 0}:${grows}:${last?.error ?? ""}:${flags}:${session.store.status}:${session.store.permissions.length}:${!!session.store.pause}`
     if (signatures.get(session.key) !== sig) {
       signatures.set(session.key, sig)
       broadcast("tab", { key: session.key })
@@ -1634,17 +1657,13 @@ function webMessages(session) {
         time: message.end || message.start || undefined,
         ms: message.end && message.start ? message.end - message.start : 0,
         error: message.error,
-        parts: message.parts.map((part) => {
+        parts: message.parts.filter(visiblePart).map((part) => {
           if (part.type === "text") return { type: "text", text: part.text }
-          if (part.type === "reasoning") return { type: "reasoning", text: part.text.slice(0, 4000), done: part.end !== undefined, ms: part.end && part.start ? part.end - part.start : 0, at: part.start || part.end || undefined }
+          if (part.type === "reasoning") return remoteThought(part, 4000)
           return {
-            type: "tool",
+            ...remoteTool(part, 4000),
             id: part.id,
-            name: part.name,
-            title: toolTitle(part),
-            status: part.status,
             input: JSON.stringify(part.input ?? {}).slice(0, 1500),
-            output: (part.error ?? part.output ?? "").slice(0, 4000),
           }
         }),
       }
@@ -1684,6 +1703,16 @@ function webQuota(s) {
     : s.engine ? displayQuota(s, false) : undefined
 }
 
+function webTiming(s) {
+  const now = Date.now()
+  const elapsed = (start) => start ? Math.max(0, now - start) : 0
+  return {
+    thinkingMs: (s?.thinkingMs ?? 0) + elapsed(s?.thinkingSince),
+    subThinkingMs: (s?.subThinkingOpen ?? []).reduce((ms, start) => ms + elapsed(start), s?.subThinkingMs ?? 0),
+    thinkingNow: !!(s?.thinkingSince || s?.subThinkingOpen?.length),
+  }
+}
+
 function webTab(session, full) {
   const s = session.store
   const quota = webQuota(s)
@@ -1699,8 +1728,7 @@ function webTab(session, full) {
     context: s.context,
     cost: (s.historyCost ?? 0) + s.cost + (s.liveCost ?? 0),
     subCost: (s.historySubCost ?? 0) + (s.subCost ?? 0) + (s.liveSubCost ?? 0),
-    thinkingMs: s.thinkingMs ?? 0,
-    subThinkingMs: s.subThinkingMs ?? 0,
+    ...webTiming(s),
     // The sidebar's control rows (Schedules, Resume at, Stop at, Break, the switches, Access).
     controls: controlRows(s, phoneServerState()).map(({ color, ...row }) => row),
     tasks: Object.values(s.tasks ?? {}).map((task) => ({ description: task.description, type: task.type })),
@@ -1757,7 +1785,7 @@ async function webApi(request, response, url, parts, who) {
     if (what === "limits") {
       const { limits, liveWindow } = await import("./session")
       const tab = findSession(url.searchParams.get("tab") ?? "")?.store
-      return json(response, 200, { release: webRelease(), quota: webQuota(tab), context: tab?.context, model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
+      return json(response, 200, { release: webRelease(), ...webTiming(tab), quota: webQuota(tab), context: tab?.context, model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
     }
     if (what === "boot") {
       const { agentList, limits, liveWindow } = await import("./session")

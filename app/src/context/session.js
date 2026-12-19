@@ -19,7 +19,7 @@ import { execFile, execFileSync } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { diffLines, structuredPatch } from "diff"
 import path from "node:path"
-import { quotaWindows, AcpClient, acpContentText, acpToolInput, acpToolName, opencodeApi } from "./acp"
+import { quotaWindows, AcpClient, acpToolProgress, acpToolInput, acpToolName, opencodeApi } from "./acp"
 import { attachmentMeta } from "./attachments"
 import { modPlugins, modsShows } from "./mods"
 import { billingLabel, catalog, modelMeta, setCatalog, SUBAGENT_TIERS, tierModels } from "./catalog"
@@ -2986,8 +2986,12 @@ export function createSession(seed             ) {
   }
 
   function disconnectChildren(session) {
+    thinkingEnds()
+    for (const key of subThinking.keys()) if (key.startsWith("acp:")) endWorkerThinking(key)
+    saveThinking()
     for (const key of session?.agents?.values() ?? []) {
       if (!store.tasks[key]) continue
+      finishChild(key)
       setStore("tasks", produce((tasks) => { delete tasks[key] }))
       updateTool(key, (part) => {
         part.background = false
@@ -3182,6 +3186,9 @@ export function createSession(seed             ) {
       update: (sessionId, update) => {
         // Subagent (child session) updates carry their own session id.
         if (gen !== generation || oc?.client !== client) return
+        // A parallel command or worker can change an earlier row while the last part stays still.
+        if (!replaying && ["tool_call", "tool_call_update", "subagent_update"].includes(update.sessionUpdate))
+          setStore("activityRevision", (value) => (value ?? 0) + 1)
         if (update.sessionUpdate === "subagent_update" && (!oc.id || sessionId === oc.id || oc.agents.has(sessionId))) return acpAgent(update, sessionId)
         if (oc.agents.has(sessionId) || (oc.id && sessionId !== oc.id)) return acpChild(sessionId, update)
         handleAcp(update)
@@ -3222,6 +3229,7 @@ export function createSession(seed             ) {
       const within = (promise, seconds, what) =>
         Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer to ${what} in ${seconds} s`)), seconds * 1000).unref?.())])
       const clientCapabilities = { subagents: {}, session: { compaction: {}, notices: {} } }
+      if (harness.id === "codex") clientCapabilities._meta = { terminal_output_delta: true }
       const hello = await within(client.request("initialize", { protocolVersion: 1, clientCapabilities }), 45, "initialize")
       if (gen !== generation || oc?.client !== client) return
       // HTTP MCP servers only where the harness says it can take them.
@@ -3353,6 +3361,7 @@ export function createSession(seed             ) {
         setStore("booting", false)
         setStore("authRequired", undefined)
       })
+      loadThinking()
       rememberSessionModel(id, store.model)
       rememberSessionEngine(id, harness.id)
       rememberSessionEffort(id, store.effort)
@@ -3567,6 +3576,35 @@ export function createSession(seed             ) {
     return value === undefined || value === null ? undefined : String(value)
   }
 
+  function applyAcpTool(part, update) {
+    acpToolProgress(part, update)
+    const status = update.status
+    if (part.status === "pending" && (status === "in_progress" || part.output)) part.status = "running"
+    const diff = (update.content ?? []).find((item     ) => item?.type === "diff")
+    if (diff)
+      part.result = {
+        ...part.result,
+        type: diff.oldText == null ? "create" : "update",
+        structuredPatch: structuredPatch(diff.path, diff.path, diff.oldText ?? "", diff.newText ?? "", "", "", { context: 3 }).hunks,
+      }
+    const meta = update.rawOutput?.metadata
+    if (meta) part.result = { ...part.result, numFiles: meta.count, numMatches: meta.matches }
+    if (status === "completed" || status === "failed") {
+      part.status = status === "completed" ? "completed" : "error"
+      if (status === "failed") part.error = part.output?.slice(-4000) || "Tool failed"
+      part.end = replaying ? 0 : Date.now()
+    }
+  }
+
+  function endWorkerThinking(key) {
+    const start = subThinking.get(key)
+    if (start === undefined) return
+    subThinking.delete(key)
+    setStore("subThinkingMs", (value) => value + Math.max(0, Date.now() - start))
+    showSubThinking()
+    if (store.status === "idle") saveThinking()
+  }
+
   // ACP v1 sends a parent announcement, then updates addressed to the child's own session.
   // Keep the same Agent row and drill-down view used for Claude, including nested workers.
   function acpAgent(update, parent) {
@@ -3575,12 +3613,14 @@ export function createSession(seed             ) {
     const key = "acp:" + id
     oc.agents.set(id, key)
     if (!findToolPart(key)) {
+      if (!replaying) thinkingEnds()
       updateTurn((turn) => {
         settleLastPart(turn)
         turn.parts.push({ type: "tool", name: "Agent", id: key, input: {}, raw: "", start: replaying ? 0 : Date.now(), status: "running", background: true })
       })
     }
     const state = update.state?.state
+    if (state === "idle" || state === "requires_action") endWorkerThinking(key)
     if (state === "idle") finishChild(key)
     updateTool(key, (part) => {
       if (parent && parent !== oc.id) part.parentAgent = parent
@@ -3589,12 +3629,16 @@ export function createSession(seed             ) {
       if (state === "idle") {
         const reason = update.state.stopReason
         part.background = false
-        part.end = Date.now()
+        part.childTitle = undefined
+        part.end = replaying ? 0 : Date.now()
         part.status = update.state.error || reason === "error" || reason === "cancelled" ? "error" : "completed"
         part.error = part.status === "error" ? update.state.error?.message ?? reason : undefined
         const messages = store.children[key] ?? []
         part.output = messages.at(-1)?.parts?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
       } else if (state === "running" || state === "requires_action") {
+        if (part.end !== undefined || !part.start && !replaying) part.start = replaying ? 0 : Date.now()
+        if (state === "requires_action") part.childTitle = "Waiting for input"
+        else if (part.childTitle === "Waiting for input") part.childTitle = undefined
         part.status = "running"
         part.background = true
         part.end = part.error = undefined
@@ -3622,12 +3666,21 @@ export function createSession(seed             ) {
       const text = update.content?.text
       if (!text) return
       const type = kind === "agent_message_chunk" ? "text" : "reasoning"
+      if (!replaying) {
+        if (type === "text") endWorkerThinking(key)
+        else if (!subThinking.has(key)) {
+          subThinking.set(key, Date.now())
+          showSubThinking()
+        }
+      }
       childTurn(key, (turn) => {
         const last = turn.parts.at(-1)
-        if (last?.type === type) last.text += text
+        if (last?.type === type && (replaying || last.end === undefined)) last.text += text
         else {
           settleLastPart(turn)
-          turn.parts.push({ type, id: randomUUID(), text, start: Date.now(), done: replaying })
+          turn.parts.push({ type, id: randomUUID(), text, start: replaying ? 0 : Date.now(), done: replaying, ...(replaying ? { end: 0 } : {}) })
+          updateTool(key, (parent) => { parent.childTitle = type === "text" ? "Responding" : "Thinking" })
+          if (!replaying) setStore("activityRevision", (value) => (value ?? 0) + 1)
         }
       })
     } else if (kind === "tool_call" || kind === "tool_call_update") {
@@ -3635,24 +3688,28 @@ export function createSession(seed             ) {
       if (!toolId) return
       childTurn(key, (turn) => {
         let part = turn.parts.find((p) => p.id === toolId)
-        if (!part) {
+        const fresh = !part
+        if (fresh) {
+          endWorkerThinking(key)
           settleLastPart(turn)
           const name = acpToolName(update.name ?? update.title, update.kind)
-          part = { type: "tool", name, id: toolId, raw: "", input: {}, status: "running", start: Date.now() }
+          part = { type: "tool", name, id: toolId, raw: "", input: {}, status: "running", start: replaying ? 0 : Date.now() }
           turn.parts.push(part)
-          updateTool(key, (parent) => {
+        }
+        applyAcpTool(part, update)
+        if (!fresh && !update.status && !update.title) return
+        const title = part.title || toolTitle(part.name, part.input)
+        updateTool(key, (parent) => {
+          if (fresh) {
             parent.children = (parent.children ?? 0) + 1
-            parent.childTitle = update.title ?? name
-          })
-        }
-        if (update.rawInput) part.input = acpToolInput(part.name, update.rawInput)
-        const text = acpContentText(update.content)
-        if (text) part.output = text
-        if (["completed", "failed"].includes(update.status)) {
-          part.status = update.status === "failed" ? "error" : "completed"
-          if (part.status === "error") part.error = text || "Tool failed"
-          part.end = Date.now()
-        }
+            parent.childTitle = title
+          }
+          const row = { id: toolId, name: part.name, title, status: part.status }
+          const log = parent.childLog ?? []
+          const index = log.findIndex((entry) => entry.id === toolId)
+          if (index >= 0) log[index] = row
+          else if (fresh) parent.childLog = [...log.slice(-99), row]
+        })
       })
     }
   }
@@ -3675,12 +3732,16 @@ export function createSession(seed             ) {
         const text = update.content?.type === "text" ? (update.content.text ?? "") : ""
         if (!text) return
         if (!liveBase) liveBase = store.context?.tokens ?? 0
-        if (!replaying) liveTokens(text.length)
+        if (!replaying) {
+          if (kind === "reasoning") thinkingStarts()
+          else thinkingEnds()
+          liveTokens(text.length)
+        }
         const source = `${update.messageId ?? ""}#`
         updateTurn((turn) => {
           turn.retry = undefined
           const last = turn.parts.at(-1)
-          if (last && last.type === kind && last.id.startsWith(source)) {
+          if (last && last.type === kind && last.id.startsWith(source) && (replaying || last.end === undefined)) {
             last.text += text
             return
           }
@@ -3699,6 +3760,7 @@ export function createSession(seed             ) {
         const id = update.toolCallId
         if (!id) return
         if (!findToolPart(id)) {
+          if (!replaying) thinkingEnds()
           const name = acpToolName(update.name ?? update.title, update.kind)
           updateTurn((turn) => {
             settleLastPart(turn)
@@ -3706,28 +3768,7 @@ export function createSession(seed             ) {
           })
         }
         const status = update.status
-        updateTool(id, (part) => {
-          if (update.rawInput && Object.keys(update.rawInput).length) part.input = acpToolInput(part.name, update.rawInput)
-          const location = update.locations?.[0]?.path
-          if (location && !part.input.file_path && ["Read", "Write", "Edit", "MultiEdit"].includes(part.name)) part.input = { ...part.input, file_path: location }
-          if (status === "in_progress" && part.status === "pending") part.status = "running"
-          const text = acpContentText(update.content)
-          if (text) part.output = text
-          const diff = (update.content ?? []).find((item     ) => item?.type === "diff")
-          if (diff)
-            part.result = {
-              ...part.result,
-              type: diff.oldText == null ? "create" : "update",
-              structuredPatch: structuredPatch(diff.path, diff.path, diff.oldText ?? "", diff.newText ?? "", "", "", { context: 3 }).hunks,
-            }
-          const meta = update.rawOutput?.metadata
-          if (meta) part.result = { ...part.result, numFiles: meta.count, numMatches: meta.matches, exitCode: meta.exit }
-          if (status === "completed" || status === "failed") {
-            part.status = status === "completed" ? "completed" : "error"
-            if (status === "failed") part.error = text || "Tool failed"
-            part.end = replaying ? 0 : Date.now()
-          }
-        })
+        updateTool(id, (part) => applyAcpTool(part, update))
         const part = findToolPart(id)
         // Tool results enter the following inference. Count only new content
         // and reconcile against the adapter's next authoritative usage update.
@@ -5409,8 +5450,9 @@ export function createSession(seed             ) {
       if (atEnd === generation && !disposed && (current || oc)) saveHistory()
     }, 0)
     thinkingEnds()
-    subThinking.clear()
-    setStore("subThinkingOpen", [])
+    // A worker can still be active when its parent returns.
+    for (const key of subThinking.keys()) if (!oc || !key.startsWith("acp:")) subThinking.delete(key)
+    showSubThinking()
     saveThinking()
     const turn = lastTurn()
     batch(() => {
