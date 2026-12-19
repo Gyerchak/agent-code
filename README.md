@@ -152,10 +152,21 @@ manual memory edits send no prompt. Model inference and content sent with a futu
 - `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
   routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
   tools determine what they can enforce.
-- `/memories` uses the project's local store. Codex models share
-  `~/.local/share/agent-code/memory/<project hash>/codex/` by default, with separate stores for other ACP
-  models. Full memory access selects the shared Claude store. In a box, all models use the box's own
-  `memory/` folder. This covers Agent Code memory tools. Native harness memory systems remain separate.
+- `/memories` opens one Markdown library for the current project. **Ctrl+O** opens or closes the
+  highlighted note for this conversation. Changing models, reopening the chat or compacting it restores
+  open notes on the next ordinary message. Forks start with the same selection and can change it independently.
+  Closing a note stops future reinsertion. It cannot remove text already sent to a provider.
+- In `/sessions`, press **Enter** to reopen a chat with its saved model or **Ctrl+O** to continue with the
+  current model. In web history, use **Shift+click**. A change of harness creates a linked native thread.
+  The new model receives a text handoff of up to 60,000 characters, plus the open notes. Earlier messages
+  remain in the local history. Sending this context uses the selected provider's input tokens.
+- The main library lives in `~/.local/share/agent-code/memory/<project hash>/shared/`. Agent Code imports
+  the project's earlier Claude, Codex and per-model notes without modifying the originals. It can also
+  import Codex thread memories from this installation when their working directory matches. External
+  provider stores are not continuously synchronized. Each box uses its own `memory/` folder and dated logs.
+- The session state directory holds conversation links and open note names in `conversations/` and local
+  replay copies in `harness-chats/`. All models in one project can search that project's library when
+  memory tools are enabled. Open notes also work on harnesses without tool support.
 - Agent Code offers memory and checklist tools through a per-tab MCP server according to Settings.
   External MCP servers are separate. DeepSeek receives enabled servers. For Codex and opencode, enable
   the corresponding sharing switch in Settings only if the harness should receive their commands,

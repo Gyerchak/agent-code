@@ -1834,7 +1834,7 @@ async function webApi(request, response, url, parts, who) {
       return json(response, 200, { key: made.key })
     }
     case "open": {
-      const opened = await openSession(String(body.id))
+      const opened = await openSession(String(body.id), undefined, body.useCurrentModel ? session?.store.model : undefined)
       return json(response, 200, { key: opened?.key })
     }
     case "focus":

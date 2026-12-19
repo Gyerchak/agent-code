@@ -1,5 +1,7 @@
 import { pathToFileURL } from "node:url"
 import { acpTools } from "./acptools"
+import { linkConversation, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
+import { pendingMemory, resetMemoryContext, sessionStore } from "../feature-plugins/memorytools"
 import os from "node:os"
 import { findBinary } from "./platform"
 import {
@@ -29,7 +31,7 @@ import { acodeMcpServers } from "./mcp"
 import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, routerEnv, splitModel } from "./providers"
 import { codexModels, acpEffort, acpModels, acpModes, harnessById, harnessLaunch, harnessModelName, rememberHarnessModels } from "./harnesses"
 import { ensureHarnessSession, markHarnessSession } from "./harnesshome"
-import { codexStats, harnessSessionEngine } from "./harnesssessions"
+import { codexStats, harnessSessionEngine, nativeHistory } from "./harnesssessions"
 import { modelVariants } from "./variants"
 import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
@@ -2108,8 +2110,8 @@ function orchestrateCall(orch, next, currentLevel) {
 // request and resume (until a compaction), whatever a later start passes: a setting changed afterwards would never
 // reach the conversation. So Agent Code remembers which of its instruction parts each conversation's record holds,
 // and when a resumed conversation's differ, it adds one note to the conversation with what changed.
-// Parts whose text moves on its own (the memory note counts memories) count only as there or not.
-const PROMPT_VOLATILE = new Set(["acode-memory-tools", "providers"])
+// Parts whose text moves on its own count only as there or not.
+const PROMPT_VOLATILE = new Set(["providers"])
 const textHash = (text) => {
   let hash = 5381
   for (let i = 0; i < text.length; i++) hash = ((hash << 5) + hash + text.charCodeAt(i)) | 0
@@ -2293,7 +2295,6 @@ const LOGIN_ERROR = /authenticat|not logged in|log ?in again|login (has )?expire
 // Codex) starts a session of that engine; Agent Code keeps the earlier part (a copy of its messages) and the chain of
 // sessions (config.sessionChains[latest] = earlier ones, oldest first), shows them all in the tab, and gives the
 // new engine the conversation so far with the first message. Copies also serve harnesses that can't replay.
-const acpHistoryDir = path.join(stateDir, "harness-chats")
 
 /** What the user typed, without Agent Code's notes in front of it (the earlier conversation, a mode's rule). */
 const HARNESS_INSTRUCTIONS_START = "[Agent Code instructions — from the app this chat runs in; follow them like system instructions]"
@@ -2302,6 +2303,7 @@ const HARNESS_INSTRUCTIONS_END = "[End of Agent Code instructions]"
 export function cleanUserText(text) {
   let value = String(text ?? "")
   value = value.replace(/^\[Agent Code instructions[^\]]*\][\s\S]*?\[End of Agent Code instructions\]\s*/, "")
+  value = value.replace(/^\[Agent Code memory\][^\n]*\n[^\n]*\n\[End of Agent Code memory\]\s*/, "")
   value = value.replace(/^\[Agent Code\] This conversation went on with [\s\S]*?\[End of the earlier conversation\.\]\s*/, "")
   // A mode's note can run over several lines; it ends at "]" before the message's blank line.
   value = value.replace(/^(\[Mode "[^"]*": [\s\S]*?\](?:\n\n|\s*$))+/, "")
@@ -2309,11 +2311,11 @@ export function cleanUserText(text) {
 }
 
 /** The sessions before this one in the tab's conversation, oldest first. */
-export const sessionChain = (id) => (id ? (config.sessionChains?.[id] ?? []) : [])
+export { sessionChain }
 function linkSessions(previous, next) {
   if (!previous || !next || previous === next) return
   const all = { ...(config.sessionChains ?? {}) }
-  all[next] = [...(all[previous] ?? []), previous].filter((id, index, list) => list.indexOf(id) === index && id !== next)
+  all[next] = linkConversation(previous, next)
   config.sessionChains = all
   // What was kept for the old session belongs to the conversation, so to the new session now (held messages would
   // otherwise go out again when the old one is opened).
@@ -2323,7 +2325,7 @@ function linkSessions(previous, next) {
     delete moved[previous]
     config.stopAfter = { ...config.stopAfter, tabs: moved }
   }
-  for (const key of ["sessionUnsent", "sessionPauses", "sessionDrafts", "sessionAgentMode", "sessionAutoPause", "sessionSchedules", "sessionMemories", "sessionAgentMix", "sessionThinking"]) {
+  for (const key of ["sessionUnsent", "sessionPauses", "sessionDrafts", "sessionAgentMode", "sessionAutoPause", "sessionSchedules", "sessionAgentMix", "sessionThinking"]) {
     const record = config[key]
     if (!record || !(previous in record)) continue
     const moved = { ...record, [next]: record[previous] }
@@ -2354,23 +2356,6 @@ function conversationText(messages, limit = 60_000) {
   let text = lines.join("\n\n")
   if (text.length > limit) text = `[…earlier part left out…]\n\n${text.slice(-limit)}`
   return text
-}
-
-function readAcpHistory(sessionId) {
-  try {
-    return JSON.parse(readFileSync(path.join(acpHistoryDir, `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}.json`), "utf8"))
-  } catch {
-    return undefined
-  }
-}
-function writeAcpHistory(sessionId, messages) {
-  if (!sessionId) return
-  try {
-    mkdirSync(acpHistoryDir, { recursive: true })
-    writeFileSync(path.join(acpHistoryDir, `${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}.json`), JSON.stringify(messages))
-  } catch (error) {
-    log("harness chat save", error)
-  }
 }
 
 /**
@@ -2571,13 +2556,16 @@ export function createSession(seed             ) {
   // The session the tab is moving away from (until the new engine's session exists): never reopened by the new
   // engine, and linked to the new session once there is one.
   let handedFrom
+  function portableHistory(id, engine) {
+    return readConversation(id, store.cwd) ?? nativeHistory(engine, id, store.cwd)
+  }
   /** A session with earlier parts but nothing of its own yet (e.g. after a restart): its first message carries them. */
   /** `sending`: how many of the tab's own messages are the ones going out now (already in the list). */
   function pendingCarry(sending = 1) {
     if (carryNote) return carryNote
     if (!store.messages.some((m) => m.fromChain === true)) return undefined
     if (store.messages.filter((m) => m.type === "user" && !m.fromChain && !m.unsent).length > sending) return undefined
-    const text = conversationText(store.messages)
+    const text = conversationText(store.messages.filter((m) => m.fromChain === true))
     const name = store.engine ? (harnessById(store.engine)?.name ?? store.engine) : "Claude Code"
     return text ? `[Agent Code] This conversation went on with ${name} from here. Agent Code (the app this chat runs in) switched the model mid-conversation; this is the real earlier part of the same conversation with the same user, from Agent Code's own record. Treat it as what was said before, and answer the user's message that follows.\n\n${text}\n\n[End of the earlier conversation.]` : undefined
   }
@@ -2585,8 +2573,12 @@ export function createSession(seed             ) {
   function handOver(toName) {
     const previous = store.sessionID
     const own = store.messages.filter((m) => !m.fromChain)
-    if (!previous || !own.some((m) => m.type === "user" && !m.unsent)) return undefined
-    writeAcpHistory(previous, JSON.parse(JSON.stringify(own.filter((m) => !m.unsent))))
+    if (!previous) return undefined
+    if (!own.some((m) => m.type === "user" && !m.unsent)) {
+      if (sessionChain(previous).length || openMemories(previous).length) handedFrom = previous
+      return handedFrom
+    }
+    writeConversation(previous, store.cwd, store.engine, own.filter((m) => !m.unsent && !m.queued))
     // In the tab, what is there now is the earlier part: it is never counted or saved as the new session's own.
     setStore("messages", (list) => [
       ...list.map((m) => (m.fromChain || m.unsent ? m : { ...m, fromChain: true })).filter((m) => !m.unsent),
@@ -2611,8 +2603,9 @@ export function createSession(seed             ) {
       return engine ? (harnessById(engine)?.name ?? engine) : "Claude Code"
     }
     for (const [index, earlier] of chain.entries()) {
-      let messages = readAcpHistory(earlier)
-      if (!messages && !harnessSession(earlier)) {
+      const engine = harnessSession(earlier)
+      let messages = portableHistory(earlier, engine)
+      if (!messages && !engine) {
         try {
           messages = convertHistory(await getSessionMessages(earlier, { dir: store.cwd }))
         } catch {}
@@ -2691,6 +2684,7 @@ export function createSession(seed             ) {
 
   async function start(options               = {}) {
     stop()
+    resetMemoryContext(api)
     if (disposed) return
     const pinned = options.resume ?? store.sessionID
     if (pinned && config.codeModeSessions?.[pinned] && !store.engine) {
@@ -2925,12 +2919,17 @@ export function createSession(seed             ) {
     }
   }
 
-  /** The chat of a harness that can't replay it, kept for the next time the tab opens. */
-  function saveAcpHistory(target = oc) {
-    if (!target?.id || !harnessById(target.harness) || store.engine !== target.harness) return
-    const own = store.messages.filter((m) => !m.fromChain && !m.unsent)
+  /** One local replay format, independent of the provider's resume protocol. */
+  function saveHistory(target = oc) {
+    const id = target?.id ?? store.sessionID
+    if (!id || target?.harness !== store.engine || store.sessionID !== id || replaying) return
+    const own = store.messages.filter((m) => !m.fromChain && !m.unsent && !m.queued)
     if (!own.some((m) => m.type === "user")) return
-    writeAcpHistory(target.id, JSON.parse(JSON.stringify(own)))
+    // Claude keeps the full tool transcript itself. A compact text fallback
+    // avoids duplicating large tool responses and thinking on every turn.
+    const replay = target ? own : own.map((m) => m.type === "assistant"
+      ? { ...m, parts: m.parts.filter((part) => part.type === "text") } : m)
+    writeConversation(id, store.cwd, target?.harness, replay)
   }
 
   function stop() {
@@ -2944,7 +2943,7 @@ export function createSession(seed             ) {
           void oc.client.request("session/close", { sessionId: oc.id }).catch(() => {})
         } catch {}
       }
-      saveAcpHistory()
+      saveHistory()
       oc.bridge?.close()
       oc.client.close()
       oc = undefined
@@ -3138,7 +3137,7 @@ export function createSession(seed             ) {
           setStore("fatal", error)
         })
         // The kept chat (DeepSeek Harness can't reload its own) gets the turn that just ended too.
-        saveAcpHistory(was)
+        saveHistory(was)
       },
     }, launch, harness.name)
     client.proc.once("close", () => bridge?.close())
@@ -3197,7 +3196,7 @@ export function createSession(seed             ) {
       if (resume && !caps.loadSession && caps.sessionCapabilities?.resume) {
         try {
           learn(await authed(() => within(client.request("session/resume", { sessionId: resume, ...setup }), 90, "session/resume")))
-          const kept = readAcpHistory(resume)
+          const kept = portableHistory(resume, harness.id)
           // The kept chat, with anything typed while the harness started after it.
           if (kept && !store.messages.some((m) => m.type === "user" && !m.unsent && !m.fromChain)) setStore("messages", (list) => [...kept, ...list.filter((m) => m.unsent)])
         } catch (error) {
@@ -3224,7 +3223,7 @@ export function createSession(seed             ) {
           }
           log(`${harness.id} load error`, error)
           // What the tab showed stays, as the earlier part the new conversation is given (not lost).
-          setStore("messages", shown.map((m) => (m.unsent ? m : { ...m, fromChain: true })))
+          setStore("messages", shown)
           pushNotice(`Could not reopen the ${harness.name} conversation (${errorMessage(error)}); starting a new one.`, "warning")
           id = undefined
         } finally {
@@ -3241,7 +3240,19 @@ export function createSession(seed             ) {
         restoreDraft(resume)
       }
       if (!id) {
+        if (resume) {
+          // A failed native resume must not strand the previous selection or
+          // discard the portable history when the harness starts a new thread.
+          if (!store.messages.some((m) => m.type === "user" && !m.unsent)) {
+            const kept = portableHistory(resume, harness.id)
+            if (kept) setStore("messages", (list) => [...kept, ...list])
+          }
+          await prependChain(resume)
+          handOver(harness.name)
+          handedFrom = resume
+        }
         const created = await authed(() => within(client.request("session/new", setup), 90, "session/new"))
+        if (gen !== generation) return
         learn(created)
         id = created.sessionId
         linkSessions(previous ?? handedFrom, id)
@@ -3312,7 +3323,7 @@ export function createSession(seed             ) {
     rememberSessionEngine(sessionId, session.harness)
     rememberSessionModel(sessionId, store.model)
     rememberSessionEffort(sessionId, store.effort)
-    for (const key of ["sessionAgentMix", "sessionAgentMode", "sessionMemories"]) {
+    for (const key of ["sessionAgentMix", "sessionAgentMode"]) {
       const current = config[key]?.[session.id]
       if (current !== undefined) config[key] = { ...config[key], [sessionId]: structuredClone(current) }
     }
@@ -3664,6 +3675,7 @@ export function createSession(seed             ) {
         if (id) oc.finishedCompactions.add(id)
         setStore("compacting", false)
         if (update.status === "completed") {
+          resetMemoryContext(api)
           pushNotice("Session compacted", "compaction")
           emit("compacted")
         } else if (update.status === "failed") {
@@ -3811,11 +3823,10 @@ export function createSession(seed             ) {
     if (store.ready && store.mode === "plan" && !oc?.caps.modes?.values.some((v) => /plan|read.?only/i.test(v))) {
       extra.push({ id: "native-plan", text: "# Plan mode\nRead and plan only. Do not edit files or run commands that change anything. Present the plan for approval." })
     }
-    const parts = behaviourParts(extra, { sessionId: id, session: api }, skip)
-    // Index changes matter here because ACP engines do not load Claude's MEMORY.md.
-    for (const part of parts) {
-      if (part.id === "acode-memory-tools" && config.memoryIndex === "context") part.id = "acp-memory-index"
+    if (skip.has("acode-memory-tools") && promptParts.has("acode-memory-tools") && config.memoryUse !== false) {
+      extra.push({ id: "memory-manual", text: "Open notes from this conversation are provided as reference material. The user can manage them in /memories." })
     }
+    const parts = behaviourParts(extra, { sessionId: id, session: api }, skip)
     return parts
   }
 
@@ -3852,6 +3863,8 @@ export function createSession(seed             ) {
     const queued = native ? 0 : session.contextQueue.length
     const instructions = [note, ...session.contextQueue.slice(0, queued)].filter(Boolean).join("\n\n")
     if (instructions) prompt.push({ type: "text", text: HARNESS_INSTRUCTIONS_START + "\n\n" + instructions + "\n\n" + HARNESS_INSTRUCTIONS_END })
+    const memory = !native && promptParts.has("acode-memory-tools") && pendingMemory(api)
+    if (memory) prompt.push({ type: "text", text: memory.text })
     const carry = native ? undefined : pendingCarry(items.length)
     if (carry) prompt.push({ type: "text", text: carry })
     const pendingMode = native ? undefined : modeNote
@@ -3871,6 +3884,7 @@ export function createSession(seed             ) {
     try {
       ocPrompting = true
       result = await session.client.request("session/prompt", { sessionId: session.id, prompt })
+      if (memory && result?.stopReason !== "refusal" && result?.stopReason !== "cancelled") memory.accept()
       session.contextQueue.splice(0, queued)
       if (note) {
         session.baseline = promptRecord(parts)
@@ -4273,6 +4287,8 @@ export function createSession(seed             ) {
     if (compact) compactRequested = true
     lastWork = Date.now()
     // The earlier conversation goes as a block of its own, before the message.
+    const memory = !compact && !/^\/[\w-]+(?:\s|$)/.test(text) && promptParts.has("acode-memory-tools") && pendingMemory(api)
+    if (memory) content.push({ type: "text", text: memory.text })
     const carry = compact ? undefined : pendingCarry(1)
     if (carry) content.push({ type: "text", text: carry })
     const forModel = compact ? "/compact" : [modeNote, text].filter(Boolean).join("\n\n")
@@ -4289,6 +4305,7 @@ export function createSession(seed             ) {
       parent_tool_use_id: null,
       inline_pastes: extra.pastes?.length ? extra.pastes : undefined,
     })
+    if (memory) memory.accept()
     emit("sent", { id })
     emit("status", { status: "running" })
   }
@@ -4336,7 +4353,7 @@ export function createSession(seed             ) {
           if (ocQueue.length) holdRefused(ocQueue.splice(0), false)
           batch(() => {
             finishTurn({})
-            saveAcpHistory(session)
+            saveHistory(session)
             setStore("ready", false)
             setStore("dormant", true)
           })
@@ -4383,6 +4400,7 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   async function setModel(value        ) {
+    if (value !== store.model) resetMemoryContext(api)
     // Between opencode models the running opencode session just switches.
     // Each model comes back with the reasoning level last chosen for it.
     const effort = storedEffort(value)
@@ -4422,6 +4440,10 @@ export function createSession(seed             ) {
     if (!!harnessModel(value) === !!harnessModel(previous) && harnessModel(value)?.harness.id === harnessModel(previous)?.harness.id) rememberSessionModel(store.sessionID, value)
     // Another provider means another endpoint: the Claude Code process has to restart.
     if (crossing && previous !== value) {
+      if (!current && !oc && !store.booting && store.fatal && store.sessionID) {
+        await start({ resume: store.sessionID })
+        return store.ready
+      }
       // Mid-turn the process can't be swapped: do it as soon as the turn ends.
       if (!(await restart())) {
         restartAfterTurn = !!(current || oc)
@@ -4641,6 +4663,9 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   function resetTranscript() {
+    resetMemoryContext(api)
+    carryNote = undefined
+    handedFrom = undefined
     streamParts.clear()
     syncedParts.clear()
     applyDefaultMode()
@@ -4667,9 +4692,12 @@ export function createSession(seed             ) {
   }
 
   /** Load a stored session's transcript; `boot` also starts its Claude Code process. */
-  async function load(id        , title         , boot = true) {
+  async function load(id, title, boot = true, withModel) {
+    if (current || oc) stop()
+    if (config.memoryUse !== false && config.sessionMemories?.[id]) migrateSelection(id, sessionStore(store))
     // Other harnesses' conversations replay from the harness itself, so they always boot.
     const engine = harnessSession(id)
+    const target = withModel && harnessModel(withModel)?.harness.id
     if (engine) {
       resetTranscript()
       const used = config.sessionModels?.[id]
@@ -4693,7 +4721,21 @@ export function createSession(seed             ) {
         setStore("dormant", true)
         return !disposed
       }
+      if (withModel && target !== engine) {
+        const messages = portableHistory(id, engine)
+        if (messages?.length) {
+          setStore("messages", messages)
+          await prependChain(id)
+          if (disposed || store.sessionID !== id) return false
+          restoreDraft(id)
+          setStore("model", withModel)
+          setStore("effort", storedEffort(withModel))
+          await start({ resume: id })
+          return !disposed
+        }
+      }
       await start({ resume: id })
+      if (withModel && store.ready && store.model !== withModel) await setModel(withModel)
       return !disposed && store.messages.length > 0
     }
     resetTranscript()
@@ -4722,7 +4764,8 @@ export function createSession(seed             ) {
     try {
       const history = await getSessionMessages(id, { dir: store.cwd })
       if (disposed) return false
-      setStore("messages", convertHistory(history))
+      const messages = convertHistory(history)
+      setStore("messages", messages.length ? messages : readConversation(id, store.cwd) ?? [])
       const used = savedModel(id, history         )
       if (used) setStore("model", used)
       setStore("effort", sessionEffort(id, store.model, history))
@@ -4732,7 +4775,9 @@ export function createSession(seed             ) {
       loadRevert()
     } catch (error) {
       log("history error", error)
-      if (!boot) return false
+      const kept = readConversation(id, store.cwd)
+      if (kept) setStore("messages", kept)
+      else if (!boot) return false
     }
     await prependChain(id)
     restoreUnsent(id)
@@ -4740,6 +4785,11 @@ export function createSession(seed             ) {
     if (!title && !store.title) {
       const first = store.messages.find((m)                   => m.type === "user")
       if (first) setStore("title", first.text.split("\n")[0].slice(0, 80))
+    }
+    if (withModel && store.messages.some((m) => m.type === "user" && !m.unsent)) {
+      setStore("model", withModel)
+      setStore("effort", storedEffort(withModel))
+      if (!target) rememberSessionModel(id, withModel)
     }
     if (boot) await start({ resume: id })
     else setStore("dormant", true)
@@ -5213,7 +5263,10 @@ export function createSession(seed             ) {
 
   function finishTurn(info                     = {}) {
     setStore("codexStream", undefined)
-    if (oc) setTimeout(saveAcpHistory, 0)
+    const atEnd = generation
+    setTimeout(() => {
+      if (atEnd === generation && !disposed && (current || oc)) saveHistory()
+    }, 0)
     thinkingEnds()
     subThinking.clear()
     setStore("subThinkingOpen", [])
@@ -5409,6 +5462,7 @@ export function createSession(seed             ) {
         )
         return
       case "compact_boundary": {
+        resetMemoryContext(api)
         compactFailed = false
         compactRequested = true
         const meta = message.compact_metadata ?? {}
@@ -6143,6 +6197,7 @@ export function createSession(seed             ) {
           ? message.result
           : undefined
     const interrupted = lastTurn()?.interrupted
+    if (error || interrupted) resetMemoryContext(api)
     const refusal = isLimitError(error) || /fable limit/i.test(error ?? "") ? error : limitRefusal
     const resetsAt = limitResetsAt ?? limitResetTime(refusal)
     const fable = !!refusal && !splitModel(store.model) && (fableRefused || /fable limit/i.test(refusal))
@@ -6485,7 +6540,8 @@ function convertHistory(history                                                )
         continue
       }
       const attachments = Array.isArray(content) ? attachmentsFromHistory(content) : []
-      const text = userText(Array.isArray(content) ? content.filter((block     ) => !(block?.type === "text" && String(block.text).startsWith("<attachment "))) : content)
+      const text = userText(Array.isArray(content) ? content.filter((block) =>
+        !(block?.type === "text" && (String(block.text).startsWith("<attachment ") || String(block.text).startsWith("[Agent Code memory]")))) : content)
       if (text === undefined || (!text.trim() && !attachments.length)) continue
       if (entry.isCompactSummary) {
         // Marks the compaction, like live sessions do (undo can't go back past it).

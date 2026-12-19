@@ -25,6 +25,7 @@ function cleanPrompt(text) {
   let value = String(text ?? "")
   for (let pass = 0; pass < 2; pass++) {
     value = value.replace(/^\[Agent Code instructions[^\]]*\][\s\S]*?\[End of Agent Code instructions\]\s*/, "")
+    value = value.replace(/^\[Agent Code memory\][^\n]*\n[^\n]*\n\[End of Agent Code memory\]\s*/, "")
     value = value.replace(/^\[Agent Code\] This conversation went on with [\s\S]*?\[End of the earlier conversation\.\]\s*/, "")
     value = value.replace(/^(\[Mode "[^"]*": [\s\S]*?\](?:\n\n|\s*$))+/, "")
   }
@@ -539,4 +540,69 @@ export function codexStats(id, cwd) {
   } finally {
     db?.close()
   }
+}
+
+// Older native threads may predate acode's portable record. Import visible
+// messages only, excluding tool output, environment instructions and reasoning.
+// This is used on demand when opening a chat, never while listing sessions.
+export function nativeHistory(engine, id, cwd) {
+  if (!id || !/^[\w-]+$/.test(id)) return
+  const messages = []
+  function add(role, content, at) {
+    if (role !== "assistant" && role !== "user") return
+    const raw = typeof content === "string" ? content : Array.isArray(content)
+      ? content.filter((part) => ["text", "input_text", "output_text"].includes(part?.type)).map((part) => part.text).join("\n")
+      : ""
+    const text = role === "user" ? cleanPrompt(raw) : raw
+    if (!text.trim() || role === "user" && /^(<environment_context>|<system-reminder>|<permissions instructions>|<turn_aborted>|# AGENTS\.md instructions for )/.test(text)) return
+    const key = "history-" + id + "-" + messages.length
+    const time = Number(at) || Date.parse(at) || 0
+    if (role === "user") messages.push({ type: "user", id: key, text, files: [], time })
+    else messages.push({ type: "assistant", id: key, start: time, end: time || 1, parts: [{ type: "text", id: key + "-text", text, done: true }] })
+  }
+  let db
+  try {
+    if (engine === "dsh") {
+      const folder = dshFolder(id)
+      if (!folder) return
+      const name = readdirSync(folder).find((file) => /^session\..*\.jsonl(\.zstd)?$/.test(file))
+      if (!name) return
+      const raw = readFileSync(path.join(folder, name))
+      const lines = (name.endsWith(".zstd") ? decodeZstdFrames(raw) : raw).toString("utf8").split("\n")
+      if (!sameDir(JSON.parse(lines[0]).cwd, cwd)) return
+      for (const line of lines) {
+        if (!line.includes('"user/message"') && !line.includes('"assistant/message"')) continue
+        let event
+        try { event = JSON.parse(line) } catch { continue }
+        if (event.type === "user/message") add("user", event.data?.content, event.time)
+        if (event.type === "assistant/message") add("assistant", event.data?.message?.content, event.time)
+      }
+    } else if (engine === "opencode") {
+      db = new DatabaseSync(path.join(harnessHome(engine), "opencode.db"), { readOnly: true })
+      const row = db.prepare("select directory from session_v2 where id = ?").get(id)
+      if (!sameDir(row?.directory, cwd)) return
+      const query = db.prepare("select type, data, time_created from session_message where session_id = ? and type in ('user','assistant') order by seq")
+      for (const msg of query.iterate(id)) {
+        const data = JSON.parse(msg.data)
+        add(msg.type, data.text ?? data.content, msg.time_created)
+      }
+    } else if (engine === "codex") {
+      const home = harnessHome(engine)
+      db = new DatabaseSync(path.join(home, "state_5.sqlite"), { readOnly: true })
+      const row = db.prepare("select cwd, rollout_path from threads where id = ?").get(id)
+      if (!sameDir(row?.cwd, cwd) || !row.rollout_path) return
+      const file = path.resolve(row.rollout_path)
+      if (!file.startsWith(path.resolve(home, "sessions") + path.sep) || !file.endsWith(".jsonl")) return
+      for (const line of readFileSync(file, "utf8").split("\n")) {
+        if (!line.includes('"response_item"') || !line.includes('"message"')) continue
+        let item
+        try { item = JSON.parse(line) } catch { continue }
+        if (item.type === "response_item" && item.payload?.type === "message")
+          add(item.payload.role, item.payload.content, item.timestamp)
+      }
+    }
+    if (messages.some((msg) => msg.type === "user")) return messages
+  } catch (error) {
+    log("native conversation import", engine, String(error))
+  } finally { db?.close() }
 }

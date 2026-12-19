@@ -1,18 +1,14 @@
-// acode-memory: a view onto Claude Code's own auto-memory (~/.claude/projects/<project>/memory), after
-// OpenCodeBox's memory layer. Browse, add, edit and forget memories; turn memory off per Agent Code; and have Claude
-// save a lesson whenever something fails (OpenCodeBox's learned.md habit, written as normal memories).
+// One Markdown library per project or box. A conversation chooses which notes stay open.
 import { TextAttributes } from "@opentui/core"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import os from "node:os"
+import { existsSync, rmSync } from "node:fs"
 import path from "node:path"
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
 import { config, saveConfig } from "../context/config"
-import { onSessionEvent, registerAutoAllow, registerPromptPart, registerSettingsPart, registerToolPart } from "../context/session"
-import { projectMemoryRoot, saveMemory, indexInContext, listMemories, memoryPrompt, memoryTools, openCost, openMemories, openMemoriesChanged, reopenText, sessionStore } from "./memorytools"
+import { registerPromptPart, registerSettingsPart, registerToolPart } from "../context/session"
+import { refreshIndex, setOpen, saveMemory, indexInContext, listMemories, memoryPrompt, memoryTools, openCost, openMemories, openMemoriesChanged, sessionStore } from "./memorytools"
 import { appendContext, store, tabs } from "../context/tabs"
-import { providerKind, splitModel } from "../context/providers"
 import { syntax, theme } from "../context/theme"
 
 import { dialog, DialogConfirm, DialogPrompt, DialogSelect } from "../ui/dialog"
@@ -26,112 +22,57 @@ const TYPE_TITLE                         = { user: "About you", feedback: "How t
 const typeColor = (type        ) =>
   type === "user" ? theme.primary : type === "feedback" ? theme.warning : type === "project" ? theme.success : type === "reference" ? theme.info : theme.textMuted
 
-/** Claude Code's auto-memory folder for a working directory (the shared store Claude models use). */
 export function memoryDir(cwd = store.cwd) {
-  return path.join(os.homedir(), ".claude", "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), "memory")
+  return sessionStore({ cwd }).dir
 }
 
-const modelSlug = (model        ) => model.replace(/[^a-zA-Z0-9.]+/g, "-").replace(/^-|-$/g, "")
-
-/** Folder of a non-Claude model's own memory store, next to the shared one. */
-export function modelMemoryDir(model        , cwd = store.cwd) {
-  return path.join(path.dirname(memoryDir(cwd)), "memory-models", modelSlug(model))
-}
-
-/** Claude models, and models given full access, use the shared memory; every other model keeps its own. */
-export const hasFullMemory = (model        ) => providerKind(model) === "anthropic" || (config.memoryFullAccess ?? []).includes(model)
-// The same store the sidebar and the memory tools use (in an acode-box: the box's own memory folder).
-export const storeOf = (model        ) => sessionStore({ model, cwd: store.cwd }).dir
-const storeName = (model) => boxDir ? "box" : hasFullMemory(model) ? "shared" : model.startsWith("codex/") ? "Codex" : splitModel(model)?.model ?? model
-
+const storeName = () => boxDir ? "box" : "shared project"
 const [version, setVersion] = createSignal(0)
 const bump = () => setVersion((value) => value + 1)
 
-export function memories(dir = storeOf(store.model)) {
+export function memories() {
   version()
-  return listMemories({ dir, box: !!boxDir })
+  return listMemories(sessionStore(store))
 }
 
-/**
- * What memory adds to every conversation: only the index (MEMORY.md: one line per memory, its name and a hook) is
- * loaded; a memory's own text is read when it is relevant. Estimated at about 3.5 characters a token.
- */
-export function memoryTokens(dir = storeOf(store.model)) {
-  version()
+const noteId = (note) => path.basename(note.file, ".md")
+const selected = (note, names = openMemories(store.sessionID)) => names.some((name) =>
+  [note.name, noteId(note)].some((id) => id.toLowerCase() === name.toLowerCase()))
+
+function toggleMemory(note) {
+  if (!note) return
+  if (config.memoryUse === false) return toast.show({ variant: "info", message: "Turn on Use memory first" })
+  const id = store.sessionID
+  if (!id) return toast.show({ variant: "info", message: "Start a session first" })
+  const close = selected(note)
+  const before = openMemories(id)
+  const ids = new Set([note.name.toLowerCase(), noteId(note).toLowerCase()])
   try {
-    return Math.ceil(readFileSync(path.join(dir, "MEMORY.md"), "utf8").length / 3.5)
-  } catch {
-    return 0
+    setOpen(id, close ? before.filter((name) => !ids.has(name.toLowerCase())) : [...before, noteId(note)])
+  } catch (error) {
+    return toast.show({ variant: "error", message: "Could not save open notes. " + error.message })
   }
+  toast.show({ variant: "info", message: close ? "Closed for future turns" : "Open for this conversation from the next message" })
 }
 
-/** Every store of this project: the shared one and one per model that has written anything. */
-export function allStores()                                                  {
-  version()
-  if (boxDir) return [{ name: "box", dir: storeOf(store.model) }]
-  const local = projectMemoryRoot(store.cwd)
-  const harnesses = existsSync(local) ? readdirSync(local, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory()).map(({ name }) => ({ name: "acode · " + name, dir: path.join(local, name) })) : []
-  const root = path.join(path.dirname(memoryDir()), "memory-models")
-  const models = existsSync(root) ? readdirSync(root).filter((name) => existsSync(path.join(root, name))) : []
-  return [...harnesses, { name: "shared (Claude)", dir: memoryDir() }, ...models.map((name) => ({ name, dir: path.join(root, name), model: name }))]
-}
-
-/** Put every store's memories into the focused tab's context once (a deliberate, one-off read). */
 function readAllMemory() {
-  const parts           = []
-  for (const s of allStores()) {
-    const list = memories(s.dir)
-    if (!list.length) continue
-    parts.push(`## Memory store: ${s.name}\n` + list.map((m) => `### ${m.name} (${m.type})\n${m.description ? m.description + "\n" : ""}${m.body}`).join("\n\n"))
-  }
-  if (!parts.length) return toast.show({ variant: "info", message: "No memories in any store yet" })
-  appendContext(`The user chose to share every memory store of this project with you for this conversation (read-only; keep writing to your own store):\n\n${parts.join("\n\n")}`)
-  toast.show({ variant: "success", message: `Added ${parts.length} memory store(s) to this tab's context` })
+  if (!useOn()) return toast.show({ variant: "info", message: "Turn on Use memory first" })
+  const notes = memories()
+  if (!notes.length) return toast.show({ variant: "info", message: "No memories saved yet" })
+  appendContext("Project notes selected as reference material for this conversation:\n\n" +
+    notes.map((m) => "## " + m.name + "\n" + m.body).join("\n\n"))
+  toast.show({ variant: "success", message: "Added " + notes.length + " notes to this tab once" })
 }
 
-function setFullAccess(model        , on         ) {
-  const list = new Set(config.memoryFullAccess ?? [])
-  if (on) list.add(model)
-  else list.delete(model)
-  config.memoryFullAccess = [...list]
-  saveConfig()
-  bump()
-  for (const tab of tabs()) if (tab.live && tab.store.status === "idle" && tab.store.model === model) void tab.restart()
-}
-
-const slugify = (text        ) =>
-  text
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 48) || "note"
-
-/** Write a memory the same way Claude Code does: one file with front matter, plus a line in MEMORY.md. */
-function remember(text        , type                         = "user", name = slugify(text.split(/[.\n]/)[0]), dir = storeOf(store.model)) {
-  if (boxDir) {
-    saveMemory({ dir, box: true }, { name: "MEMORY", content: text })
-    return bump()
-  }
-  mkdirSync(dir, { recursive: true })
-  let file = path.join(dir, `${name}.md`)
-  for (let n = 2; existsSync(file); n++) file = path.join(dir, `${name}-${n}.md`)
-  const slug = path.basename(file, ".md")
-  const description = text.replace(/\s+/g, " ").slice(0, 110)
-  writeFileSync(file, `---\nname: ${slug}\ndescription: ${description}\nmetadata:\n  type: ${type}\n---\n\n${text.trim()}\n`)
-  const index = path.join(dir, "MEMORY.md")
-  const existing = existsSync(index) ? readFileSync(index, "utf8") : ""
-  writeFileSync(index, `${existing.replace(/\n*$/, existing ? "\n" : "")}- [${slug}](${slug}.md) — ${description.slice(0, 80)}\n`)
+function remember(content, type = "user", name) {
+  saveMemory(sessionStore(store), { name: boxDir ? "MEMORY" : name || content.split(/[.\n]/)[0], content, type, mode: boxDir ? "append" : "new" })
   bump()
 }
 
-function forget(memory        ) {
+function forget(memory) {
   rmSync(memory.file, { force: true })
-  const index = path.join(path.dirname(memory.file), "MEMORY.md")
-  if (!boxDir && existsSync(index)) {
-    const base = path.basename(memory.file)
-    writeFileSync(index, readFileSync(index, "utf8").split("\n").filter((line) => !line.includes(`(${base})`)).join("\n"))
-  }
+  if (selected(memory)) setOpen(store.sessionID, openMemories(store.sessionID).filter((id) => id !== memory.name && id !== noteId(memory)))
+  refreshIndex(sessionStore(store))
   bump()
 }
 
@@ -143,9 +84,6 @@ function setFlag(key                             , value         ) {
 }
 const useOn = () => (version(), config.memoryUse !== false)
 const learnOn = () => (version(), config.memoryLearn !== false)
-
-const LEARN_PROMPT = `# Learning from failures
-When something fails and you find out why (a command or tool errors, a model or API refuses, an assumption turns out wrong, a limit is hit), save it to your auto-memory before moving on: one feedback memory per lesson, stating what failed, why, and what to do next time. Update an existing memory instead of adding a near-duplicate. Skip one-off typos and anything already in the code or git history.`
 
 const LEARN_PROMPT_TOOLS = `# Learning from failures
 When something fails and you find out why (a command or tool errors, a model or API refuses, an assumption turns out wrong, a limit is hit), save it with memory_save before moving on: one feedback memory per lesson, stating what failed, why, and what to do next time. Update an existing memory instead of adding a near-duplicate. Skip one-off typos and anything already in the code or git history.`
@@ -165,20 +103,11 @@ export function DialogMemory() {
   const renderer = useRenderer()
   const options = createMemo(() => {
     const list = memories()
+    const names = openMemories(store.sessionID)
     const check = (on         ) => <text fg={on ? theme.success : theme.textMuted}>{on ? "[x]" : "[ ]"}</text>
     return [
-      { title: "Remember something…", value: "add", description: `save a note in the ${storeName(store.model)} store`, category: "Memory" },
-      ...(!boxDir && providerKind(store.model) !== "anthropic"
-        ? [{
-            title: "Full memory for this model",
-            value: "full",
-            description: `${splitModel(store.model)?.model ?? store.model} uses the shared memory instead of its own`,
-            category: "Memory",
-            gutter: check(hasFullMemory(store.model)),
-          }]
-        : []),
-      { title: "Read all memory now", value: "readall", description: "add every store (all models) to this tab's context once", category: "Memory" },
-      { title: "Show all stores", value: "stores", description: "browse the shared store and each model's own", category: "Memory" },
+      { title: "Remember something…", value: "add", description: `save a note in the ${storeName()} store`, category: "Memory" },
+      { title: "Read all memory now", value: "readall", description: "add the whole library to this tab once", category: "Memory" },
       { title: "Use memory", value: "use", description: "use the current store for memory tools", category: "Memory", gutter: check(useOn()) },
       { title: "Learn from failures", value: "learn", description: "save a lesson whenever something fails", category: "Memory", gutter: check(learnOn()) },
       {
@@ -200,7 +129,7 @@ export function DialogMemory() {
             description: memory.description,
             footer: `≈${openCost(memory).toLocaleString()} tok · ${age(memory.time)}`,
             category: TYPE_TITLE[type],
-            gutter: <text fg={typeColor(memory.type)}>●</text>,
+            gutter: <text fg={selected(memory, names) ? theme.success : typeColor(memory.type)}>{selected(memory, names) ? "open" : "•"}</text>,
           })),
       ),
     ]
@@ -214,6 +143,7 @@ export function DialogMemory() {
       spawnSync(editor, [memory.file], { stdio: "inherit", shell: true })
     } finally {
       await renderer.resume()
+      refreshIndex(sessionStore(store))
     }
     bump()
   }
@@ -230,7 +160,7 @@ export function DialogMemory() {
     ))
   return (
     <DialogSelect
-      title={`Memory · ${path.basename(store.cwd)} · ${storeName(store.model)} store`}
+      title={`Memory · ${path.basename(store.cwd)} · ${storeName()} store`}
       options={options()}
       emptyText="Nothing remembered yet"
       onSelect={(option) => {
@@ -238,9 +168,7 @@ export function DialogMemory() {
         if (option.value === "learn") return setFlag("memoryLearn", !learnOn())
         if (option.value === "index") return setFlag("memoryIndex", indexInContext() ? "request" : "context")
         if (option.value === "link") return linkOpenCodeBox()
-        if (option.value === "full") return setFullAccess(store.model, !hasFullMemory(store.model))
         if (option.value === "readall") return readAllMemory()
-        if (option.value === "stores") return dialog.push(() => <DialogStores />)
         if (option.value === "add")
           return dialog.push(() => (
             <DialogPrompt
@@ -259,35 +187,10 @@ export function DialogMemory() {
         if (memory) dialog.push(() => <MemoryPreview memory={memory} onEdit={() => edit(memory)} onForget={() => confirmForget(memory)} />)
       }}
       actions={[
+        { keybind: "ctrl+o", label: "open or close", run: (option) => toggleMemory(find(option.value)) },
         { keybind: "ctrl+e", label: "edit", run: (option) => void (find(option.value) && edit(find(option.value) )) },
         { keybind: "ctrl+d", label: "forget", run: (option) => void (find(option.value) && confirmForget(find(option.value) )) },
       ]}
-    />
-  )
-}
-
-function DialogStores() {
-  const options = createMemo(() =>
-    allStores().flatMap((s) =>
-      memories(s.dir).map((memory) => ({
-        title: memory.name,
-        value: memory.file,
-        description: memory.description,
-        footer: age(memory.time),
-        category: s.name,
-        gutter: <text fg={typeColor(memory.type)}>●</text>,
-      })),
-    ),
-  )
-  return (
-    <DialogSelect
-      title="All memory stores"
-      options={options()}
-      emptyText="No memories in any store yet"
-      onSelect={(option) => {
-        const memory = allStores().flatMap((s) => memories(s.dir)).find((item) => item.file === option.value)
-        if (memory) dialog.push(() => <MemoryPreview memory={memory} onEdit={() => {}} onForget={() => {}} />)
-      }}
     />
   )
 }
@@ -302,6 +205,7 @@ function MemoryPreview(props                                                    
           {props.memory.name} <span style={{ fg: theme.textMuted }}>{TYPE_TITLE[props.memory.type] ?? props.memory.type}</span>
         </text>
         <box flexDirection="row" gap={2} flexShrink={0}>
+          <text fg={theme.success} onMouseUp={() => toggleMemory(props.memory)}>{selected(props.memory) ? "close" : "open"}</text>
           <text fg={theme.primary} onMouseUp={() => props.onEdit()}>
             edit
           </text>
@@ -326,24 +230,20 @@ function MemoryPreview(props                                                    
 }
 
 export function MemorySection() {
-  // Claude writes memories during a turn: re-read when it finishes.
+  // Memory tools may add or edit notes during a turn.
   createEffect(on(() => store.status, () => bump(), { defer: true }))
-  const own = createMemo(() => (version(), sessionStore(store)))
+  const own = createMemo(() => useOn() && sessionStore(store))
   const open = createMemo(() => (openMemoriesChanged(), new Set(openMemories(store.sessionID).map((name) => name.toLowerCase()))))
   const isOpen = (memory) => open().has(memory.name.toLowerCase()) || open().has(path.basename(memory.file, ".md").toLowerCase())
   // Open ones first: they are what this session has in its context.
   const list = createMemo(() => {
-    const all = (version(), listMemories(own()))
+    const all = useOn() ? listMemories(own()) : []
     return [...all.filter(isOpen), ...all.filter((memory) => !isOpen(memory))]
   })
   const shown = createMemo(() => list().slice(0, 5))
   // In context: the index (names and a line each), plus the text of the memories this session has open.
   const tokens = createMemo(() => {
-    const index = !indexInContext()
-      ? (memoryPrompt({ session: { store } }) ?? "").length
-      : own().box
-        ? list().reduce((sum, memory) => sum + memory.name.length + memory.description.length + 12, 0)
-        : memoryTokens(own().dir) * 3.5
+    const index = (memoryPrompt({ session: { store } }) ?? "").length
     // This tab's session only, each as memory_open puts it in (a long one is cut at 24,000 characters).
     const opened = list().filter(isOpen).reduce((sum, memory) => sum + openCost(memory), 0)
     return { index: Math.ceil(index / 3.5), open: opened }
@@ -353,9 +253,7 @@ export function MemorySection() {
       <box flexDirection="row" gap={1}>
         <text fg={theme.text} flexGrow={1} wrapMode="none">
           <b>Memory</b>
-          <Show when={!hasFullMemory(store.model)}>
-            <span style={{ fg: theme.textMuted }}> · {storeName(store.model)}</span>
-          </Show>
+          <span style={{ fg: theme.textMuted }}> · {storeName()}</span>
         </text>
         <text fg={useOn() ? theme.textMuted : theme.warning}>{useOn() ? (list().length ? String(list().length) : "") : "off"}</text>
       </box>
@@ -415,39 +313,12 @@ function linkOpenCodeBox() {
 }
 
 export const memoryPlugin         = (api) => {
-  api.lifecycle.onDispose(
-    registerSettingsPart("acode-memory", (model) => {
-      // An acode-box keeps its own memory/ folder (its CLAUDE.md protocol): Claude's auto-memory stays off there.
-      // Without "index in context" (the default) Claude Code's own memory loading is off too: no MEMORY.md index and
-      // no long memory instructions in every request; the memory tools reach the same files on request.
-      if (config.memoryUse === false || boxDir || !indexInContext()) return { autoMemoryEnabled: false }
-      // Non-Claude models remember into their own folder unless given full access.
-      return hasFullMemory(model) ? undefined : { autoMemoryDirectory: modelMemoryDir(model) }
-    }),
-  )
-  api.lifecycle.onDispose(
-    registerPromptPart("acode-memory", (context) =>
-      config.memoryUse !== false && config.memoryLearn !== false && !boxDir ? (indexInContext() && !context.session?.store.engine ? LEARN_PROMPT : LEARN_PROMPT_TOOLS) : undefined,
-    ),
-  )
-  // Memory as tools: a short note in the prompt (or the index, if wanted), a memory's text only when opened.
-  api.lifecycle.onDispose(registerPromptPart("acode-memory-tools", (context) => memoryPrompt(context)))
+  // Only acode supplies the index and open notes, including on Claude SDK providers.
+  api.lifecycle.onDispose(registerSettingsPart("acode-memory", () => ({ autoMemoryEnabled: false })))
+  api.lifecycle.onDispose(registerPromptPart("acode-memory", () =>
+    config.memoryUse !== false && config.memoryLearn !== false && !boxDir ? LEARN_PROMPT_TOOLS : undefined))
+  api.lifecycle.onDispose(registerPromptPart("acode-memory-tools", memoryPrompt))
   api.lifecycle.onDispose(registerToolPart("acode-memory", (session, sdk) => memoryTools(session, sdk)))
-  // After a compaction the memories a session still has open come back (and only those).
-  api.lifecycle.onDispose(
-    onSessionEvent((event) => {
-      if (event.type !== "compacted") return
-      const again = reopenText(event.session)
-      if (again) event.session.appendContext(again)
-    }),
-  )
-  // Claude may write its own memory folder without asking.
-  api.lifecycle.onDispose(
-    registerAutoAllow("acode-memory", (tool, input) => {
-      const file = typeof input.file_path === "string" ? input.file_path : undefined
-      return (tool === "Write" || tool === "Edit" || tool === "Read") && !!file && (path.resolve(file).startsWith(memoryDir() + path.sep) || path.resolve(file).startsWith(path.join(path.dirname(memoryDir()), "memory-models") + path.sep))
-    }),
-  )
   api.slots.register({ id: "acode-memory", order: 170, slots: { sidebar_content: () => <MemorySection /> } })
   api.keymap.registerLayer({
     commands: [{ name: "memory.list", title: "Memory", category: "Agent", slashName: "memories", run: () => openMemory() }],

@@ -1,4 +1,5 @@
 import { copyText } from "./context/clipboard"
+import { forgetConversation } from "./context/conversations"
 import { currentClaudeModels, modelOrder, providerOrder } from "./context/modelpicker"
 import { findBinary, isWindows, openCommand, spawnOptions } from "./context/platform"
 import { dataDir } from "./context/paths"
@@ -1533,6 +1534,17 @@ function DialogSessions() {
       }}
       actions={[
         {
+          keybind: "ctrl+o",
+          label: "use current model",
+          run: (option) => {
+            if (option.value.startsWith("elsewhere:")) return toast.show({ variant: "info", message: "Open Agent Code in that folder first" })
+            const model = store.model
+            dialog.clear()
+            setRoute("session")
+            void openSession(option.value, option.byId ? undefined : option.title, model)
+          },
+        },
+        {
           keybind: "ctrl+d",
           label: "delete",
           run: (option) => {
@@ -1540,8 +1552,11 @@ function DialogSessions() {
               toast.show({ variant: "warning", message: "Close its tab before deleting this session" })
               return
             }
-            if (option.engine) void deleteHarnessSession(option.value, option.engine).then(() => refreshSessions())
-            else void deleteSession(option.value, { dir: app.cwd }).then(() => refreshSessions())
+            const deleted = option.engine ? deleteHarnessSession(option.value, option.engine) : deleteSession(option.value, { dir: app.cwd })
+            void deleted.then((ok) => {
+              if (ok !== false) forgetConversation(option.value)
+              return refreshSessions()
+            }).catch((error) => toast.show({ variant: "error", message: String(error) }))
           },
         },
         {

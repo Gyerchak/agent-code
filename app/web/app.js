@@ -286,12 +286,12 @@ function renderSessions() {
     const row = document.createElement("div")
     row.className = `item history-row${item.open && item.open === state.active ? " active" : ""}`
     row.tabIndex = 0
-    row.onkeydown = (event) => { if (event.key === "Enter") row.click() }
+    row.onkeydown = (event) => { if (event.key === "Enter") void row.onclick(event) }
     row.innerHTML = `<span class="label">${escape(item.title)}</span><span class="source">${escape(source)}</span><span class="meta">${item.cost ? `$${item.cost.toFixed(2)} · ` : ""}${ago(item.time)}</span>`
-    row.title = item.title
-    row.onclick = async () => {
-      if (item.open) return void selectTab(item.open)
-      const opened = await post("web/open", { id: item.id })
+    row.title = item.title + "\nShift+click to continue with the current model"
+    row.onclick = async (event) => {
+      if (item.open && !event.shiftKey) return void selectTab(item.open)
+      const opened = await post("web/open", { id: item.id, key: state.active, useCurrentModel: event.shiftKey })
       await refreshBoot()
       if (opened.key) await selectTab(opened.key)
     }

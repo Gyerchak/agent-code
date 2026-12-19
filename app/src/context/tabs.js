@@ -8,6 +8,7 @@ import { log } from "./log"
 import { allWindowTabs, otherWindows, publishTabs, tabOffset } from "./windows"
 import { createSession, DEFAULT_MODEL, onSessionEvent, storedEffort, storeEffort,                                 } from "./session"
 import { listHarnessSessions } from "./harnesssessions"
+import { forkConversation } from "./conversations"
 
 // ---------------------------------------------------------------------------
 // Tab registry: every open tab owns a Session with its own Claude Code process.
@@ -112,7 +113,7 @@ export async function newSession() {
 }
 
 /** Open a stored session: focus its tab if open, otherwise load it (into the untouched tab or a new one). */
-export async function openSession(id        , title         ) {
+export async function openSession(id, title, withModel) {
   const elsewhere = otherWindows().find((window) => (window.tabs ?? []).some((tab) => tab.id === id))
   if (elsewhere) {
     active()?.notice?.("That conversation is open in another Agent Code window: continue it there (or close it there first).", "info")
@@ -122,12 +123,17 @@ export async function openSession(id        , title         ) {
   if (existing) {
     focusTab(existing)
     existing.setStore("view", "session")
+    if (withModel && existing.store.model !== withModel) {
+      if (existing.store.status === "running" || existing.store.booting) existing.notice("Wait until this tab is idle before changing models.", "info")
+      else await existing.setModel(withModel)
+    }
     return existing
   }
   const current = activeTab()
-  const session = current && isPristine(current) ? current : addTab(makeSession())
+  const reusable = current && isPristine(current) && !current.draft.text && !current.draft.attachments.size && !current.draft.pastes.size
+  const session = reusable ? current : addTab(makeSession())
   if (session === current) focusTab(session)
-  await session.load(id, title)
+  await session.load(id, title, true, withModel)
   persistTabs()
   return session
 }
@@ -158,6 +164,7 @@ export async function forkSession(messageID         ) {
     if (messageID || !source.store.canFork) return undefined
     const forked = await source.forkAcp()
     if (!forked) return undefined
+    forkConversation(id, forked)
     const session = addTab(makeSession(source))
     session.setStore("mode", source.store.mode)
     await session.load(forked, source.store.title ? source.store.title + " (fork)" : undefined)
@@ -167,6 +174,7 @@ export async function forkSession(messageID         ) {
   if (source.store.engine === "opencode") {
     const forked = await opencodeApi(source.store.cwd, "POST", `/api/session/${id}/fork`, messageID?.startsWith("msg_") ? { before: messageID } : {})
     if (!forked?.id) return undefined
+    forkConversation(id, forked.id)
     const session = addTab(makeSession(source))
     batch(() => {
       session.setStore("model", source.store.model)
@@ -192,6 +200,7 @@ export async function forkSession(messageID         ) {
   })
   // The fork keeps the original's per-session settings (agent mix).
   const forkId = randomUUID()
+  forkConversation(id, forkId)
   if (config.sessionAgentMix?.[id]) {
     config.sessionAgentMix = { ...config.sessionAgentMix, [forkId]: structuredClone(config.sessionAgentMix[id]) }
     saveConfig()

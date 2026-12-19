@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.40.0 — 2026-12-19
+
+- Share one Markdown library across models in each project. Preserve the original notes during import and keep every box separate.
+- Use Ctrl+O in /memories to toggle notes for this conversation. Open notes follow model changes, resumes and compaction. Forks inherit their own copy of the selection.
+- Use Ctrl+O in /sessions or Shift+click in web history to continue a saved chat with the current model. Agent Code keeps a local replay format and reads older DeepSeek, Codex and opencode records when needed.
+
 ## v5.39.1 — 2026-12-19
 
 - Ctrl+A selects the entire terminal prompt, including multiline drafts. Ctrl+C copies selected text and keeps the draft intact. Ctrl+Shift+A still copies the whole chat.
