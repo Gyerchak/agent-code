@@ -1,3 +1,4 @@
+import { claudeAvailable } from "./claudesdk"
 import { currentClaudeModels, modelOrder } from "./modelpicker"
 import { followupNotes } from "./followups"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
@@ -285,7 +286,7 @@ function tabDetail(session) {
   return {
     ...tabSummary(session),
     messages: plainMessages(session),
-    permissions: session.store.permissions.map((item) => ({ id: item.id, tool: item.tool, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
+    permissions: session.store.permissions.map((item) => ({ id: item.id, tool: item.tool, suppressOnce: item.suppressOnce, suppressAlways: item.suppressAlways, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
   }
 }
 
@@ -1754,21 +1755,28 @@ function webTab(session, full) {
       ? {
           messages: webMessages(session),
           todos: (s.todos ?? []).map(({ content, status }) => ({ content, status })),
-          permissions: s.permissions.map((item) => ({ id: item.id, tool: item.tool, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
+          permissions: s.permissions.map((item) => ({ id: item.id, tool: item.tool, suppressOnce: item.suppressOnce, suppressAlways: item.suppressAlways, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
           efforts: modelVariants(s.model) ?? s.models?.find((model) => model.value === s.model)?.supportedEffortLevels ?? [],
         }
       : {}),
   }
 }
 
+let startedDiscovery = false
 async function webModels() {
   const { claudeModelList } = await import("./session")
-  const { providers, providerKind, refreshHarnessModels } = await import("./providers")
+  const { providers, providerKind, harnessModel, refreshHarnessModels, discoverHarnessModels } = await import("./providers")
+  if (!startedDiscovery) {
+    startedDiscovery = true
+    discoverHarnessModels()
+  }
   if (findBinary("codex-acp")) refreshHarnessModels("codex")
-  const claude = currentClaudeModels(claudeModelList())
+  const hosted = claudeAvailable()
+  const claude = currentClaudeModels(hosted ? claudeModelList() : [])
     .filter((model) => model.value !== "default")
     .map((model) => ({ value: model.value, label: model.displayName.replace(/\s*\(.*\)$/, ""), group: "Anthropic" }))
   const others = providers.list.flatMap((provider) => provider.models
+    .filter((model) => hosted || harnessModel(provider.id + "/" + model.id))
     .filter((model) => !model.appOnly || providerKind(`${provider.id}/${model.id}`) === "zen")
     .map((model) => ({
       value: `${provider.id}/${model.id}`, label: model.label ?? model.id, maxContext: model.maxContext,

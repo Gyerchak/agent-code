@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { exit } from "./app"
@@ -41,7 +41,10 @@ function initialOwnSettings() {
   const main = read(mainConfig()) ?? {}
   const defaults = read(boxDefaults())
   const out                          = defaults ?? { ...main }
-  if (!defaults) for (const key of ["tabs", "promptHistory", "sessionModels", "recentModels"]) delete out[key]
+  if (!defaults) for (const key of Object.keys(out)) {
+    if (key.startsWith("session") || ["tabs", "promptHistory", "recentModels", "stash", "codeModeSessions", "harnessTitles"].includes(key)) delete out[key]
+  }
+  if (out.model === undefined && main.model !== undefined) out.model = main.model
   for (const key of ["providers", "providersImported", "mcpImported"]) if (main[key] !== undefined) out[key] = main[key]
   return out
 }
@@ -67,27 +70,39 @@ export function resetBox() {
   if (existsSync(boxConfig())) renameSync(boxConfig(), `${boxConfig()}.bak-${new Date().toISOString().replace(/[:.]/g, "-")}`)
 }
 
-/**
- * Claude Code ignores a folder's .claude/settings.json permissions until the folder is trusted. The box is
- * the user's own, so Agent Code marks it trusted before every Claude Code start (Claude Code itself may rewrite
- * ~/.claude.json and drop the flag, and a moved box has a new path).
- */
-export function ensureBoxTrusted(cwd        ) {
+// A new box starts with AGENTS.md only. Create the Claude-specific files
+// on first use, leaving existing boxes and Claude's trust decision alone.
+export function prepareClaudeBox(cwd) {
   if (!boxDir || path.resolve(cwd) !== path.resolve(boxDir)) return
-  const file = path.join(process.env.CLAUDE_CONFIG_DIR ?? os.homedir(), ".claude.json")
+  const instructions = path.join(boxDir, "CLAUDE.md")
+  if (existsSync(path.join(boxDir, "AGENTS.md")) && !existsSync(instructions)) {
+    const dir = path.join(boxDir, ".claude")
+    for (const folder of [dir, path.join(dir, "hooks")]) {
+      mkdirSync(folder, { recursive: true })
+      if (!lstatSync(folder).isDirectory()) throw new Error(`Expected a local folder at ${folder}`)
+    }
+    for (const name of ["hooks/boundary.sh", "settings.json"]) {
+      try {
+        copyFileSync(new URL("../box-template/.claude/" + name, import.meta.url), path.join(dir, name), constants.COPYFILE_EXCL)
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error
+      }
+    }
+    try { writeFileSync(instructions, "@AGENTS.md\n", { flag: "wx" }) }
+    catch (error) { if (error.code !== "EEXIST") throw error }
+  }
+  // The link is for browsing local history. A real sessions/claude
+  // directory (e.g. a manually restored backup) always takes precedence.
   try {
-    const data = JSON.parse(readFileSync(file, "utf8"))
-    const projects = (data.projects ??= {})
-    const project = (projects[path.resolve(boxDir)] ??= {})
-    if (project.hasTrustDialogAccepted === true) return
-    project.hasTrustDialogAccepted = true
-    const temp = `${file}.acode-box.${process.pid}`
-    writeFileSync(temp, JSON.stringify(data, null, 2))
-    chmodSync(temp, statSync(file).mode & 0o777)
-    renameSync(temp, file)
-    log("marked the box trusted", boxDir)
+    const link = path.join(boxDir, "sessions", "claude")
+    const target = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"), "projects", path.resolve(boxDir).replace(/[^a-zA-Z0-9]/g, "-"))
+    const current = lstatSync(link, { throwIfNoEntry: false })
+    if (current && (!current.isSymbolicLink() || readlinkSync(link) === target)) return
+    mkdirSync(path.dirname(link), { recursive: true })
+    if (current) rmSync(link)
+    symlinkSync(target, link, "dir")
   } catch (error) {
-    log("could not mark the box trusted", error)
+    log("could not link Claude sessions", error)
   }
 }
 

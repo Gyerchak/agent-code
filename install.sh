@@ -153,9 +153,9 @@ DESKTOP
 fi
 
 # 6. The engines.
-if ! command -v claude >/dev/null 2>&1; then
-  warn "Claude Code is not installed. For the Claude Code engine: npm i -g @anthropic-ai/claude-code, then run claude once to log in."
-fi
-echo "Optional harnesses: opencode (npm i -g opencode-ai), DeepSeek Harness (npm i -g @deepseek-ai/dsh),"
-echo "Codex (npm i -g @openai/codex @agentclientprotocol/codex-acp)."
+echo "Choose a harness in /models. Install only the engines you need."
+echo "  Codex          npm i -g @openai/codex @agentclientprotocol/codex-acp"
+echo "  DeepSeek       npm i -g @deepseek-ai/dsh"
+echo "  OpenCode       npm i -g opencode-ai"
+echo "  Claude Code    npm i -g @anthropic-ai/claude-code"
 bold "Done. Start with: acode   (terminal)   or   acode-web   (app window)"

@@ -364,7 +364,7 @@ export function DialogSelect   (props
           mark: plain(option.gutter),
           side: props.side && option.side !== false ? props.side.label : undefined,
         })),
-        actions: (props.actions ?? []).filter((action) => action.label).map((action) => ({ keybind: action.keybind, label: action.label })),
+        actions: (props.actions ?? []).filter((action) => action.label).map((action) => ({ keybind: action.keybind, label: action.label, requiresSelection: action.requiresSelection })),
         rightClick: !!props.onRightClick,
         footer: plain(props.footer),
       },
@@ -387,7 +387,7 @@ export function DialogSelect   (props
         action: ({ value, keybind }) => {
           const option = byValue(value)
           const action = (props.actions ?? []).find((item) => item.keybind === keybind)
-          if (!option || !action) return false
+          if (!action || (!option && action.requiresSelection !== false)) return false
           action.run(option)
         },
         tab: ({ key }) => props.onTab?.(key),
@@ -461,7 +461,7 @@ export function DialogSelect   (props
           tried.add(action)
           const option = selected()
           // An action with nothing to do here (it returns false) lets the key through: ctrl+v still pastes.
-          if (option && action.run(option) !== false) return true
+          if ((option || action.requiresSelection === false) && action.run(option) !== false) return true
         }
       }
       if (props.tabs?.length && event.name === "tab") {
@@ -493,7 +493,7 @@ export function DialogSelect   (props
         if (tried.has(action)) continue
         if (matchesId(event, action.keybind) || keyMatches(event, action.keybind)) {
           const option = selected()
-          if (option && action.run(option) !== false) return true
+          if ((option || action.requiresSelection === false) && action.run(option) !== false) return true
         }
       }
       return false

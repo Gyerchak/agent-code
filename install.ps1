@@ -95,9 +95,9 @@ if ($engine -ne "none") {
 }
 
 # 5. The engines.
-if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
-  Warn "Claude Code is not installed. For the Claude Code engine: npm i -g @anthropic-ai/claude-code, then run claude once to log in."
-}
-Write-Host "Optional harnesses: opencode (npm i -g opencode-ai), DeepSeek Harness (npm i -g @deepseek-ai/dsh),"
-Write-Host "Codex (npm i -g @openai/codex @agentclientprotocol/codex-acp)."
+Write-Host "Choose a harness in /models. Install only the engines you need."
+Write-Host "  Codex          npm i -g @openai/codex @agentclientprotocol/codex-acp"
+Write-Host "  DeepSeek       npm i -g @deepseek-ai/dsh"
+Write-Host "  OpenCode       npm i -g opencode-ai"
+Write-Host "  Claude Code    npm i -g @anthropic-ai/claude-code"
 Say "Done. Start with: acode   (terminal)   or   acode-web   (app window)"

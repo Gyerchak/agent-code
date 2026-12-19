@@ -18,6 +18,7 @@ import { clock, draft, exit, focusPrompt, dockedSidebarWidth, promptMode, refs, 
 import { allCommands, leaderActive, matchesId, runCommand, shortcut, useLayer } from "../context/keymap"
 import { agentIndex, limits, liveWindow, onModel, onSessionEvent, stripAnsi } from "../context/session"
 import { active, currentAgent, interrupt, modelLabel, pickModel, store } from "../context/tabs"
+import { autoModelEligible } from "../context/startup"
 import { agentColor, syntax, theme, tint } from "../context/theme"
 import { listFiles, rankFiles } from "../context/files"
 import { clipboardProblem, copyText, readClipboard } from "../context/clipboard"
@@ -198,12 +199,13 @@ export function Prompt(props                                         ) {
     clearAttachments()
     setRoute("session")
     const first = !session.store.messages.some((m) => m.type === "user")
-    if (config.autoModel && first && !expanded.text.startsWith("/")) {
+    if (autoModelEligible(session) && first && !expanded.text.startsWith("/")) {
       // Auto model: Haiku judges the task first, then the prompt goes to the chosen model.
       setStore("routing", true)
-      void pickModel(expanded.text).then(async (choice) => {
+      void pickModel(expanded.text, session).then(async (choice) => {
         setStore("routing", false)
-        if (choice) {
+        if (session.disposed) return
+        if (choice && autoModelEligible(session)) {
           await session.setModel(choice.model)
           if (choice.effort && session.currentModel()?.supportedEffortLevels?.includes(choice.effort)) await session.setEffort(choice.effort)
           toast.show({
@@ -1009,7 +1011,7 @@ export function Prompt(props                                         ) {
                     default
                   </text>
                 </Show>
-                <Show when={config.autoModel && promptMode() === "normal" && !session.store.messages.some((m) => m.type === "user")}>
+                <Show when={autoModelEligible(session) && promptMode() === "normal" && !session.store.messages.some((m) => m.type === "user")}>
                   <text fg={theme.textMuted}>·</text>
                   <text fg={theme.accent}>auto</text>
                 </Show>

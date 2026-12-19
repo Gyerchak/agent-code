@@ -484,6 +484,8 @@ function renderPermissions() {
     const card = document.createElement("div")
     card.className = "perm"
     card.innerHTML = `<div><b>${escape(request.title)}</b> wants to run</div><div class="what">${escape(request.detail)}</div><div class="row-buttons"><button data-d="once">Allow once</button><button data-d="always">Always allow</button><button data-d="reject" class="danger">Reject</button></div>`
+    if (request.suppressOnce) card.querySelector('[data-d="once"]').remove()
+    if (request.suppressAlways) card.querySelector('[data-d="always"]').remove()
     for (const button of card.querySelectorAll("button"))
       button.onclick = () => void post(`tabs/${state.active}/permission`, { id: request.id, decision: button.dataset.d }).then(refreshTab)
     box.append(card)
@@ -509,6 +511,7 @@ function renderContext() {
   const tab = state.tab
   const context = []
   const codex = tab?.modelValue?.startsWith("codex/")
+  document.querySelector('[data-command="queue"]')?.classList.toggle("hidden", !codex)
   if (tab?.context?.tokens || (codex && tab?.context?.max)) {
     const { tokens, max, percent, estimated, maxEstimated } = tab.context
     const mark = estimated ? "~" : ""
@@ -850,6 +853,13 @@ function renderDialog() {
     button.onclick = () => void dialogAct("tab", { key: tab.key })
     tabsRow.append(button)
   }
+  for (const action of d.actions ?? []) {
+    if (action.requiresSelection !== false) continue
+    const button = document.createElement("button")
+    button.textContent = action.label
+    button.onclick = () => void dialogAct("action", { keybind: action.keybind })
+    tabsRow.append(button)
+  }
   if (document.activeElement !== filter) filter.value = d.filter ?? ""
   let category
   for (const option of d.options ?? []) {
@@ -876,7 +886,7 @@ function renderDialog() {
       chips.append(button)
     }
     if (option.side) chip(option.side, () => void dialogAct("side", { value: option.value }))
-    for (const action of d.actions ?? []) chip(action.label, () => void dialogAct("action", { value: option.value, keybind: action.keybind }))
+    for (const action of d.actions ?? []) if (action.requiresSelection !== false) chip(action.label, () => void dialogAct("action", { value: option.value, keybind: action.keybind }))
     row.onclick = () => void dialogAct("select", { value: option.value })
     row.oncontextmenu = (event) => {
       event.preventDefault()

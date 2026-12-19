@@ -616,7 +616,7 @@ export const agentsPlugin         = (api) => {
       return compose(config.agentMix ?? {})
     }
   }))
-  syncFiles()
+  if (target() !== "prompt") syncFiles()
   api.slots.register({ id: "acode-agents", order: 160, slots: { sidebar_content: () => <AgentsSection /> } })
   api.keymap.registerLayer({
     commands: [

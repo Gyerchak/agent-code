@@ -3,16 +3,18 @@ import { openWeekly } from "./component/weekly"
 import { followupMode, followupModes } from "./context/followups"
 import { freezeEntry, weeklyLabel } from "./context/weekly"
 import { copyText } from "./context/clipboard"
-import { forgetConversation, memoryEnabled } from "./context/conversations"
+import { forgetConversation, memoryEnabled, readConversation } from "./context/conversations"
+import { showFableControls } from "./context/controls"
+import { engineInstalled, modelInstalled } from "./context/startup"
 import { currentClaudeModels, modelOrder, providerOrder } from "./context/modelpicker"
 import { findBinary, isWindows, openCommand, spawnOptions } from "./context/platform"
 import { dataDir } from "./context/paths"
 import { ACCESS, accessEngine, accessEngineName, accessEngines, accessFor, setAccess, syncAccess } from "./context/access"
 import { TextAttributes } from "@opentui/core"
-import { authFile, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, saveKey, splitModel } from "./context/providers"
+import { authFile, harnessModel, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, saveKey, splitModel } from "./context/providers"
 import { harnessById } from "./context/harnesses"
 import { sessionStore, listMemories, openMemories } from "./feature-plugins/memorytools"
-import { codexStats, deleteHarnessSession, renameHarnessSession } from "./context/harnesssessions"
+import { codexStats, deleteHarnessSession, nativeHistory, renameHarnessSession } from "./context/harnesssessions"
 import { knownSessionSpend, scanAllSpend } from "./context/spendhistory"
 import { otherWindows, sendTabs } from "./context/windows"
 import { billingLabel, catalog, CLAUDE_IDS, contextText, modelMeta, priceText, refreshCatalog, SUBAGENT_TIERS, tierModels } from "./context/catalog"
@@ -108,7 +110,7 @@ import { TabBar, tabBarVisible } from "./component/tabs"
 import { nextSideTab } from "./routes/sidebar"
 import { Slot } from "./plugin/slots"
 import { pluginRoute, routeRender, showPluginRoute } from "./plugin/routes"
-import { deleteSession, getSessionMessages, renameSession } from "@anthropic-ai/claude-agent-sdk"
+import { claudeAvailable, hasClaudeSdk, deleteSession, getSessionMessages, renameSession } from "./context/claudesdk"
 
 const EFFORTS                = ["low", "medium", "high", "xhigh", "max"]
 const EFFORT_HINTS                         = {
@@ -192,6 +194,17 @@ async function runInTerminal(renderer, file, args, title) {
 // Dialogs
 // ---------------------------------------------------------------------------
 
+// A provider can run through the Claude SDK without using a Claude plan.
+// Prefer the model on a dormant tab whose adapter hasn't started yet.
+const nativeEngine = () => store.engine ?? harnessModel(store.model)?.harness.id
+const claudeHosted = () => !nativeEngine() && claudeAvailable()
+const claudeChat = () => claudeHosted() && !!store.model && !store.model.includes("/")
+const fableChat = () => claudeChat() && showFableControls(store)
+function logoutTarget() {
+  if (nativeEngine() === "codex") return { name: "Codex", bin: findBinary("codex"), args: ["logout"], engine: "codex" }
+  if (claudeChat()) return { name: "Claude Code", bin: findBinary("claude"), args: ["auth", "logout"], engine: "claude" }
+}
+
 function DialogCommands() {
   const [typed, setTyped] = createSignal("")
   const options = createMemo(() => {
@@ -206,7 +219,7 @@ function DialogCommands() {
       }))
     // A pasted session id opens that session (opencode 2.4.4), as in the sessions list.
     const id = typed().trim()
-    const where = SESSION_ID.test(id) ? sessionFolder(id) : undefined
+    const where = app.sessions.some((info) => info.sessionId === id) ? app.cwd : SESSION_ID.test(id) ? sessionFolder(id) : undefined
     if (where) list.unshift({ title: `Open session ${id}`, value: id, category: "Session", keywords: id, session: where, description: where === store.cwd ? undefined : `in ${where}` })
     return list
   })
@@ -314,6 +327,7 @@ function DialogFavoriteVariants(props) {
 function availableModel(value) {
   const split = splitModel(value)
   if (!split) return claudeModels().some((m) => m.value === value)
+  if (!modelInstalled(value)) return false
   return providers.list.some((p) => p.id === split.provider.id && p.models.some((m) => m.id === split.model))
 }
 
@@ -337,6 +351,7 @@ const CLAUDE_FALLBACK = [
   { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-5-5" },
 ]
 function claudeModels() {
+  if (!claudeAvailable()) return []
   const listed = (store.models.length ? store.models : claudeModelList()).filter((model) => model.value !== "default")
   return currentClaudeModels(listed.length ? listed : CLAUDE_FALLBACK)
 }
@@ -1098,15 +1113,20 @@ function DialogConnect() {
         })),
         { title: "Edit keys file", value: ":keys", description: authFile.replace(os.homedir(), "~"), category: "Keys" },
         { title: "Import from opencode", value: ":import", description: "copy providers, keys and MCP servers Agent Code doesn't have yet", category: "Keys" },
+        { title: "Import Claude Code MCP servers", value: ":claude-mcp", description: "copy missing user servers from Claude Code", category: "Keys" },
       ]}
       onSelect={(option) => {
         if (option.value === ":keys") {
           if (!existsSync(authFile)) saveKey("", undefined)
           return openURL(authFile)
         }
+        if (option.value === ":claude-mcp") {
+          const servers = importMcp("claude")
+          return toast.show({ variant: "success", message: `Imported ${servers} Claude Code MCP servers` })
+        }
         if (option.value === ":import") {
           const done = importFromOpencode(true)
-          const servers = importMcp(true)
+          const servers = importMcp("opencode")
           void refreshProviders()
           return toast.show({ variant: "success", message: `Imported ${done.providers} providers, ${done.keys} keys and ${servers} MCP servers` })
         }
@@ -1174,10 +1194,11 @@ function DialogModels() {
       }
     }
     // Provider models look like Anthropic ones to the picker: "<provider>/<model>".
+    const hosted = claudeAvailable()
     const models = [
       ...claudeModels().map((model) => ({ ...model, provider: "Anthropic" })),
       ...external().flatMap((provider) =>
-        provider.models.map((model) => ({
+        provider.models.filter((model) => hosted || modelInstalled(`${provider.id}/${model.id}`)).map((model) => ({
           value: `${provider.id}/${model.id}`,
           displayName: model.label ?? model.id,
           description: "",
@@ -1208,6 +1229,10 @@ function DialogModels() {
     const missing = harnessStatus()
       .filter((harness) => !harness.installed)
       .map((harness) => ({ title: `${harness.name} — not installed`, value: `install:${harness.id}`, description: harness.install, category: "More harnesses", footer: "install" }))
+    if (!hosted) missing.push({
+      title: "Claude Code unavailable", value: "install:claude", category: "More harnesses",
+      description: hasClaudeSdk() ? "Install the Claude Code CLI to use Claude and proxy models" : "Install Agent Code's optional Claude SDK for Claude and proxy models",
+    })
     return [...favorite, ...recents, ...rest, ...missing].map((item) => ({ ...item, description: item.description || undefined }))
   })
   return (
@@ -1219,6 +1244,7 @@ function DialogModels() {
       onSelect={async (option) => {
         const source = active()
         if (option.value.startsWith("install:")) {
+          if (option.value === "install:claude") return toast.show({ variant: "info", message: option.description, duration: 6000 })
           const harness = harnessStatus().find((item) => `install:${item.id}` === option.value)
           if (harness && copyText(renderer, harness.install.split("   ")[0]))
             toast.show({ variant: "info", title: `Install ${harness.name}`, message: `Copied: ${harness.install}`, duration: 10000 })
@@ -1362,13 +1388,13 @@ function DialogHarness(props) {
  */
 function DialogEffort() {
   const levels = createMemo(() => variantsOf(store.model))
-  onMount(() => void refreshEffortStats())
+  onMount(() => { if (claudeChat()) void refreshEffortStats() })
   // The model's full id (an alias like "haiku" may not be resolved yet before its first reply).
   const modelId = () =>
     store.modelId ?? store.models.find((item) => item.value === store.model)?.resolvedModel ?? CLAUDE_IDS[store.model] ?? String(store.model).replace(/\[.*$/, "")
   const price = () => modelMeta(store.model, modelId()).price
   const measured = (level) => {
-    if (splitModel(store.model)) return undefined
+    if (!claudeChat()) return undefined
     const cost = effortCost(modelId(), level === "default" ? undefined : level, price())
     if (!cost) return undefined
     const tokens = cost.output >= 1000 ? `${(cost.output / 1000).toFixed(1)}K` : String(cost.output)
@@ -1545,6 +1571,24 @@ function sessionFolder(id) {
   return undefined
 }
 
+function canEditHistory(option) {
+  if (option.value.startsWith("elsewhere:")) return false
+  if (option.engine || hasClaudeSdk()) return true
+  toast.show({ variant: "info", message: "Claude history is read-only without the Claude SDK." })
+  return false
+}
+
+async function renameHistory(id, title, engine) {
+  try {
+    if (engine) renameHarnessSession(id, title)
+    else await renameSession(id, title, { dir: app.cwd })
+    findTab(id)?.rename(title)
+    await refreshSessions()
+  } catch (error) {
+    toast.show({ variant: "error", message: String(error) })
+  }
+}
+
 function DialogSessions() {
   onMount(() => void refreshSessions())
   const [typed, setTyped] = createSignal("")
@@ -1557,7 +1601,7 @@ function DialogSessions() {
         category: dayCategory(session.lastModified),
         footer: (() => {
           // What the session has cost (its subagents included), as last counted.
-          const spent = knownSessionSpend(app.cwd, session.sessionId)
+          const spent = harness ? undefined : knownSessionSpend(app.cwd, session.sessionId)
           const money = spent ? ` · $${(spent.main + spent.sub).toFixed(2)}` : ""
           return (harness ? `${harness} · ` : "") + (findTab(session.sessionId) ? "open · " : "") + relativeTime(session.lastModified) + money
         })(),
@@ -1605,6 +1649,7 @@ function DialogSessions() {
           keybind: "ctrl+d",
           label: "delete",
           run: (option) => {
+            if (!canEditHistory(option)) return
             if (findTab(option.value)) {
               toast.show({ variant: "warning", message: "Close its tab before deleting this session" })
               return
@@ -1620,19 +1665,12 @@ function DialogSessions() {
           keybind: "ctrl+r",
           label: "rename",
           run: (option) =>
-            dialog.replace(() => (
+            canEditHistory(option) && dialog.replace(() => (
               <DialogPrompt
                 title="Rename session"
                 value={option.title}
                 onConfirm={(value) => {
-                  if (option.engine) {
-                    renameHarnessSession(option.value, value)
-                    findTab(option.value)?.rename(value)
-                    void refreshSessions()
-                  } else {
-                    void renameSession(option.value, value, { dir: app.cwd }).then(() => refreshSessions())
-                    findTab(option.value)?.rename(value)
-                  }
+                  void renameHistory(option.value, value, option.engine)
                   dialog.replace(() => <DialogSessions />, undefined, "large")
                 }}
               />
@@ -1725,13 +1763,20 @@ function DialogStatus() {
           {store.engine ? (harnessStatus().find((item) => item.id === store.engine)?.name ?? store.engine) : "Claude Code"}{" "}
           <span style={{ fg: theme.textMuted }}>{store.engine ? (store.engineVersion ?? "") : (store.version ?? "starting…")}</span>
         </text>
-        <text fg={theme.textMuted}>Account: {store.account?.email ?? "unknown"}</text>
-        <Show when={store.account?.subscriptionType}>
-          <text fg={theme.textMuted}>Plan: {store.account .subscriptionType}</text>
+        <Show when={claudeChat() && store.account}>
+          {(account) => <>
+            <text fg={theme.textMuted}>Account: {account().email ?? "unknown"}</text>
+            <Show when={account().subscriptionType}>
+              <text fg={theme.textMuted}>Plan: {account().subscriptionType}</text>
+            </Show>
+          </>}
         </Show>
         <text fg={theme.textMuted}>Model: {modelLabel()} ({store.modelId ?? store.model})</text>
-        <text fg={theme.textMuted}>Permission mode: {store.mode}</text>
-        <Show when={store.outputStyle}>
+        <text fg={theme.textMuted}>{nativeEngine() ? "Mode" : "Permission mode"}: {store.mode}</text>
+        <Show when={nativeEngine() === "codex" && store.approvalOption}>
+          {(option) => <text fg={theme.textMuted}>Permissions: {option().options.find((item) => item.value === option().currentValue)?.name ?? option().currentValue}</text>}
+        </Show>
+        <Show when={claudeHosted() && store.outputStyle}>
           <text fg={theme.textMuted}>Output style: {store.outputStyle}</text>
         </Show>
         <text fg={theme.textMuted}>Session: {store.sessionID ?? "(new)"}</text>
@@ -2352,26 +2397,32 @@ function sessionMatches(query, who) {
   )
 }
 
-// Every session's text, read once per Agent Code run (transcripts only change in open tabs, which are searched live).
+// Prefer the live tab and the local record. Read an older harness's own
+// transcript only on demand, when the user requests search across sessions.
 const transcriptCache = new Map()
-async function transcriptOf(sessionId) {
-  if (!transcriptCache.has(sessionId))
-    transcriptCache.set(
-      sessionId,
-      getSessionMessages(sessionId, { dir: app.cwd })
-        .then((entries) =>
-          entries
-            .filter((entry) => (entry.type === "user" || entry.type === "assistant") && !entry.parent_tool_use_id && !entry.isMeta)
-            .map((entry) => {
-              const content = entry.message?.content
-              const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text).join("\n") : ""
-              return { uuid: entry.uuid, role: entry.type, text: text.startsWith("<attachment ") ? "" : text }
-            })
-            .filter((item) => item.text.trim()),
-        )
-        .catch(() => []),
-    )
-  return transcriptCache.get(sessionId)
+async function transcriptOf({ sessionId, engine, lastModified }) {
+  const live = findTab(sessionId)?.store
+  const visible = (messages) => messages
+    .filter((m) => !m.fromChain && !m.unsent && (m.type === "user" || m.type === "assistant"))
+    .map((m) => ({ uuid: m.id, role: m.type, text: messageText(m) }))
+    .filter((m) => m.text?.trim())
+  if (live && !live.dormant && live.ready) return visible(live.messages)
+  const saved = transcriptCache.get(sessionId)
+  if (saved && saved.engine === engine && saved.lastModified === lastModified) return saved.items
+  const items = engine
+    ? visible(readConversation(sessionId, app.cwd) ?? nativeHistory(engine, sessionId, app.cwd) ?? [])
+    : getSessionMessages(sessionId, { dir: app.cwd })
+      .then((entries) => entries
+        .filter((entry) => (entry.type === "user" || entry.type === "assistant") && !entry.parent_tool_use_id && !entry.isMeta)
+        .map((entry) => {
+          const content = entry.message?.content
+          const text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text).join("\n") : ""
+          return { uuid: entry.uuid, role: entry.type, text: text.startsWith("<attachment ") ? "" : text }
+        })
+        .filter((item) => item.text.trim()))
+      .catch(() => [])
+  transcriptCache.set(sessionId, { engine, lastModified, items })
+  return items
 }
 
 /** Jump to a message of the focused session and light it up. */
@@ -2392,6 +2443,7 @@ function DialogFind() {
   const search = async () => {
     const text = query().trim()
     const mine = ++run
+    setBusy(false)
     if (!text) return setFound([])
     const here = sessionMatches(text, who()).map((message) => ({
       title: snippet(messageText(message), text),
@@ -2404,8 +2456,12 @@ function DialogFind() {
     setBusy(true)
     const others = []
     for (const info of app.sessions) {
-      if (info.sessionId === store.sessionID || info.engine) continue
-      const items = await transcriptOf(info.sessionId)
+      if (info.sessionId === store.sessionID) continue
+      if (info.engine && !transcriptCache.has(info.sessionId)) {
+        await new Promise((resolve) => setImmediate(resolve))
+        if (mine !== run) return
+      }
+      const items = await transcriptOf(info)
       if (mine !== run) return
       for (const item of [...items].reverse()) {
         if (who() === "me" && item.role !== "user") continue
@@ -2424,6 +2480,7 @@ function DialogFind() {
     setBusy(false)
   }
   createEffect(on([query, who, everywhere], () => void search()))
+  onCleanup(() => { run++ })
   return (
     <DialogSelect
       title={`Find · ${WHO_LABEL[who()]} · ${everywhere() ? "all sessions here" : "this session"}${busy() ? " · searching…" : query().trim() ? ` · ${found().length} found` : ""}`}
@@ -2442,11 +2499,13 @@ function DialogFind() {
           lastFind.at = store.messages.findIndex((message) => message.id === id)
           return jumpTo(id)
         }
-        const [, sessionId, role, uuid] = value.split(":")
+        const [, sessionId, role, ...parts] = value.split(":")
+        const uuid = parts.join(":")
         const session = await openSession(sessionId)
+        if (!session) return
         // A user message keeps its transcript id; an AI reply is found again by its words.
         const target =
-          (role === "user" && session.store.messages.find((message) => message.id === uuid)) ||
+          session.store.messages.find((message) => message.type === role && message.id === uuid) ||
           session.store.messages.findLast((message) => message.type === (role === "user" ? "user" : "assistant") && messageText(message).toLowerCase().includes(query().trim().toLowerCase()))
         if (target) {
           lastFind.at = session.store.messages.indexOf(target)
@@ -2454,8 +2513,8 @@ function DialogFind() {
         }
       }}
       actions={[
-        { keybind: "tab", label: `who: ${WHO_LABEL[who()]}`, run: () => setWho(WHO[(WHO.indexOf(who()) + 1) % WHO.length]) },
-        { keybind: "ctrl+s", label: everywhere() ? "this session" : "all sessions", run: () => setEverywhere(!everywhere()) },
+        { keybind: "tab", requiresSelection: false, label: `who: ${WHO_LABEL[who()]}`, run: () => setWho(WHO[(WHO.indexOf(who()) + 1) % WHO.length]) },
+        { keybind: "ctrl+s", requiresSelection: false, label: everywhere() ? "this session" : "all sessions", run: () => setEverywhere(!everywhere()) },
       ]}
     />
   )
@@ -2541,15 +2600,15 @@ export async function resetLimit() {
 }
 
 /** After a Claude Code login or logout: the plan and usage may be another account's; idle tabs pick it up now. */
-function afterClaudeLogin() {
+function afterClaudeLogin(login) {
   forgetPlan()
   void refreshCatalog()
   void pollPlanUsage(true)
   for (const tab of tabs()) {
-    if (tab.store.engine) continue
+    if (tab.store.engine || tab.store.model?.includes("/")) continue
     // Tabs held by the expired login (and their unsent prompts) come back now; other idle tabs restart.
-    if (tab.store.authRequired || tab.store.fatal) void tab.loggedIn()
-    else if (tab.live && tab.store.status === "idle") void tab.restart()
+    if (login && (tab.store.authRequired || tab.store.fatal)) void tab.loggedIn()
+    else if (tab.live && !tab.updateBlocker()) void tab.restart()
   }
 }
 
@@ -2557,10 +2616,10 @@ function afterClaudeLogin() {
  * After a harness's own login or logout (opencode, Codex): its tabs start again with it, and prompts that waited for
  * the login go out. The login lands where the harness reads it in Agent Code too (harnesshome.js links it).
  */
-function afterHarnessLogin(id) {
+function afterHarnessLogin(id, login = true) {
   for (const tab of tabs()) {
     if (tab.store.engine !== id) continue
-    if (tab.store.authRequired || tab.store.fatal || (tab.live && tab.store.status === "idle")) void tab.restart(true)
+    if ((login && (tab.store.authRequired || tab.store.fatal)) || (tab.live && !tab.updateBlocker())) void tab.restart(true)
   }
 }
 
@@ -2644,12 +2703,12 @@ function DialogLogin() {
           const claude = findBinary("claude")
           if (!claude) return toast.show({ variant: "warning", message: "Install Claude Code first: npm i -g @anthropic-ai/claude-code" })
           const ok = await run(claude, ["auth", option.value === "claude" ? "login" : "logout"], option.value === "claude" ? "Claude Code login" : "Claude Code logout")
-          afterClaudeLogin()
+          if (ok) afterClaudeLogin(option.value === "claude")
           toast.show({ variant: ok ? "success" : "warning", message: ok ? (option.value === "claude" ? "Logged in to Claude Code" : "Logged out of Claude Code") : "The login didn't finish" })
           return
         }
         if (option.value === "opencode" && findBinary("opencode")) {
-          await run(findBinary("opencode"), ["auth", "login"], "opencode login")
+          if (!await run(findBinary("opencode"), ["auth", "login"], "opencode login")) return
           void refreshProviders()
           afterHarnessLogin("opencode")
           return
@@ -2657,7 +2716,7 @@ function DialogLogin() {
         if ((option.value === "codex" || option.value === "codex-logout") && findBinary("codex")) {
           const login = option.value === "codex"
           const ok = await run(findBinary("codex"), [login ? "login" : "logout"], login ? "Codex login" : "Codex logout")
-          afterHarnessLogin("codex")
+          if (ok) afterHarnessLogin("codex", login)
           if (login && ok) void refreshProviders()
           toast.show({ variant: ok ? "success" : "warning", message: ok ? (login ? "Logged in to Codex" : "Logged out of Codex") : "Codex didn't finish" })
           return
@@ -2787,7 +2846,7 @@ function DialogSettings() {
       set: () => {},
     },
     { key: "autoLimitReset", title: "  Use limit resets", description: "with auto resume: use a 5-hour reset Anthropic offers at the limit", get: flag("autoLimitReset", true), set: write("autoLimitReset") },
-    { key: "autoModel", title: "Auto model", description: "Haiku picks model + effort for new sessions", get: flag("autoModel", false), set: write("autoModel") },
+    { key: "autoModel", title: "Auto model", description: "Haiku routes new Claude chats only", get: flag("autoModel", false), set: write("autoModel") },
     { key: "context.limit", title: "Context limit…", description: "set a model default or change this session", get: () => true, set: () => {} },
     {
       key: "smallSessions",
@@ -2847,9 +2906,17 @@ function DialogSettings() {
     if (key === "fable.upgrade") return dialog.push(() => <DialogFableUpgrade />)
     if (key === "schedules") return openSchedules()
   }
+  const relevant = ({ key, tier }) => {
+    if (tier || ["smallSessions", "backgroundCompaction", "mods.dialog"].includes(key)) return claudeHosted()
+    if (key === "autoLimitReset" || key === "autoModel") return claudeChat()
+    if (key.startsWith("fable.")) return fableChat()
+    if (key === "codexQueue" || key === "codexMcp") return nativeEngine() === "codex"
+    if (key === "opencodeMcp") return nativeEngine() === "opencode"
+    return true
+  }
   const options = createMemo(() => {
     tick()
-    return settings.map((setting) => ({
+    return settings.filter(relevant).map((setting) => ({
       title: setting.title,
       value: setting.key,
       description: setting.description,
@@ -2964,8 +3031,13 @@ function DialogSettings() {
           openOrchestrator()
         }
         if (setting.restart) {
-          // These change Claude Code's system prompt / tools: restart idle tabs so they apply now.
-          for (const tab of tabs()) if (tab.live && tab.store.status === "idle") void tab.restart()
+          // Changing a connector should never reconnect another harness.
+          const target = setting.key === "codexMcp" ? "codex" : setting.key === "opencodeMcp" ? "opencode" : undefined
+          for (const tab of tabs()) {
+            if (!tab.live || tab.store.status !== "idle" || tab.updateBlocker()) continue
+            if (target ? tab.store.engine !== target : tab.store.engine) continue
+            void tab.restart()
+          }
           toast.show({ variant: "info", message: "Applied to idle sessions; running ones pick it up when restarted", duration: 3000 })
         }
       }}
@@ -3054,13 +3126,12 @@ function DialogAccess(props) {
     setEngineNow(value)
   }
   const [tick, setTick] = createSignal(0)
-  const installed = (id) => id === "claude" || !!harnessStatus().find((item) => item.id === id)?.installed
   const options = createMemo(() => {
     tick()
     configRevision()
     const access = accessFor(engine())
     const isProvider = accessEngines().find((item) => item.id === engine())?.provider
-    const note = isProvider ? ACCESS_NOTES.provider : `${installed(engine()) ? "" : "Not installed · "}${ACCESS_NOTES[engine()] ?? "Access"}`
+    const note = isProvider ? ACCESS_NOTES.provider : `${engineInstalled(engine()) ? "" : "Not installed · "}${ACCESS_NOTES[engine()] ?? "Access"}`
     return [
       ...(engine() === "codex" ? [{
         title: "Native permissions", value: "native",
@@ -3811,7 +3882,7 @@ export function App() {
       title: "Rename session",
       category: "Session",
       slash: "rename",
-      enabled: () => !!store.sessionID,
+      enabled: () => !!store.sessionID && (!!store.engine || hasClaudeSdk()),
       run: () =>
         dialog.replace(() => (
           <DialogPrompt
@@ -3819,11 +3890,7 @@ export function App() {
             value={store.title}
             onConfirm={(value) => {
               const id = store.sessionID
-              if (id) {
-                if (store.engine) renameHarnessSession(id, value)
-                else void renameSession(id, value, { dir: store.cwd })
-              }
-              active().rename(value)
+              if (id) void renameHistory(id, value, store.engine)
               dialog.clear()
             }}
           />
@@ -3847,8 +3914,9 @@ export function App() {
       category: "Session",
       slash: "compact",
       slashAliases: ["summarize"],
-      // Only once there is a conversation (Claude Code answers an empty one with an error and starts a transcript).
-      enabled: () => !!store.sessionID && store.messages.some((message) => message.type === "user"),
+      enabled: () => !!store.sessionID && !store.compacting &&
+        (claudeHosted() || nativeEngine() === "codex" || store.commands.some((cmd) => cmd.name === "compact")) &&
+        store.messages.some((message) => message.type === "user" && !message.unsent && !message.queued && !message.fromChain),
       run: () => {
         setRoute("session")
         send("/compact")
@@ -3859,7 +3927,7 @@ export function App() {
       title: "Undo previous message",
       category: "Session",
       slash: "undo",
-      enabled: () => store.messages.some((m) => m.type === "user"),
+      enabled: () => (claudeHosted() || nativeEngine() === "opencode") && store.messages.some((m) => m.type === "user"),
       run: async () => {
         dialog.clear()
         const result = await undo()
@@ -3893,7 +3961,7 @@ export function App() {
       id: "session.background",
       title: "Background running tools",
       category: "Session",
-      enabled: () => store.status === "running",
+      enabled: () => claudeHosted() && store.status === "running",
       run: async () => {
         const ok = await backgroundTasks()
         toast.show({ variant: ok ? "success" : "info", message: ok ? "Moved running tools to the background" : "Nothing to background" })
@@ -3992,7 +4060,7 @@ export function App() {
       title: limits.offer ? `Use ${limits.offer.label}` : "Reset the 5-hour limit (Claude Code)",
       category: "System",
       slash: "limit-reset",
-      enabled: () => limits.rolling !== false,
+      enabled: () => claudeChat() && limits.rolling !== false,
       run: () => void resetLimit(),
     },
     {
@@ -4000,6 +4068,7 @@ export function App() {
       title: "Claude extra usage",
       category: "System",
       slash: "extra",
+      enabled: claudeChat,
       run: () => dialog.replace(() => <DialogExtraUsage />, undefined, "large"),
     },
     {
@@ -4137,6 +4206,7 @@ export function App() {
       title: fableFallback().enabled ? "Turn off Fable fallback" : "Turn on Fable fallback",
       category: "Session",
       slash: "fable-fallback",
+      enabled: fableChat,
       run: () => {
         config.fableFallback = { ...fableFallback(), enabled: !fableFallback().enabled }
         saveConfig()
@@ -4144,12 +4214,13 @@ export function App() {
         toast.show({ variant: "info", message: rule.enabled ? `Fable fallback on: at the Fable limit, ${FAMILY_TITLE[rule.model]} with reasoning +${rule.step}` : "Fable fallback off" })
       },
     },
-    { id: "fable.fallback.settings", title: "Fable fallback settings", category: "Session", run: () => dialog.replace(() => <DialogFableFallback />) },
+    { id: "fable.fallback.settings", title: "Fable fallback settings", category: "Session", enabled: fableChat, run: () => dialog.replace(() => <DialogFableFallback />) },
     {
       id: "fable.upgrade.toggle",
       title: fableUpgrade().enabled ? "Turn off Back to Fable" : "Turn on Back to Fable",
       category: "Session",
       slash: "fable-return",
+      enabled: fableChat,
       run: () => {
         const now = fableUpgrade()
         config.fableUpgrade = { ...now, enabled: !now.enabled }
@@ -4157,7 +4228,7 @@ export function App() {
         toast.show({ variant: "info", message: !now.enabled ? "Back to Fable on: after a used-up Fable limit resets, tabs return to Fable" : "Back to Fable off" })
       },
     },
-    { id: "fable.upgrade.settings", title: "Back to Fable settings", category: "Session", run: () => dialog.replace(() => <DialogFableUpgrade />, undefined, "large") },
+    { id: "fable.upgrade.settings", title: "Back to Fable settings", category: "Session", enabled: fableChat, run: () => dialog.replace(() => <DialogFableUpgrade />, undefined, "large") },
     { id: "chat.select_all", title: "Select all (copy the whole chat)", category: "Session", run: () => selectAll(renderer) },
     { id: "session.resume", title: "Resume", category: "Session", slash: "resume", enabled: () => !!store.pause, run: () => active().resume() },
     {
@@ -4165,7 +4236,7 @@ export function App() {
       title: "Code Mode (Claude Code's own terminal, in this tab)",
       category: "Session",
       slash: "codemode",
-      enabled: () => !store.engine && !splitModel(store.model),
+      enabled: () => claudeChat() && !!findBinary("claude"),
       run: () => void openCodeMode(),
     },
     {
@@ -4184,24 +4255,29 @@ export function App() {
     { id: "auth.login", title: "Log in", category: "System", slash: "login", slashAliases: ["auth"], run: () => dialog.replace(() => <DialogLogin />, undefined, "large") },
     {
       id: "auth.logout",
-      title: "Log out of Claude Code",
+      title: "Log out of " + (logoutTarget()?.name ?? "this harness"),
       category: "System",
       slash: "logout",
-      run: () =>
+      enabled: () => !!logoutTarget()?.bin,
+      run: () => {
+        const target = logoutTarget()
+        if (!target?.bin) return
         dialog.replace(() => (
           <DialogConfirm
             title="Log out"
-            message="Log out of Claude Code (claude auth logout)? Claude models stop working until you log in again with /login."
-            onConfirm={async () => {
+            message={`Log out of ${target.name}? This affects all sessions sharing that login. Sign back in with /login.`}
+            onConfirm={() => {
               dialog.clear()
-              const claude = findBinary("claude")
-              if (claude) spawnSync(claude, ["auth", "logout"], { stdio: "ignore", ...spawnOptions(claude) })
-              afterClaudeLogin()
-              toast.show({ variant: "info", message: "Logged out of Claude Code" })
+              const result = spawnSync(target.bin, target.args, { stdio: "ignore", ...spawnOptions(target.bin) })
+              if (result.status !== 0) return toast.show({ variant: "warning", message: `${target.name} logout failed` })
+              if (target.engine === "claude") afterClaudeLogin(false)
+              else afterHarnessLogin(target.engine, false)
+              toast.show({ variant: "info", message: "Logged out of " + target.name })
             }}
             onCancel={() => dialog.clear()}
           />
-        )),
+        ))
+      },
     },
     { id: "remote.settings", title: "Remote server settings (this window)", category: "System", slash: "remote", slashAliases: ["phone"], run: () => dialog.replace(() => <DialogRemote />, undefined, "large") },
     {
@@ -4218,9 +4294,9 @@ export function App() {
     { id: "phone.show", title: "Remote server settings", category: "System", palette: false, run: () => dialog.replace(() => <DialogRemote />, undefined, "large") },
     { id: "app.update", title: "Update Agent Code", category: "System", slash: "update", run: () => void updateAcode() },
     { id: "app.live", title: "Live update status", category: "System", slash: "live", run: () => toast.show({ variant: "info", message: liveStatus(), duration: 6000 }) },
-    { id: "mods.list", title: "Mods", category: "System", slash: "mods", run: () => dialog.replace(() => <DialogMods />, undefined, "large") },
+    { id: "mods.list", title: "Mods", category: "System", slash: "mods", enabled: claudeHosted, run: () => dialog.replace(() => <DialogMods />, undefined, "large") },
     { id: "settings.show", title: "Settings", category: "System", slash: "settings", slashAliases: ["config", "options"], run: () => dialog.replace(() => <DialogSettings />, undefined, "large") },
-    { id: "codex.queue", title: "Codex follow-ups", category: "Session", slash: "queue", run: () => dialog.replace(() => <DialogCodexQueue />, undefined, "large") },
+    { id: "codex.queue", title: "Codex follow-ups", category: "Session", slash: "queue", enabled: () => nativeEngine() === "codex", run: () => dialog.replace(() => <DialogCodexQueue />, undefined, "large") },
     { id: "tab.next", title: "Next tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(1) },
     { id: "tab.prev", title: "Previous tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(-1) },
     {
@@ -4407,14 +4483,15 @@ export function App() {
     { id: "agent.cycle.reverse", title: "Previous agent", category: "Agent", palette: false, run: () => cycleAgent(-1) },
     {
       id: "permission.mode.list",
-      title: "Permission mode",
+      title: nativeEngine() ? "Harness permissions" : "Permission mode",
       category: "Agent",
       slash: "permissions",
       slashAliases: ["mode"],
-      run: () => dialog.replace(() => <DialogPermissionMode />),
+      run: () => nativeEngine() ? openAccess(nativeEngine()) : dialog.replace(() => <DialogPermissionMode />),
     },
     {
       id: "permission.autoaccept",
+      enabled: claudeHosted,
       title: store.mode === "acceptEdits" ? "Stop auto-accepting edits" : "Auto-accept edits",
       category: "Agent",
       keybind: false,

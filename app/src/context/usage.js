@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, watchFile, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, unwatchFile, watchFile, writeFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -179,12 +179,14 @@ export function publishPlanUsage(usage           ) {
  */
 export function onSharedPlanUsage(fn                            ) {
   let seen = readShared().time ?? 0
-  watchFile(sharedFile, { interval: 2000, persistent: false }, () => {
+  const changed = () => {
     const shared = readShared()
     if (!shared.usage || !shared.time || shared.time === seen) return
     seen = shared.time
     fn(shared.usage)
-  })
+  }
+  watchFile(sharedFile, { interval: 2000, persistent: false }, changed)
+  return () => unwatchFile(sharedFile, changed)
 }
 
 /** A window in the shared reading has reset since Anthropic was last asked: its numbers and next date are new. */

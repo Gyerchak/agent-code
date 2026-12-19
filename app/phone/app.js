@@ -107,7 +107,7 @@ function renderChat() {
   box.innerHTML = (detail.permissions ?? [])
     .map(
       (item) => `<div class="ask-card"><div class="title">Allow ${escape(item.title)}?</div><div class="detail">${escape(item.detail)}</div>
-      <div class="row"><button data-id="${escape(item.id)}" data-decision="once" class="primary">Allow once</button><button data-id="${escape(item.id)}" data-decision="always">Always</button><button data-id="${escape(item.id)}" data-decision="reject">Reject</button></div></div>`,
+      <div class="row"><button data-id="${escape(item.id)}" data-decision="once" ${item.suppressOnce ? "hidden" : ""} class="primary">Allow once</button><button data-id="${escape(item.id)}" data-decision="always" ${item.suppressAlways ? "hidden" : ""}>Always</button><button data-id="${escape(item.id)}" data-decision="reject">Reject</button></div></div>`,
     )
     .join("")
   for (const button of box.querySelectorAll("button"))

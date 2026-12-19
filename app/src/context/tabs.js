@@ -1,4 +1,5 @@
-import { listSessions, query,                                       } from "@anthropic-ai/claude-agent-sdk"
+import { listSessions, query } from "./claudesdk"
+import { autoModelEligible, engineInstalled, modelInstalled, startupModel } from "./startup"
 import { batch, createRoot, createSignal } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
 import { randomUUID } from "node:crypto"
@@ -11,7 +12,7 @@ import { listHarnessSessions } from "./harnesssessions"
 import { forkConversation } from "./conversations"
 
 // ---------------------------------------------------------------------------
-// Tab registry: every open tab owns a Session with its own Claude Code process.
+// Tab registry: every open tab owns a Session and its own engine.
 // ---------------------------------------------------------------------------
 
 export const [app, setApp] = createStore                                                                    ({
@@ -54,10 +55,11 @@ function lastReady() {
 }
 
 function makeSession(from          ) {
+  const model = startupModel(app.defaultModel) ?? DEFAULT_MODEL
   return createSession({
     cwd: app.cwd,
-    model: app.defaultModel ?? config.model,
-    effort: storedEffort(app.defaultModel ?? config.model ?? DEFAULT_MODEL),
+    model,
+    effort: storedEffort(model),
     from: from ?? lastReady(),
   })
 }
@@ -138,10 +140,12 @@ export async function openSession(id, title, withModel) {
   return session
 }
 
-export async function continueLast() {
+export async function continueLast({ automatic = false, model } = {}) {
   await refreshSessions()
-  const last = app.sessions[0]
-  if (last) return openSession(last.sessionId, last.customTitle ?? last.summary)
+  // Keep unavailable histories in /sessions. A plain launch should still
+  // open a usable workspace if its latest session came from a removed CLI.
+  const last = automatic ? app.sessions.find((item) => engineInstalled(item.engine)) : app.sessions[0]
+  if (last) return openSession(last.sessionId, last.customTitle ?? last.summary, model)
   return startFresh()
 }
 
@@ -503,16 +507,22 @@ export async function restoreTabs(options                                       
     persistTabs()
     return true
   }
-  const keepInitial = initial && !isPristine(initial)
+  // An unavailable saved engine stays dormant with its own history. Pick
+  // another installed tab, or retain the fresh tab instead of booting it.
+  const previous = restored.find((tab) => tab.store.sessionID === saved.active) ?? restored.at(-1)
+  const available = engineInstalled(previous.store.engine)
+    ? previous : restored.find((tab) => engineInstalled(tab.store.engine))
+  const fresh = !available && initial && modelInstalled(initial.store.model)
+  const keepInitial = initial && (fresh || !isPristine(initial))
   batch(() => {
     setTabs(keepInitial ? [...restored, initial ] : restored)
   })
   if (initial && !keepInitial) initial.dispose()
   const target =
     (options.focus && restored.find((tab) => tab.store.sessionID === options.focus)) ||
-    restored.find((tab) => tab.store.sessionID === saved.active) ||
-    restored.at(-1)
+    available || (fresh ? initial : previous)
   focusTab(target)
+  if (target === initial) await startFresh()
   return true
 }
 
@@ -538,7 +548,8 @@ const ROUTER_PROMPT = `You route coding-assistant requests to a Claude model. Re
 - opus: architecture, large refactors, hard debugging, ambiguous multi-step work, security or correctness-critical tasks.
 Effort scales with how much reasoning the task needs.`
 
-export async function pickModel(prompt        )                                                                                {
+export async function pickModel(prompt, session) {
+  if (!autoModelEligible(session)) return
   const abort = new AbortController()
   const timer = setTimeout(() => abort.abort(), 20_000)
   try {

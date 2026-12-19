@@ -5,7 +5,6 @@ import { createStore } from "solid-js/store"
 import { log } from "./log"
 import { stateDir } from "./paths"
 import { goUsage, providerKind, providers, splitModel } from "./providers"
-import { planDetails } from "./usage"
 
 // ---------------------------------------------------------------------------
 // What each model costs *for this user* and how big its context is.
@@ -88,7 +87,7 @@ async function fetchGo()                                      {
 }
 
 let refreshing
-/** Refresh prices (daily), plan type and Go meters. Cheap to call often. */
+/** Refresh prices (daily) and Go meters. Claude plan polling belongs to Claude sessions. Cheap to call often. */
 export function refreshCatalog() {
   refreshing ??= (async () => {
     const cache = load()
@@ -104,9 +103,6 @@ export function refreshCatalog() {
       log("models.dev unavailable", String(error))
     }
     save(cache)
-    const plan = await planDetails()
-    setCatalog("plan", plan?.type)
-    setCatalog("planLabel", plan?.label)
     try {
       setCatalog("go", await fetchGo())
     } catch (error) {

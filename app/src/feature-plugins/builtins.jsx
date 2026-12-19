@@ -77,14 +77,14 @@ function HomeFooter() {
 }
 
 const TIPS = [
-  "Press {tab.next} to switch tabs; each tab runs its own Claude Code session",
+  "Press {tab.next} to switch between independent sessions",
   "Press {session.child.first} to open the first subagent, then ←/→ to cycle and ↑ to return",
   "Press {tasks.list} to see running subagents and background tasks",
   "Press {model.list} and ctrl+f to favourite a model",
-  "Type ! to run a shell command; its output is added to Claude's context",
+  "Type ! to run a shell command in this session",
   "Use /settings to auto-allow tools, stop clarifying questions, or turn off tests",
-  "Small sessions compacts automatically before the context gets expensive",
-  "Turn on Auto model in /settings to let Haiku pick the model for each new session",
+  "Use /context-limit for a model default or a session override",
+  "Open /harness to see the active engine and its capabilities",
   "Press {variant.cycle} to cycle the effort variant",
   "Press {command.palette.show} for every command",
 ]

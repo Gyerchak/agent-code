@@ -1,6 +1,8 @@
-// acode-voice: talk to Claude and hear it, after OpenCodeBox's AgentMixer talking feature.
+// acode-voice: speech input and output follow the focused session.
 // Optional (off by default). One engine at a time — Kokoro, Kokoro + RVC, or OpenUtau —
 // each with its own pool of voices. A Haiku agent (low effort) does the speaking.
+import { insertPromptText } from "../component/prompt"
+import { claudeAvailable } from "../context/claudesdk"
 import { createMemo, Show } from "solid-js"
 
 import { onSessionEvent } from "../context/session"
@@ -9,6 +11,7 @@ import { theme } from "../context/theme"
 import {
   components,
   condense,
+  speechExcerpt,
   ENGINES,
   kokoroLabel,
   kokoroVoices,
@@ -65,6 +68,10 @@ function context() {
 // Push to talk
 // ---------------------------------------------------------------------------
 
+function useHaiku(tab) {
+  return !tab.store.engine && !!tab.store.model && !tab.store.model.includes("/") && claudeAvailable()
+}
+
 async function toggleTalk() {
   if (!vc().enabled) {
     toast.show({ variant: "warning", message: "Voice is off — turn it on in /voice" })
@@ -81,14 +88,25 @@ async function toggleTalk() {
   }
   toast.show({ variant: "info", message: "Transcribing…", duration: 20_000 })
   try {
+    const target = active()
+    const model = target.store.model
     const heard = await stopRecording()
     if (!heard) {
       toast.show({ variant: "warning", message: "Didn't catch that" })
       return
     }
+    if (active() !== target || target.store.model !== model) {
+      toast.show({ variant: "warning", message: "Tab changed. Dictation was not sent. " + heard })
+      return
+    }
     if (vc().talkTarget === "tab") {
       toast.show({ variant: "info", message: `🎙 ${heard}`, duration: 4000 })
       active().send(heard, { manual: true })
+      return
+    }
+    if (!useHaiku(target)) {
+      insertPromptText(heard)
+      toast.show({ variant: "info", message: "Dictation added to the prompt" })
       return
     }
     const reply = await talk(heard, context())
@@ -230,7 +248,7 @@ function DialogSetup() {
       title="Voice — check & set up"
       options={[
         {
-          title: "Set up with Claude",
+          title: "Set up in a new tab",
           value: "__setup",
           description: "opens a new tab that installs what's missing for this machine",
           category: "Actions",
@@ -260,6 +278,7 @@ function DialogSetup() {
 }
 
 function DialogVoice() {
+  const haiku = useHaiku(active())
   const engine = vc().engine ?? "kokoro"
   const options = [
     { title: "Voice", value: "enabled", footer: on(vc().enabled), description: "talk with ctrl+x v, hear replies", category: "Voice" },
@@ -274,12 +293,12 @@ function DialogVoice() {
     ...(engine === "openutau"
       ? [{ title: "Style", value: "style", footer: styles()[vc().utauStyle ?? "talking"]?.title ?? "Auto", description: "singing, rapping, whispering, angry, happy, sad…", category: "Voice" }]
       : []),
-    { title: "Read replies aloud", value: "readReplies", footer: on(vc().readReplies), description: "Haiku condenses each finished reply", category: "Talking" },
+    { title: "Read replies aloud", value: "readReplies", footer: on(vc().readReplies), description: haiku ? "Haiku condenses each finished reply" : "Read a short local excerpt without a model call", category: "Talking" },
     {
       title: "Push-to-talk goes to",
       value: "talkTarget",
-      footer: vc().talkTarget === "tab" ? "current tab" : "talking agent",
-      description: "talking agent = quick Haiku chat · current tab = sent as a prompt",
+      footer: vc().talkTarget === "tab" ? "current tab" : haiku ? "talking agent" : "draft",
+      description: haiku ? "Talk to Haiku or send to this tab" : "Insert a local draft or send to this tab",
       category: "Talking",
     },
     { title: "Spoken language", value: "language", footer: vc().language === "pl" ? "Polish" : "English", description: "Kokoro speaks English only; OpenUtau can read Polish", category: "Talking" },
@@ -368,6 +387,11 @@ export const voicePlugin         = (api) => {
     if (event.type !== "idle" || event.error || !vc().enabled || !vc().readReplies || event.session !== active()) return
     const text = lastReply(event.session.store.messages)
     if (!text) return
+    if (!useHaiku(event.session)) {
+      const excerpt = speechExcerpt(text)
+      if (excerpt) void speak(excerpt)
+      return
+    }
     void condense(text)
       .then((reply) => speak(reply.say, reply.style))
       .catch((error) => toast.show({ variant: "error", message: `Voice: ${(error         ).message}` }))

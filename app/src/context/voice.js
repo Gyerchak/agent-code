@@ -1,5 +1,5 @@
 import { findBinary } from "./platform"
-import { query } from "@anthropic-ai/claude-agent-sdk"
+import { query } from "./claudesdk"
 import { execFileSync, spawn,                   } from "node:child_process"
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import os from "node:os"
@@ -613,7 +613,7 @@ const SPEECH_RULES = `Rules for speech: at most 3 short sentences, plain spoken 
 export async function talk(userText        , context        ) {
   setVoice("thinking", true)
   try {
-    const system = `You are the voice of Agent Code, a terminal UI for Claude Code. You chat with the user out loud while the main Claude session works. You can't run tools; if the user asks for real work, tell them to say "send to the tab" or type it in the prompt. Speak ${spokenLanguage()}.${stylesPrompt()}\n${SPEECH_RULES}`
+    const system = `You are the voice of Agent Code, a multi-harness terminal UI. You chat with the user out loud while the main Claude session works. You can't run tools; if the user asks for real work, tell them to say "send to the tab" or type it in the prompt. Speak ${spokenLanguage()}.${stylesPrompt()}\n${SPEECH_RULES}`
     const transcript = history.map((item) => `${item.role === "user" ? "User" : "You"}: ${item.text}`).join("\n")
     const prompt = `${context ? `What the main session is doing:\n${context.slice(0, 2500)}\n\n` : ""}${transcript ? `Conversation so far:\n${transcript}\n\n` : ""}User says: ${userText}`
     const reply = parseReply(await haiku(prompt, system))
@@ -626,7 +626,19 @@ export async function talk(userText        , context        ) {
   }
 }
 
-/** Turn a finished assistant reply into a short spoken summary. */
+// A native tab's reply stays local. Skip fenced code and links, then
+// take a short sentence-bounded excerpt for the installed speech engine.
+export function speechExcerpt(reply) {
+  const clean = reply.replace(/`{3}[\s\S]*?(?:`{3}|$)/g, " ")
+    .replace(/!?\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/^[#> *-]+/gm, "").replace(/[`*_]/g, "").replace(/\s+/g, " ").trim()
+  if (!clean) return ""
+  const excerpt = clean.split(/(?<=[.!?])\s+/).slice(0, 3).join(" ")
+  return excerpt.length <= 480 ? excerpt : excerpt.slice(0, 480).replace(/\s+\S*$/, "") + "…"
+}
+
+/** Optional Haiku summary for direct Claude sessions. */
 export async function condense(reply        ) {
   setVoice("thinking", true)
   try {
@@ -638,7 +650,7 @@ export async function condense(reply        ) {
 }
 
 // ---------------------------------------------------------------------------
-// Setup conversation: a prompt for a normal Claude tab that installs what is missing.
+// Setup conversation: a prompt for a new Agent Code tab that installs what is missing.
 // ---------------------------------------------------------------------------
 
 export function setupPrompt() {

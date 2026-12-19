@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# acode-box.sh — runs this acode-box: Claude Code through acode (~/agent-code), inside this folder.
+# acode-box.sh — runs this acode-box: Agent Code in this folder, with its own session state.
 #
 #   acode-box.sh [run]        start acode here, in this terminal (what the .desktop launcher runs)
 #   acode-box.sh run continue  take over from a running instance of this box
@@ -14,13 +14,11 @@ set -euo pipefail
 BOX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BOX_NAME="$(basename "$BOX_DIR")"
 ESCAPED="$(printf '%s' "$BOX_DIR" | sed 's/[^a-zA-Z0-9]/-/g')"
-SESSIONS_DIR="$BOX_DIR/sessions"      # acode state + link to the box's Claude Code sessions
+SESSIONS_DIR="$BOX_DIR/sessions"      # Agent Code state and per-harness sessions
 CFG_DIR="$BOX_DIR/cfg"                # the box's own acode settings, used only when cfg/own-settings exists
 OWN_MARKER="$CFG_DIR/own-settings"    # created/removed by acode: Settings → "Box: own settings"
 SCRATCH_DIR="/tmp/acode-box/$ESCAPED"   # the box's scratch space (writes allowed here too)
 LOCKFILE="${TMPDIR:-/tmp}/acode-box$ESCAPED.lock"
-# Claude Code keeps sessions per directory in ~/.claude/projects/<escaped path>
-CLAUDE_PROJECT_STORE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$ESCAPED"
 ORIG_XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-}"
 # Folders from before the rename to Agent Code ("open-claude-code") move over once; a link keeps the old name working.
 moved_over() {
@@ -56,42 +54,23 @@ for c in "$BOX_DIR/box/bin/acode" "$(command -v acode 2>/dev/null || true)" "$HO
 done
 
 prepare_env() {
-  mkdir -p "$SESSIONS_DIR/state" "$CFG_DIR" "$SCRATCH_DIR" "$CLAUDE_PROJECT_STORE"
-  # Claude Code ignores the box's .claude/settings.json permissions in an untrusted folder; the box is
-  # yours, so mark it trusted (again after a move or rename: the path is the key).
-  python3 -I - "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" "$BOX_DIR" <<'PY' || log "could not mark the box trusted"
-import json, os, sys
-path, box = sys.argv[1], sys.argv[2]
-try:
-    data = json.load(open(path))
-except Exception:
-    sys.exit(0)
-project = data.setdefault("projects", {}).setdefault(box, {})
-if project.get("hasTrustDialogAccepted") is True:
-    sys.exit(0)
-project["hasTrustDialogAccepted"] = True
-temp = f"{path}.acode-box.{os.getpid()}"
-with open(temp, "w") as out:
-    json.dump(data, out, indent=2)
-os.chmod(temp, os.stat(path).st_mode & 0o777)
-os.replace(temp, path)
-PY
-  # visible link to the box's Claude Code sessions (recomputed: the box may have moved)
-  ln -sfn "$CLAUDE_PROJECT_STORE" "$SESSIONS_DIR/claude"
+  mkdir -p "$SESSIONS_DIR/state" "$CFG_DIR" "$SCRATCH_DIR"
 }
 
 doctor() {
   echo "acode-box — $BOX_DIR"
   [ -n "$ACODE_BIN" ] && echo "  ✓ acode: $ACODE_BIN" || { echo "  ✗ acode not found (~/agent-code/bin/acode)"; exit 1; }
   command -v node >/dev/null 2>&1 && echo "  ✓ node $(node --version)" || echo "  ✗ node missing (acode needs Node ≥ 26)"
-  for f in CLAUDE.md memory/MEMORY.md .claude/settings.json .claude/hooks/boundary.sh; do
+  local instructions=AGENTS.md
+  if [ ! -f "$BOX_DIR/AGENTS.md" ] && [ -f "$BOX_DIR/CLAUDE.md" ]; then instructions=CLAUDE.md; fi
+  for f in "$instructions" memory/MEMORY.md; do
     [ -f "$BOX_DIR/$f" ] && echo "  ✓ $f" || echo "  ✗ $f missing"
   done
   for d in knowladge memory Projekt work; do
     [ -d "$BOX_DIR/$d" ] && echo "  ✓ $d/ ($(find "$BOX_DIR/$d" -type f 2>/dev/null | wc -l) files)" || echo "  ✗ $d/ missing"
   done
-  echo "  · claude sessions: $CLAUDE_PROJECT_STORE"
-  echo "  · other harnesses: $SESSIONS_DIR/harnesses (DeepSeek Harness, opencode, Codex)"
+  echo "  · harness sessions: $SESSIONS_DIR/harnesses (DeepSeek Harness, OpenCode, Codex)"
+  if [ -e "$SESSIONS_DIR/claude" ]; then echo "  · Claude sessions: $SESSIONS_DIR/claude"; fi
   if [ -f "$OWN_MARKER" ]; then echo "  · settings:        own ($CFG_DIR/agent-code/config.json)"; else echo "  · settings:        acode's ($ACODE_CONFIG)"; fi
   echo "  · scratch:         $SCRATCH_DIR"
   echo "Health check done."
@@ -158,7 +137,11 @@ def read(path):
     except Exception:
         return None
 main = read(main_file) or {}
-settings = read(defaults_file) or {k: v for k, v in main.items() if k not in ("tabs", "promptHistory", "sessionModels", "recentModels")}
+settings = read(defaults_file)
+if settings is None:
+    settings = {k: v for k, v in main.items() if not k.startswith("session") and k not in ("tabs", "promptHistory", "recentModels", "stash", "codeModeSessions", "harnessTitles")}
+if "model" in main:
+    settings.setdefault("model", main["model"])
 for key in ("providers", "providersImported", "mcpImported"):
     if key in main:
         settings[key] = main[key]

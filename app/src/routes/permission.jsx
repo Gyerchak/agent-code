@@ -5,7 +5,7 @@ import { createMemo, For, Match, Show, Switch,          } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useLayer } from "../context/keymap"
 
-import { relative, replyElicitation, replyPermission, replyQuestion } from "../context/tabs"
+import { relative, replyElicitation, replyPermission, replyQuestion, store } from "../context/tabs"
 import { syntax, theme } from "../context/theme"
 import { SplitBorder } from "../ui/border"
 import { dialog, DialogPrompt, DialogSelect } from "../ui/dialog"
@@ -124,7 +124,7 @@ function describe(request                   )                                  {
 }
 
 export function PermissionPrompt(props                                ) {
-  const plan = () => props.request.tool === "ExitPlanMode"
+  const plan = () => !store.engine && props.request.tool === "ExitPlanMode"
   const options = createMemo(() => {
     if (plan())
       return [
@@ -132,7 +132,7 @@ export function PermissionPrompt(props                                ) {
         { key: "manual", label: "Yes, manually approve" },
         { key: "reject", label: "No, keep planning" },
       ]
-    const list = [{ key: "once", label: "Allow once" }]
+    const list = props.request.suppressOnce ? [] : [{ key: "once", label: "Allow once" }]
     // Offer "Always allow" for every tool; without Claude Code suggestions Agent Code builds a session rule itself.
     if (!props.request.suppressAlways) list.push({ key: "always", label: "Always allow" })
     list.push({ key: "reject", label: "Reject" })
@@ -146,6 +146,8 @@ export function PermissionPrompt(props                                ) {
 
   function choose(key        ) {
     if (key === "reject") {
+      // ACP accepts an option ID. A typed explanation cannot reach the agent.
+      if (store.engine) return replyPermission(props.request.id, "reject")
       setState("stage", "reject")
       setTimeout(() => reason && !reason.isDestroyed && reason.focus(), 1)
       return

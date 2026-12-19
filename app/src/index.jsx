@@ -86,7 +86,7 @@ Usage: acode [dir] [prompt] [options]
 Options:
   -c, --continue        Continue the most recent session in this directory
   -r, --resume [id]     Resume a session (opens the session list without an id)
-  -m, --model <model>   Model alias or id (opus, sonnet, haiku, claude-opus-5-5, …)
+  -m, --model <model>   Pick a model (codex/@current, dsh/@current, opencode/@current, sonnet, …)
   -p, --prompt <text>   Send a prompt on start
       --background      Run without a window (headless) with the Remote server on; stop it with SIGTERM
       --pair            Show the pairing code (and QR) of this user's running Remote servers
@@ -320,45 +320,51 @@ if (background) {
   if (headless && !handoff) serveWebWindow()
 }
 
-// Prices, plan type and OpenCode Go meters (prices daily, Go meters every 5 minutes).
+// Prices and OpenCode Go meters (prices daily, Go meters every 5 minutes).
 void refreshCatalog()
 setInterval(() => void refreshCatalog(), 5 * 60_000).unref()
-// Every session's cost so far (subagents included), brought up to date in the background once a day.
-setTimeout(() => void import("./context/spendhistory").then((module) => module.scanAllSpend()), 60_000).unref?.()
+// This legacy scan is only for Claude's archive. ACP sessions maintain their
+// own local counters and do not need a sweep of unrelated project files.
+setTimeout(() => {
+  if (tabs().some(({ store }) => store.ready && !store.engine))
+    void import("./context/spendhistory").then((module) => module.scanAllSpend())
+}, 60_000).unref?.()
 // Provider list: model variants, local-model status and billing labels read it before any picker opens.
-void refreshProviders().catch((error) => log("providers error", error))
+void refreshProviders({ discover: false }).catch((error) => log("providers error", error))
 
 createRoot(async () => {
   // Another window already runs on this folder: the saved tabs are its; this one starts with what it was asked
   // for (a session, a prompt) or a new empty tab, and its tab numbers go on from the other window's.
   const others = await registerWindow(process.cwd(), handoff)
+  let destination
   if (handoff) {
     await restoreHandoff(handoff)
     // Reconnecting pages must see their existing tab keys on the first fetch.
     if (headless && !background) serveWebWindow()
     toast.show({ variant: "success", message: "Agent Code updated in this window", duration: 3000 })
   } else if (others.length) {
-    if (typeof args.resume === "string") await openSession(args.resume)
-    else await startFresh()
+    if (typeof args.resume === "string") destination = await openSession(args.resume, undefined, args.model)
+    else destination = await startFresh()
     if (args.resume === true) {
       await refreshSessions()
       const { runCommand } = await import("./context/keymap")
       runCommand("session.list")
     }
   } else if (args.continue) {
-    await continueLast()
+    destination = await continueLast({ model: args.model })
     await restoreTabs({ focus: active().store.sessionID, keepActive: true })
   } else if (typeof args.resume === "string") {
-    await openSession(args.resume)
+    destination = await openSession(args.resume, undefined, args.model)
     await restoreTabs({ focus: args.resume, keepActive: true })
-  } else if (args.prompt) {
-    // A prompt on the command line gets a fresh tab; saved tabs come back behind it.
-    await startFresh()
+  } else if (args.prompt || (args.model && !args.resume)) {
+    // Explicit -m starts the requested engine. Saved tabs come back behind
+    // it, without replacing the choice with a previous session's model.
+    destination = await startFresh()
     await restoreTabs({ keepActive: true })
   } else {
     // Plain `acode` reopens the tabs left open last time, or else the most recent session.
     const restored = await restoreTabs()
-    if (!restored && args.resume !== true) await continueLast()
+    if (!restored && args.resume !== true) await continueLast({ automatic: true })
     else if (!restored) await startFresh()
     if (args.resume === true) {
       await refreshSessions()
@@ -366,7 +372,17 @@ createRoot(async () => {
       runCommand("session.list")
     }
   }
-  if (args.prompt) active().send(args.prompt)
+  if (args.prompt && !handoff) {
+    // A fallback for a missing saved engine is safe for an empty tab only.
+    // A failed resume, model switch or focus change must never redirect text.
+    const expected = args.model || (!args.resume && !args.continue ? config.model : undefined)
+    const actual = destination?.store.model
+    const matches = !expected || actual === expected ||
+      (expected.endsWith("/@current") && actual?.startsWith(expected.slice(0, -8)))
+    if (destination && !destination.disposed && destination.store.ready && matches && args.resume !== true)
+      destination.send(args.prompt)
+    else toast.show({ variant: "warning", message: "Startup prompt not sent. Check the session and model in /models before sending.", duration: 8000 })
+  }
   // Tabs from other windows are taken in only once this window's own start is done (no tab twice).
   watchWindows((list, where) => void adoptTabs(list, where))
   watchBuilds({

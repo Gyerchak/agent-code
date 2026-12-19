@@ -156,14 +156,17 @@ async function pass(running) {
 
 /** Follow running agents closely, with slower idle checks for other windows. */
 export function startSpendLedger(working) {
-  if (started) return
+  if (!started) loadCache()
   started = true
-  loadCache()
+  let stopped = false, timer
   async function tick() {
     await pass(working())
-    setTimeout(tick, working() ? 350 : 2000).unref?.()
+    if (stopped) return
+    timer = setTimeout(tick, working() ? 350 : 2000)
+    timer.unref?.()
   }
   void tick()
+  return () => { stopped = true; clearTimeout(timer) }
 }
 
 /** API-price dollars Claude requests cost from `from` (ms) until `to` (now), every session on this computer. */

@@ -40,8 +40,9 @@ Use `acode` in your terminal, `acode-web` in a browser, or `acode-app` in a nati
 
 ## Install
 
-Requirements: **Node.js 26 or newer**. For the Claude Code engine: [Claude Code](https://docs.claude.com/en/docs/claude-code)
-installed and logged in (`claude`). The other harnesses are optional.
+Use **Node.js 26 or newer** and at least one configured harness. Codex (`codex-acp`), DeepSeek Harness (`dsh`) and OpenCode (`opencode acp`) run independently of Claude Code. Choose a harness in `/models` and sign in with `/login` or configure keys in `/connect`.
+
+The optional Claude Agent SDK installs by default. Claude Code chats and API providers hosted through the Claude Code proxy need the SDK and a working Claude runtime. Without the SDK, existing local Claude history remains available for reading. A missing engine never causes Agent Code to forward a saved prompt to a different provider.
 
 **Linux and macOS**
 

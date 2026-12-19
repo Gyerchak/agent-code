@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.48.0 — 2026-12-19
+
+- Start and restore Codex, DeepSeek Harness and OpenCode without Claude Code or its SDK. Only the chosen adapter starts until you request the model list. Local Claude transcripts stay readable without the SDK.
+- Match permission choices, login, plan details and compaction controls to the active harness. Native conversations skip Claude plan polling, automatic Haiku routing and Haiku voice summaries.
+- Start new boxes with shared AGENTS.md instructions. Prepare Claude files on first use and preserve existing box settings. Import Claude Code and OpenCode MCP servers separately from /connect.
+
 ## v5.47.1 — 2026-12-19
 
 - Keep saved drafts while a slow harness reconnects. Ignore the empty prompt event during startup and prevent delayed saves from overwriting a different conversation.

@@ -1,27 +1,28 @@
 # {{BOX_NAME}} (acode-box)
 
-A self-contained workspace for **Claude Code through Agent Code** (`~/agent-code`): its own
-instructions, memory, sessions and Agent Code settings, and a write boundary (it can read anywhere but writes
-only inside this folder and its scratch folder). Created by `acode-box`.
+A self-contained **Agent Code** workspace with shared instructions, memory and local session history.
+Use any installed harness. Codex, DeepSeek Harness and OpenCode work independently of Claude Code.
 
 ## Open it
 
 - **Double-click `{{BOX_NAME}}.desktop`** — opens a terminal running the box.
-- Or in a terminal: `box/scripts/acode-box.sh` (`run continue` takes over a running instance).
-- Health check: `box/scripts/acode-box.sh doctor`
+- Run `box/scripts/acode-box.sh` in a terminal. Add `run continue` to take over a running instance.
+- Check the setup with `box/scripts/acode-box.sh doctor`.
 
 ## What's inside
 
-- `CLAUDE.md` — the box's instructions · `memory/` — durable memory (memory-first)
+- `AGENTS.md` — the box's instructions · `memory/` — durable shared memory
 - `knowladge/` — sources (`box/scripts/tools/index-knowledge.sh` rebuilds `INDEX.md`)
 - `Projekt/` — lasting projects · `work/` — one-off tasks
-- **Settings** — by default the box uses Agent Code's own settings. Agent Code → Settings → "Box: own settings" gives
-  it its own copy (`cfg/agent-code/`, started from the box's defaults in `box/settings.json`); "Box: reset to factory
-  default" goes back to Agent Code's (the own copy is kept as a dated backup). Keys and MCP servers are always
-  Agent Code's shared `~/.local/share/agent-code/auth.json`.
-- `sessions/` — Agent Code state, a link to the box's Claude Code sessions, and the box's own sessions of the other
-  harnesses (`harnesses/`: DeepSeek Harness, opencode, Codex)
-- `.claude/` — permissions and the write-boundary hook
+- **Settings** — by default the box uses Agent Code's settings. Select **Box: own settings** to start a local
+  copy in `cfg/agent-code/`. It inherits Agent Code's model unless `box/settings.json` specifies one.
+  **Box: reset to factory default** restores shared settings and keeps a dated backup of the local copy.
+  Agent Code shares keys and MCP servers through `~/.local/share/agent-code/auth.json`.
+- `sessions/state/` — Agent Code state · `sessions/harnesses/` — histories for Codex, DeepSeek Harness and OpenCode
 
-The folder can be moved or renamed; every path is recomputed on start (re-create the `.desktop` file
-with `acode-box --desktop` inside the box after moving it).
+The box instructions limit writes to this folder and its scratch space. Enforcement depends on the selected
+harness and permissions. On first Claude Code use, Agent Code creates a `CLAUDE.md` import of `AGENTS.md`,
+Claude settings with an edit hook and a `sessions/claude` link to Claude's own project history.
+Claude Code manages workspace trust. Its edit hook requires trusted settings and does not cover shell commands.
+
+After moving or renaming the folder, run `acode-box --desktop` inside the box to refresh the launcher.

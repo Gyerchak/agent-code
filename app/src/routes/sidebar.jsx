@@ -436,11 +436,13 @@ export function FilesSection() {
 
 export function PluginsSection() {
   const external = createMemo(() => pluginStatus().filter((plugin) => plugin.source !== "internal"))
-  const count = createMemo(() => store.plugins.length + external().length)
+  const claude = createMemo(() => store.engine ? [] : store.plugins)
+  const skills = createMemo(() => store.engine ? 0 : store.skills.length)
+  const count = createMemo(() => claude().length + external().length)
   return (
-    <Show when={count() || store.skills.length}>
+    <Show when={count() || skills()}>
       <Section title="Plugins" collapsible={count() > 2}>
-        <For each={store.plugins}>
+        <For each={claude()}>
           {(plugin) => (
             <text fg={theme.text} wrapMode="none" truncate>
               <span style={{ fg: theme.success }}>•</span> {plugin.name}
@@ -456,9 +458,9 @@ export function PluginsSection() {
             </text>
           )}
         </For>
-        <Show when={store.skills.length}>
+        <Show when={skills()}>
           <text fg={theme.textMuted}>
-            {store.skills.length} skill{store.skills.length === 1 ? "" : "s"}
+            {skills()} skill{skills() === 1 ? "" : "s"}
             {store.agents.length ? ` · ${store.agents.length} agent${store.agents.length === 1 ? "" : "s"}` : ""}
           </text>
         </Show>
@@ -571,7 +573,7 @@ export function OrchestratorToggle() {
   return (
     <SwitchRow
       on={on()}
-      label={`Orchestrator mode ${on() ? "on" : "off"}${!store.engine && routing() ? " · routing on" : ""}`}
+      label={`Orchestrator mode ${on() ? "on" : "off"}${routing() ? " · routing on" : ""}`}
       hint="options"
       toggle="orchestrator.toggle"
       settings="orchestrator.settings"

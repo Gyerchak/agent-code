@@ -14,7 +14,7 @@ import { applyPersonalSeed } from "./personal"
 // The server part has Claude Code's `mcpServers` shape; `"disabled": true` keeps one without starting it. Agent Code hands them to every Claude Code process;
 // an Agent Code server overrides a same-named one from ~/.claude.json. Project `.mcp.json`, plugin and claude.ai
 // servers still load as Claude Code decides (and approves) them.
-// On first start the servers in Claude Code's user config and opencode's config are copied here once.
+// Use /connect to import servers from Claude Code and opencode explicitly.
 // ---------------------------------------------------------------------------
 
 
@@ -67,7 +67,6 @@ function migrate() {
 
 /** Make sure the secrets file exists (so it can be opened in an editor). */
 export function ensureMcpFile() {
-  importMcp()
   if (!existsSync(authFile)) write({})
 }
 
@@ -104,17 +103,17 @@ function opencodeServers()                        {
   return {}
 }
 
-/** Copy Claude Code's and opencode's MCP servers into Agent Code's file once (or on request: only missing ones). */
-export function importMcp(force = false) {
-  if (config.mcpImported && !force) return 0
+/** Explicit import from /connect. Starting an unrelated harness must not copy or run another client’s servers. */
+export function importMcp(source) {
+  const incoming = source === "claude" ? claudeServers() : source === "opencode" ? opencodeServers() : {}
   const servers = read()
   let added = 0
-  for (const [name, entry] of Object.entries({ ...opencodeServers(), ...claudeServers() })) {
+  for (const [name, entry] of Object.entries(incoming)) {
     if (servers[name]) continue
     servers[name] = entry
     added++
   }
-  write(servers)
+  if (added) write(servers)
   config.mcpImported = new Date().toISOString()
   saveConfig()
   log("imported mcp servers", added)
@@ -124,7 +123,6 @@ export function importMcp(force = false) {
 /** The servers to start (without `disabled` ones), for Claude Code's `mcpServers` option. */
 export function acodeMcpServers()                                  {
   applyPersonalSeed()
-  importMcp()
   const out                                  = {}
   for (const [name, { disabled, ...entry }] of Object.entries(read())) if (!disabled) out[name] = entry
   return out

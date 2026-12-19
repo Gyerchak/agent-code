@@ -416,7 +416,7 @@ export function opencodeModel(value                    )                     {
 }
 
 /** Rebuild the provider list (called when the model picker opens). */
-export async function refreshProviders() {
+export async function refreshProviders({ discover = true } = {}) {
   // Show local catalogue changes immediately, even while network providers load.
   if (findBinary("codex-acp")) refreshHarnessModels("codex")
   await modelsDev()
@@ -433,13 +433,17 @@ export async function refreshProviders() {
   const usable = [...list, ...harnessProviders()].filter((provider) => provider.models.length).sort(providerOrder)
   setProviders("statuses", reconcile(Object.fromEntries(list.map(({ id, status }) => [id, status]))))
   setProviders("list", usable)
-  // Harnesses answer slowly (they start up): ask them in the background and list their models once known.
+  if (discover) discoverHarnessModels()
+  return usable
+}
+
+// Discovery starts real adapter processes. Defer it until a model list is requested.
+export function discoverHarnessModels() {
   for (const harness of HARNESSES)
     void discoverHarness(harness, apiKeyFor).then((entry) => {
       if (!entry || entry.error) return
       refreshHarnessModels(harness.id)
     })
-  return usable
 }
 
 export function refreshHarnessModels(id) {

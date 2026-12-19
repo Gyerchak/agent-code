@@ -10,7 +10,8 @@ import {
   getSessionMessages,
   query,
   tool,
-} from "@anthropic-ai/claude-agent-sdk"
+  claudeAvailable, claudeExecutable, claudeSdk,
+} from "./claudesdk"
 import { batch, createSignal } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
 import { randomUUID } from "node:crypto"
@@ -28,7 +29,7 @@ import { effectiveLimit, formatLimit, limitChoice } from "./contextlimit"
 import { VARIANT } from "./local"
 import { log } from "./log"
 import { stateDir } from "./paths"
-import { ensureBoxTrusted } from "./box"
+import { prepareClaudeBox } from "./box"
 import { acodeMcpServers } from "./mcp"
 import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, routerEnv, splitModel, workerModelOptions } from "./providers"
 import { codexModels, acpEffort, acpModels, acpModes, harnessById, harnessLaunch, harnessModelName, rememberHarnessModels } from "./harnesses"
@@ -497,17 +498,6 @@ export const [limits, setLimits] = createStore
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-let executablePath                            = null
-function claudeExecutable() {
-  if (executablePath !== null) return executablePath
-  executablePath = undefined
-  if (process.env.CLAUDE_CODE_PATH) executablePath = process.env.CLAUDE_CODE_PATH
-  else {
-    executablePath = findBinary("claude")
-  }
-  return executablePath
-}
 
 /** Build and Plan plus the user's own modes (config.agentModes: a name, a permission mode, an instruction). */
 export function agentList() {
@@ -1267,16 +1257,26 @@ function applySharedUsage(usage                             ) {
   checkAutoResume()
 }
 
+let planUsers = 0
+let stopLedger, stopWatching
+function releasePlanPoll() {
+  if (--planUsers) return
+  clearInterval(planPoll)
+  planPoll = undefined
+  stopWatching()
+  stopLedger()
+}
 function startPlanPoll() {
-  if (planPoll) return
-  onSharedPlanUsage(applySharedUsage)
-  startSpendLedger(working)
+  if (planUsers++) return releasePlanPoll
+  stopWatching = onSharedPlanUsage(applySharedUsage)
+  stopLedger = startSpendLedger(working)
   void pollPlanUsage()
   // Not forced: forcing skips the shared cache, so every open window hit the endpoint itself and earned 429s.
   let ticks = 0
   // Every minute while work is running, every 2 minutes otherwise (shared by all windows: one asks, all read).
   planPoll = setInterval(() => (working() || ++ticks % 2 === 0) && void pollPlanUsage(), 60_000)
   planPoll.unref?.()
+  return releasePlanPoll
 }
 
 // Tabs waiting for a plan limit to reset (auto-resume setting).
@@ -1420,6 +1420,7 @@ function armAutoResume(session         , resetsAt         , key) {
   session.setStore("resumeAt", 0)
   waitingResume.add(session)
   startResumeClock()
+  if (session.store.engine || splitModel(session.store.model)) return checkAutoResume()
   void pollPlanUsage(true)
     .catch((error) => log("auto-resume usage poll failed", error))
     .then(() => checkAutoResume())
@@ -2800,7 +2801,7 @@ export function createSession(seed             ) {
     resetMemoryContext(api)
     if (disposed) return
     const pinned = options.resume ?? store.sessionID
-    if (pinned && config.codeModeSessions?.[pinned] && !store.engine) {
+    if (pinned && config.codeModeSessions?.[pinned] && !store.engine && !harnessModel(store.model)) {
       batch(() => {
         setStore("booting", false)
         setStore("dormant", true)
@@ -2810,9 +2811,6 @@ export function createSession(seed             ) {
       return
     }
     const gen = ++generation
-    const input = new InputQueue()
-    startPlanPoll()
-    const executable = claudeExecutable()
     batch(() => {
       setStore("dormant", false)
       setStore("booting", true)
@@ -2840,9 +2838,25 @@ export function createSession(seed             ) {
       setStore("lastResultCost", 0)
       setStore("mods", { attached: false, status: {}, panes: [], shown: null, version: 0 })
     })
-    if (!store.version) readVersion(executable, (version) => !store.version && setStore("version", version))
     const via = harnessModel(store.model)
     if (via) return startAcp(gen, options, via.harness, via.model)
+
+    // Only the Claude runtime (including API models explicitly hosted on
+    // Claude Code) needs the SDK. No other adapter pays this startup cost.
+    try {
+      if (!claudeAvailable()) throw new Error("Claude Code is unavailable. Use /models to choose an installed native harness or /login for setup.")
+      claudeSdk()
+      prepareClaudeBox(store.cwd)
+    } catch (error) {
+      batch(() => {
+        setStore("booting", false)
+        setStore("fatal", errorMessage(error))
+      })
+      return
+    }
+    const input = new InputQueue()
+    const executable = claudeExecutable()
+    if (executable && !store.version) readVersion(executable, (version) => gen === generation && !store.version && setStore("version", version))
     // deliveryFor() needs the system claude's version: the first start waits for it (at most 3 s).
     if (executable && !claudeVersion) {
       await new Promise((resolve) => {
@@ -2881,7 +2895,7 @@ export function createSession(seed             ) {
         : policy.providers
     const providerVars = routed ? await routerEnv(sessionKey, store.model) : external ? await providerEnv(store.model, sessionKey) : undefined
     if (gen !== generation) return
-    if (routed && !providers.list.length) await refreshProviders()
+    if (routed && !providers.list.length) await refreshProviders({ discover: false })
     if (gen !== generation) return
     // Routing replaces Claude's own pick and the provider tiers: the user's slots decide every subagent's model.
     const routes = routing ? routingAgents(store.model, splitModel(store.model) ? undefined : store.effort) : undefined
@@ -2912,7 +2926,6 @@ export function createSession(seed             ) {
       ...(accessFor(store).web ? [] : ["WebFetch", "WebSearch"]),
       ...(policy.enabled ? [] : ["Agent", "Task"]),
     ]
-    ensureBoxTrusted(store.cwd)
     const own = acodeServer(api)
     log("start", JSON.stringify({ model: store.model, resume: options.resume, resumeAt: options.resumeAt, sessionId: options.sessionId, fork: options.fork, continue: options.continue }))
     const q = query({
@@ -2969,6 +2982,7 @@ export function createSession(seed             ) {
       },
     })
     current = { q, input, generation: gen, shapedByModel: !!(orch || routes) }
+    if (!external) releasePlan = startPlanPoll()
     if (options.sessionId && !store.sessionID) setStore("sessionID", options.sessionId)
     primeSubagentRead()
     loadThinking()
@@ -3070,7 +3084,10 @@ export function createSession(seed             ) {
     }
   }
 
+  let releasePlan
   function stop() {
+    releasePlan?.()
+    releasePlan = undefined
     if (oc) {
       generation++
       for (const [id, resolve] of pending) resolve({ behavior: "deny", message: "Session closed", toolUseID: id })
@@ -3180,6 +3197,10 @@ export function createSession(seed             ) {
     const resume = [options.resume, store.sessionID].find(own)
     const previous = store.engine !== harness.id ? handOver(harness.name) : undefined
     setStore("engine", harness.id)
+    setStore("account", undefined)
+    setStore("outputStyle", undefined)
+    setStore("plugins", [])
+    setStore("version", undefined)
     if (harness.id === "codex") startCodexLedger(codexActivity, allSessions)
     setStore("commands", [])
     setStore("mcp", [])
@@ -4051,16 +4072,20 @@ export function createSession(seed             ) {
     const input = call.rawInput && Object.keys(call.rawInput).length ? acpToolInput(name, call.rawInput) : (known?.input ?? {})
     const options        = params?.options ?? []
     const pick = (...kinds          ) => kinds.map((kind) => options.find((option) => option.kind === kind)?.optionId).find(Boolean)
-    const result = await requestPermission(name, input, { signal: new AbortController().signal, toolUseID: child ? child + "/" + id : id, title: call.title }       )
+    const result = await requestPermission(name, input, {
+      signal: new AbortController().signal, toolUseID: child ? child + "/" + id : id,
+      title: call.title, suppressAlwaysAllowRule: !pick("allow_always"),
+      suppressOnce: !pick("allow_once"), defaultToNo: !pick("allow_once"),
+    })
     if (gen !== generation) return { outcome: { outcome: "cancelled" } }
     const choice =
       result.behavior === "allow"
         ? (result       ).updatedPermissions?.length
           ? pick("allow_always", "allow_once")
-          : pick("allow_once", "allow_always")
+          : pick("allow_once")
         : (result       ).interrupt && result.message === "Interrupted by user"
           ? undefined
-          : pick("reject_once", "reject_always")
+          : pick("reject_once")
     return choice ? { outcome: { outcome: "selected", optionId: choice } } : { outcome: { outcome: "cancelled" } }
   }
 
@@ -4913,11 +4938,11 @@ export function createSession(seed             ) {
     // Same engine: the session's model is this one now. Another engine: that engine's own new session gets it.
     if (!!harnessModel(value) === !!harnessModel(previous) && harnessModel(value)?.harness.id === harnessModel(previous)?.harness.id) rememberSessionModel(store.sessionID, value)
     // Another provider means another endpoint: the Claude Code process has to restart.
+    if (!current && !oc && !store.booting && store.fatal) {
+      await start(store.sessionID ? { resume: store.sessionID } : { sessionId: randomUUID() })
+      return store.ready
+    }
     if (crossing && previous !== value) {
-      if (!current && !oc && !store.booting && store.fatal && store.sessionID) {
-        await start({ resume: store.sessionID })
-        return store.ready
-      }
       // Mid-turn the process can't be swapped: do it as soon as the turn ends.
       if (!(await restart())) {
         restartAfterTurn = !!(current || oc)
@@ -5074,7 +5099,7 @@ export function createSession(seed             ) {
   }
 
   async function refreshUsage(force = false) {
-    if (!current || usageInflight) return
+    if (!current || splitModel(store.model) || usageInflight) return
     if (!force && Date.now() - usageLast < 30_000) return
     usageInflight = true
     usageLast = Date.now()
@@ -5241,6 +5266,9 @@ export function createSession(seed             ) {
     batch(() => {
       setStore("sessionID", id)
       setStore("title", title)
+      // A Claude transcript without a model must not inherit the previous
+      // tab's native engine. A deliberate "use current model" is applied below.
+      setStore("model", config.sessionModels?.[id] ?? "default")
       setStore("view", "session")
       // An existing conversation keeps its own mode (none saved: Build).
       setStore("agentMode", config.sessionAgentMode?.[id])
@@ -5504,11 +5532,11 @@ export function createSession(seed             ) {
         toolUseID: opts.toolUseID,
       })
     }
-    if (store.approvalOption?.currentValue !== "read-only" && store.mode !== "plan" && [...autoAllows.values()].some((check) => check(toolName, input))) {
+    if (!opts.suppressOnce && store.approvalOption?.currentValue !== "read-only" && store.mode !== "plan" && [...autoAllows.values()].some((check) => check(toolName, input))) {
       return Promise.resolve({ behavior: "allow", updatedInput: input, toolUseID: opts.toolUseID })
     }
     // "Allow everything" setting: approve every tool except the ones that need the user (questions, leaving plan mode).
-    if (access.autoAllow && store.approvalOption?.currentValue !== "read-only" && toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode" && store.mode !== "plan") {
+    if (!opts.suppressOnce && access.autoAllow && store.approvalOption?.currentValue !== "read-only" && toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode" && store.mode !== "plan") {
       return Promise.resolve({ behavior: "allow", updatedInput: input, toolUseID: opts.toolUseID })
     }
     return new Promise((resolve) => {
@@ -5543,6 +5571,7 @@ export function createSession(seed             ) {
           suggestions: opts.suggestions,
           defaultToNo: opts.defaultToNo,
           suppressAlways: opts.suppressAlwaysAllowRule,
+          suppressOnce: opts.suppressOnce,
           agentID: opts.agentID,
         },
       ])
@@ -5961,7 +5990,7 @@ export function createSession(seed             ) {
           }
           setLimits("available", true)
         }
-        if (planExact) void pollPlanUsage()
+        if (releasePlan && planExact) void pollPlanUsage()
         return
       }
       default:
@@ -6385,7 +6414,7 @@ export function createSession(seed             ) {
     // Subagents (background ones too) are work: the plan meters keep the quick pace while they run, not only while
     // the main chat is mid-turn (their requests don't send the main chat's live rate-limit events).
     const tasks = Object.keys(store.tasks).length
-    if (tasks) lastWork = Date.now()
+    if (tasks && releasePlan) lastWork = Date.now()
     if (!store.engine && (store.status === "running" || tasks)) readSubagentSpend()
   }, 2000)
   spendPoll.unref?.()
@@ -6852,7 +6881,7 @@ export function createSession(seed             ) {
     else if (error && !interrupted && isNetworkError(error)) armNetworkRetry(api)
     else {
       if (!error) resumeSucceeded(api)
-      void pollPlanUsage()
+      if (releasePlan) void pollPlanUsage()
     }
   }
 
