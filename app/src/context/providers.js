@@ -39,9 +39,13 @@ import { applyPersonalSeed } from "./personal"
 
 
 
-const BUILTIN                                                                                           = {
-  "opencode-zen": { name: "OpenCode Zen", baseURL: "https://opencode.ai/zen", kind: "opencode", order: 1 },
-  "opencode-go": { name: "OpenCode Go", baseURL: "https://opencode.ai/zen/go", kind: "opencode", order: 3 },
+const INFERENCE = "https://opencode.ai/inference"
+const GO = INFERENCE + "/go"
+const isConsole = (base) => base === INFERENCE || base === GO
+
+const BUILTIN = {
+  "opencode-zen": { name: "OpenCode Zen", baseURL: INFERENCE, kind: "opencode", order: 1 },
+  "opencode-go": { name: "OpenCode Go", baseURL: GO, kind: "opencode", order: 3 },
   ollama: { name: "Ollama (local)", baseURL: "http://127.0.0.1:11434", kind: "ollama", order: 6 },
   "ollama-cloud": { name: "Ollama Cloud", baseURL: "https://ollama.com", kind: "ollama", order: 4 },
   // Listed once a key is saved (/connect); their models also run inside Claude Code through Agent Code's proxy.
@@ -105,6 +109,7 @@ function writeAuth(keys                        ) {
     Object.fromEntries(Object.entries(keys).map(([id, key]) => [id, { type: "api", key }])),
   )
   resolved = undefined
+  goReading = undefined
 }
 
 /** Save (or with no key, remove) a provider's API key in Agent Code's own store. */
@@ -155,8 +160,8 @@ function opencodeAuth()                         {
 function opencodeKey(auth                        , id        , baseURL        , configKey         ) {
   const own = auth[id === "opencode-zen" ? "opencode" : id]
   if (own) return own
-  if (baseURL.includes("opencode.ai/zen/go")) return auth["opencode-go"] ?? configKey
-  if (baseURL.includes("opencode.ai/zen")) return auth["opencode"] ?? configKey
+  if (baseURL === GO) return auth["opencode-go"] ?? configKey
+  if (baseURL === INFERENCE) return auth["opencode"] ?? configKey
   if (baseURL.includes("ollama.com")) return auth["ollama-cloud"] ?? configKey
   return configKey
 }
@@ -207,12 +212,26 @@ export function importFromOpencode(force = false) {
   return imported
 }
 
-const trimBase = (url        ) => url.replace(/\/+$/, "").replace(/\/v1$/, "")
+// Saved Zen URLs and SDK-specific URLs both identify the same Console catalog.
+// Keep custom endpoints intact, including Console connections under /custom/.
+function trimBase(url) {
+  const base = url.replace(/\/+$/, "").replace(/\/v1$/, "")
+  const root = base.replace(/\/(anthropic|openai)$/, "")
+  if (root === "https://opencode.ai/zen") return INFERENCE
+  if (root === "https://opencode.ai/zen/go") return GO
+  return isConsole(root) ? root : base
+}
+
+function upstreamBase(provider, protocol) {
+  const base = provider.baseURL
+  if (!isConsole(base)) return base
+  return base + (protocol === "anthropic" ? "/anthropic" : "/openai")
+}
 const isLocal = (url        ) => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(url)
 
 function kindOf(id        , baseURL        )                   {
   if (BUILTIN[id]) return BUILTIN[id].kind
-  if (baseURL.includes("opencode.ai/zen")) return "opencode"
+  if (isConsole(baseURL)) return "opencode"
   if (baseURL.includes("ollama.com") || /:11434$/.test(baseURL)) return "ollama"
   return "openai"
 }
@@ -251,6 +270,28 @@ function readAll()             {
   return list
     .filter((item) => !BUILTIN[item.id] || configured(item) || !list.some((other) => other !== item && configured(other) && other.baseURL === item.baseURL))
     .sort((a, b) => a.order - b.order)
+}
+
+// The public catalog cannot confirm Go access. Share the authenticated usage
+// request between the meters and /connect, including during startup.
+let goReading
+export function goUsage() {
+  const provider = resolveAll().find((item) => item.id === "opencode-go" && item.baseURL === GO)
+  if (!provider) {
+    goReading = undefined
+    return Promise.resolve({})
+  }
+  if (goReading?.key === provider.apiKey && Date.now() - goReading.time < 30_000) return goReading.result
+  const result = getJSON(GO + "/v1/usage", provider.apiKey, 10_000)
+    .then(({ usage }) => ({ usage }))
+    .catch((error) => {
+      if (error.status === 401) return { status: "key rejected" }
+      if (error.status === 403) return { status: "Go access denied" }
+      log("go usage unavailable", String(error))
+      return {}
+    })
+  goReading = { key: provider.apiKey, time: Date.now(), result }
+  return result
 }
 
 function resolve(id        ) {
@@ -307,6 +348,7 @@ function sharedModels(key        )                       {
 
 async function listModels(provider          )                           {
   const state = loadCache()
+  const go = provider.id === "opencode-go" && provider.baseURL === GO ? goUsage() : undefined
   const key = `${provider.id}@${provider.baseURL}`
   const catalogue = MODELS_DEV[provider.id] ? ((await modelsDev())[MODELS_DEV[provider.id]] ?? {}) : {}
   let ids = []
@@ -326,13 +368,16 @@ async function listModels(provider          )                           {
       else ids = ((await getJSON(`${provider.baseURL}/api/tags`, provider.apiKey, 2000)).models ?? []).map((model     ) => model.name).filter((name        ) => !VARIANT.test(name)).sort()
     } else {
       const list = (apiKey         ) => getJSON(`${provider.baseURL}/v1/models`, apiKey, 8000)
-      // Zen lists its models to anyone: an expired or missing key still gets the list.
+      // Prefer the workspace catalog. A public list never proves the key works.
       const answer = await list(provider.apiKey).catch((error) => {
-        if (provider.id !== "opencode-zen") throw error
+        if (!isConsole(provider.baseURL) || ![401, 403].includes(error.status)) throw error
         failed(error)
+        log("model list authorization", provider.id, error.status, "using public catalog")
         return list(undefined)
       })
-      ids = (answer.data ?? []).map((model     ) => model.id).sort()
+      ids = (answer.data ?? [])
+        .filter((model) => !isConsole(provider.baseURL) || !model.type || model.type === "chat")
+        .map((model) => model.id).sort()
     }
     if (ids.length) {
       state.models = { ...state.models, [key]: ids }
@@ -345,12 +390,16 @@ async function listModels(provider          )                           {
     const known = Object.entries(provider.id === "openai" ? {} : catalogue)
       .filter(([, info]     ) => !info?.deprecated)
       .map(([id]) => id)
-    ids = [...new Set([...(state.models?.[key] ?? []), ...(sharedModels(key) ?? []), ...provider.configModels, ...known])].sort()
+    const legacy = isConsole(provider.baseURL) ? key.replace(INFERENCE, "https://opencode.ai/zen") : undefined
+    const local = state.models?.[key] ?? (legacy && state.models?.[legacy])
+    const shared = sharedModels(key) ?? (legacy && sharedModels(legacy))
+    ids = [...new Set([...(local ?? []), ...(shared ?? []), ...provider.configModels, ...known])].sort()
   }
   ids = selectableModels(ids, provider.id, state.modelsDev?.data ?? {})
   const models = ids.map((id) => ({ id, free: catalogue[id]?.free || /-free$/.test(id) || undefined }))
   // Zen's free tier only serves the opencode app itself ("FreeTierError"): these tabs run inside opencode (acp.ts).
   if (provider.id === "opencode-zen") for (const model of models) if (model.free) model.appOnly = true
+  if (go && status !== "key rejected") status = (await go).status ?? status
   return { models, status }
 }
 
@@ -464,6 +513,8 @@ async function protocolOf(provider          , model        )                    
   const npm = (await modelsDev())[MODELS_DEV[provider.id] ?? "opencode"]?.[model]?.npm
   if (npm === "@ai-sdk/anthropic") return "anthropic"
   if (npm === "@ai-sdk/openai") return "responses"
+  // Console translates text models. Never spend a prompt probing for a protocol.
+  if (isConsole(provider.baseURL)) return npm === "@ai-sdk/openai-compatible" ? "chat" : "anthropic"
   const state = loadCache()
   const key = `${provider.baseURL}|${model}`
   if (state.protocols?.[key]) return state.protocols[key]
@@ -504,7 +555,7 @@ export async function providerEnv(value                    , sessionId          
   const protocol = await protocolOf(provider, split.model)
   const session = provider.sessionHeader && sessionId ? { "x-opencode-session": sessionId } : undefined
   // Always through Agent Code's proxy: it translates protocols and writes the model's variant into each request.
-  const baseURL = await proxyURL({ baseURL: provider.baseURL, apiKey: provider.apiKey, protocol, headers: session, model: value })
+  const baseURL = await proxyURL({ baseURL: upstreamBase(provider, protocol), apiKey: provider.apiKey, protocol, headers: session, model: value })
   // Local Ollama: a variant whose context fits the GPU (the default 4K would cut Claude Code's prompt).
   const model = providerKind(value) === "local" ? await localModel(provider.baseURL, split.model) : split.model
   log("provider", split.provider.id, model, protocol)
@@ -542,7 +593,7 @@ export async function routerEnv(sessionId                    , main         )   
       return {
         model: name,
         protocol,
-        upstream: { baseURL: provider.baseURL, apiKey: provider.apiKey, protocol, headers },
+        upstream: { baseURL: upstreamBase(provider, protocol), apiKey: provider.apiKey, protocol, headers },
       }
     },
   })

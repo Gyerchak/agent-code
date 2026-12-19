@@ -2,17 +2,16 @@ import { codexModels } from "./harnesses"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createStore } from "solid-js/store"
-import { config } from "./config"
 import { log } from "./log"
 import { stateDir } from "./paths"
-import { providerKind, providers, splitModel,                   } from "./providers"
+import { goUsage, providerKind, providers, splitModel } from "./providers"
 import { planDetails } from "./usage"
 
 // ---------------------------------------------------------------------------
 // What each model costs *for this user* and how big its context is.
 //  - prices, price tiers and context windows: models.dev (cached for a day)
 //  - which plan pays: Claude subscription vs API key, OpenCode Go plan, Ollama free/pro, local = free
-//  - OpenCode Go meters: GET opencode.ai/zen/go/v1/usage (rolling / weekly / monthly, like its console)
+//  - OpenCode Go meters: rolling / weekly / monthly, like its console
 // ---------------------------------------------------------------------------
 
 
@@ -81,15 +80,8 @@ async function fetchDev()                        {
 }
 
 async function fetchGo()                                      {
-  const key = config.providers?.["opencode-go"]?.apiKey ?? providers.list.find((item) => item.id === "opencode-go")?.apiKey
-  if (!key) return undefined
-  const response = await fetch("https://opencode.ai/zen/go/v1/usage", {
-    headers: { authorization: `Bearer ${key}`, "user-agent": "agent-code" },
-    signal: AbortSignal.timeout(10_000),
-  })
-  if (response.status === 403) return null
-  if (!response.ok) return undefined
-  const usage = ((await response.json())       ).usage ?? {}
+  const { usage } = await goUsage()
+  if (!usage) return undefined
   const window = (raw     )                     =>
     raw && typeof raw.percent === "number" ? { utilization: raw.percent, resetsAt: raw.resetsAt ? Date.parse(raw.resetsAt) : undefined } : undefined
   return { rolling: window(usage.rolling), weekly: window(usage.weekly), monthly: window(usage.monthly) }

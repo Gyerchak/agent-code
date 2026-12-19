@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.36.1 — 2026-12-19
+
+- Use the current OpenCode endpoints for models, Go meters, chat and subagents. Existing Zen and Go URLs and cached model lists keep working without editing settings.
+- Show public chat models if OpenCode rejects a key. Keep key and Go access errors visible in `/connect`.
+- Stop sending a trial prompt to identify the protocol for OpenCode Console models.
+
 ## v5.36.0 — 2026-12-19
 
 - Inspect the active tab with `/harness` or `/codex`. Copy details, inspect memory location and read Codex thread and child token counts locally.
