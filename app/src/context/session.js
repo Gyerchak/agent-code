@@ -35,6 +35,7 @@ import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
 import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
 import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
+import { startCodexLedger } from "./codexusage"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
 // renames every Claude alias to that provider's model (and drops some), so those tabs use this list.
@@ -709,7 +710,7 @@ let planExact = false
 let planLast = 0
 
 /** Refresh the exact plan usage (throttled to one request per 15 s unless forced); true when it came from Anthropic. */
-// While a turn is running the meters are read every 20 s (they climb as the work goes), otherwise every 2 minutes.
+// The provider poll slows down when idle. Local token updates run independently.
 let lastWork = 0
 const working = () => Date.now() - lastWork < 45_000
 
@@ -891,7 +892,7 @@ function perPercentOf(kind) {
 /** A plan window with the estimate since the last reading added (`estimated` set); the reading itself otherwise. */
 export function liveWindow(window, kind) {
   spendTick()
-  if (!window || window.hit || (window.resetsAt && window.resetsAt <= Date.now()) || !spendReady()) return window
+  if (!window || window.hit || window.utilization >= 100 || (window.resetsAt && window.resetsAt <= Date.now()) || !spendReady()) return window
   let base = readingBase[kind]
   if (!base || base.utilization !== window.utilization || base.resetsAt !== window.resetsAt) {
     base = readingBase[kind] = { utilization: window.utilization, resetsAt: window.resetsAt, at: Date.now() }
@@ -900,7 +901,7 @@ export function liveWindow(window, kind) {
   const per = perPercentOf(kind)
   const extra = per ? spendBetween(base.at) / per : 0
   if (!(extra > 0)) return window
-  return { ...window, utilization: Math.min(100, (window.utilization ?? 0) + extra), estimated: true }
+  return { ...window, utilization: Math.min(99.999, (window.utilization ?? 0) + extra), estimated: true }
 }
 
 function applyUsage(usage) {
@@ -1077,6 +1078,15 @@ function checkSchedules() {
 setInterval(checkSchedules, 10_000).unref?.()
 const FABLE_RESUME_PROMPT = "The Fable limit was reached, so this session moved to another model. Continue the work from where it stopped."
 const allSessions = new Set()
+function codexActivity() {
+  let running
+  for (const { store } of allSessions) {
+    if (store.engine !== "codex") continue
+    if (store.status === "running" || Object.keys(store.tasks).length) return true
+    running = false
+  }
+  return running
+}
 
 export const FABLE_FAMILIES = ["opus", "sonnet", "haiku"]
 // Only Opus tabs go back to Fable unless Sonnet or Haiku are switched on in its settings.
@@ -1232,7 +1242,7 @@ function applySharedUsage(usage                             ) {
 function startPlanPoll() {
   if (planPoll) return
   onSharedPlanUsage(applySharedUsage)
-  startSpendLedger()
+  startSpendLedger(working)
   void pollPlanUsage()
   // Not forced: forcing skips the shared cache, so every open window hit the endpoint itself and earned 429s.
   let ticks = 0
@@ -2701,6 +2711,10 @@ export function createSession(seed             ) {
       setStore("booting", true)
       setStore("localTools", [])
       setStore("quota", [])
+      setStore("codexStream", undefined)
+      setStore("compacting", false)
+      compactRequested = false
+      compactFailed = false
       setStore("speedOption", undefined)
       setStore("canFork", false)
       setStore("ready", false)
@@ -2935,6 +2949,7 @@ export function createSession(seed             ) {
       oc.client.close()
       oc = undefined
       ocPrompting = false
+      setStore("compacting", false)
       ocQueue.length = 0
       return
     }
@@ -3091,7 +3106,9 @@ export function createSession(seed             ) {
       }
     }
     const quota = (snapshot) => {
-      if (gen === generation && oc?.client === client) setStore("quota", quotaWindows(snapshot))
+      if (gen !== generation || oc?.client !== client) return
+      setStore("quota", quotaWindows(snapshot))
+      if (harness.id === "codex") startCodexLedger(codexActivity)
     }
     client = new AcpClient(store.cwd, {
       quota,
@@ -3109,7 +3126,10 @@ export function createSession(seed             ) {
       exit: (error) => {
         if (gen !== generation) return
         const was = oc
+        if (ocQueue.length) holdRefused(ocQueue.splice(0), false)
+        ocPrompting = false
         oc = undefined
+        setStore("compacting", false)
         log(`${harness.id} exited`, error)
         batch(() => {
           if (store.status === "running") finishTurn({ error })
@@ -3122,7 +3142,7 @@ export function createSession(seed             ) {
       },
     }, launch, harness.name)
     client.proc.once("close", () => bridge?.close())
-    oc = { client, agents: new Map(), id: resume ?? "", harness: harness.id, caps: {}, tools, bridge, baseline, contextQueue: [] }
+    oc = { client, agents: new Map(), id: resume ?? "", harness: harness.id, caps: {}, tools, bridge, baseline, contextQueue: [], finishedCompactions: new Set() }
     setStore("localTools", bridge ? tools.map((t) => t.name) : [])
     const learn = (result     ) => {
       if (!result || gen !== generation || oc?.client !== client) return
@@ -3610,6 +3630,7 @@ export function createSession(seed             ) {
         if (typeof update.used === "number") {
           liveBase = update.used
           liveOutput = 0
+          setStore("codexStream", undefined)
         }
         batch(() => {
           if (typeof update.used === "number" && update.size)
@@ -3629,12 +3650,27 @@ export function createSession(seed             ) {
         if (oc?.caps?.modes?.via === "config") return
         followPlan(update.currentModeId === "plan")
         return
-      case "compaction_update":
-        if (!replaying && update.status === "completed") emit("compacted")
-        // opencode and Codex compact the conversation on their own when it gets long.
-        if (update.status === "in_progress") pushNotice(`${harnessById(oc?.harness)?.name ?? "The harness"} is compacting the conversation…`, "info")
-        else if (update.status === "failed") pushNotice(`Compacting the conversation failed${update.error?.message ? `: ${update.error.message}` : ""}`, "warning")
+      case "compaction_update": {
+        if (replaying || !oc) return
+        const id = update.compactionId
+        if (id && oc.finishedCompactions.has(id)) return
+        if (update.status === "in_progress") {
+          oc.compaction = id
+          setStore("compacting", true)
+          return
+        }
+        if (id && oc.compaction && id !== oc.compaction) return
+        oc.compaction = undefined
+        if (id) oc.finishedCompactions.add(id)
+        setStore("compacting", false)
+        if (update.status === "completed") {
+          pushNotice("Session compacted", "compaction")
+          emit("compacted")
+        } else if (update.status === "failed") {
+          pushNotice(`Compacting the conversation failed${update.error?.message ? `: ${update.error.message}` : ""}`, "warning")
+        }
         return
+      }
       case "notice":
         if (update.title || update.description) pushNotice([update.title, update.description].filter(Boolean).join(": "), update.severity === "error" ? "error" : update.severity === "warning" ? "warning" : "info")
         return
@@ -3684,6 +3720,13 @@ export function createSession(seed             ) {
   }
 
   function sendOpencode(text        , extra           ) {
+    if (text.trim() === "/compact") {
+      if (oc.harness !== "codex" && !store.commands.some((cmd) => cmd.name === "compact"))
+        return pushNotice("This harness doesn't advertise a native /compact command.", "warning")
+      if (store.compacting || oc.manualCompact || ocQueue.some((item) => item.text === "/compact"))
+        return pushNotice("Compaction is already running or queued.", "info")
+      text = "/compact"
+    }
     if (store.resumeAt !== undefined) cancelAutoResume(api)
     const id = randomUUID()
     const running = store.status === "running"
@@ -3786,8 +3829,13 @@ export function createSession(seed             ) {
 
   async function promptOpencode() {
     const session = oc
-    if (!session || !ocQueue.length) return
-    const items = ocQueue.splice(0)
+    if (!session || ocPrompting || !ocQueue.length) return
+    // Never concatenate chat, attachments or deferred instructions with a
+    // native command. Codex recognizes /compact before its command list arrives.
+    const boundary = ocQueue.findIndex((item) => item.text === "/compact")
+    const compact = boundary === 0
+    const items = ocQueue.splice(0, compact ? 1 : boundary < 0 ? ocQueue.length : boundary)
+    session.manualCompact = compact
     const prompt        = []
     const harnessName = harnessById(session.harness)?.name ?? "This harness"
     for (const item of items) {
@@ -3798,7 +3846,7 @@ export function createSession(seed             ) {
       if (left.length) pushNotice(`${harnessName} can't take ${left.join(", ")} (no file to point it to): left out.`, "warning")
     }
     // A native slash command must be the first text block. Keep deferred context for the next chat turn.
-    const native = items.length === 1 && /^\/[\w-]+(?:\s|$)/.test(items[0].text) &&
+    const native = compact || items.length === 1 && /^\/[\w-]+(?:\s|$)/.test(items[0].text) &&
       store.commands.some((command) => command.name === items[0].text.split(/\s/)[0].slice(1))
     const { parts, note } = native ? {} : harnessInstructions(session)
     const queued = native ? 0 : session.contextQueue.length
@@ -3814,7 +3862,9 @@ export function createSession(seed             ) {
       rememberAgentMode()
     }
     const gen = generation
-    ensureTurn()
+    liveOutput = 0
+    liveBase = store.context?.tokens ?? 0
+    ensureTurn(new Set(items.map((item) => item.id)))
     let result
     let error
     let refused
@@ -3832,13 +3882,14 @@ export function createSession(seed             ) {
       if (HARNESS_AUTH_ERROR.test(error)) refused = "auth"
       else if ([-32600, -32601, -32602].includes(failure?.code)) refused = "params"
     } finally {
+      session.manualCompact = false
       if (gen === generation) ocPrompting = false
     }
     if (gen !== generation) return
     if (refused) {
       modeNote ??= pendingMode
       carryNote ??= carry
-      holdRefused(items, refused === "auth")
+      holdRefused([...items, ...ocQueue.splice(0)], refused === "auth")
     }
     if (result?.stopReason === "refusal") error = "The model refused to answer"
     if (result?.stopReason === "max_tokens") error = "Response hit the maximum output tokens"
@@ -3847,9 +3898,11 @@ export function createSession(seed             ) {
       if (turn && !turn.end) setStore("messages", (m) => m.id === turn.id, produce((m     ) => (m.outputTokens = result.usage.outputTokens)))
     }
     const interrupted = lastTurn()?.interrupted
+    if (compact || interrupted || error) setStore("compacting", false)
     finishTurn({ error: error && !interrupted ? error : undefined })
-    if (isLimitError(error) && !interrupted) armAutoResume(api, limitResetTime(error))
-    else if (error && !interrupted && isNetworkError(error)) armNetworkRetry(api)
+    // A retry prompt such as "continue" cannot reproduce a native command.
+    if (!compact && isLimitError(error) && !interrupted) armAutoResume(api, limitResetTime(error))
+    else if (!compact && error && !interrupted && isNetworkError(error)) armNetworkRetry(api)
     // A turn that went through: the limit and network try counts start again (as for Claude's result).
     else if (!error) resumeSucceeded(api)
     if (session.harness === "opencode") void syncOpencodeIds()
@@ -4154,8 +4207,15 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   function send(text        , extra            = {}) {
+    const compact = text.trim() === "/compact"
+    if (compact && (extra.images?.length || extra.attachments?.length || extra.pastes?.length))
+      return pushNotice("Send files or pasted content separately from /compact.", "warning")
+    if (compact && store.pause) return pushNotice("Resume this session before compacting it.", "info")
     // A message from the user: orchestrator mode's per-message count starts again.
-    if (text !== "Continue where you stopped." && text !== RESUME_PROMPT && text !== NETWORK_PROMPT) agentLimits.userMessage()
+    if (!compact && text !== "Continue where you stopped." && text !== RESUME_PROMPT && text !== NETWORK_PROMPT) {
+      agentLimits.userMessage()
+      if (compactFailed) compactRequested = compactFailed = false
+    }
     // Writing to a paused tab means: go on.
     if (store.pause && !(store.pause.interrupted && text === "Continue where you stopped.")) resume()
     // Like opencode: a new prompt deletes the reverted messages for good.
@@ -4210,14 +4270,17 @@ export function createSession(seed             ) {
       content.push({ type: "image", source: { type: "base64", media_type: image.mime, data: image.data } })
     content.push(...attachmentBlocks(extra.attachments ?? []))
     // A mode's instruction goes to the model once, with the first prompt after switching to it.
+    if (compact) compactRequested = true
     lastWork = Date.now()
     // The earlier conversation goes as a block of its own, before the message.
-    const carry = pendingCarry(1)
+    const carry = compact ? undefined : pendingCarry(1)
     if (carry) content.push({ type: "text", text: carry })
-    const forModel = [modeNote, text].filter(Boolean).join("\n\n")
-    carryNote = undefined
-    modeNote = undefined
-    rememberAgentMode()
+    const forModel = compact ? "/compact" : [modeNote, text].filter(Boolean).join("\n\n")
+    if (!compact) {
+      carryNote = undefined
+      modeNote = undefined
+      rememberAgentMode()
+    }
     content.push({ type: "text", text: forModel })
     current.input.push({
       type: "user",
@@ -4267,10 +4330,10 @@ export function createSession(seed             ) {
             session.client.close()
           } catch {}
           oc = undefined
+          ocPrompting = false
+          setStore("compacting", false)
           // Prompts that were waiting go out once the harness runs again (shown as not sent yet).
-          for (const item of ocQueue.splice(0)) unsent.push({ id: randomUUID(), text: item.text, extra: { images: item.images, attachments: item.attachments } })
-          setStore("messages", (list) => list.map((m) => (m.type === "user" && m.queued ? { ...m, queued: false, unsent: true } : m)))
-          saveUnsent()
+          if (ocQueue.length) holdRefused(ocQueue.splice(0), false)
           batch(() => {
             finishTurn({})
             saveAcpHistory(session)
@@ -5033,11 +5096,11 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   function lastTurn()                               {
-    const last = store.messages.findLast((m) => m.type === "assistant" || m.type === "user")
+    const last = store.messages.findLast((m) => m.type === "assistant" || (m.type === "user" && !(store.engine && m.queued)))
     return last?.type === "assistant" ? last : undefined
   }
 
-  function ensureTurn()                   {
+  function ensureTurn(delivered) {
     const existing = lastTurn()
     if (existing && !existing.end) return existing
     // The level this conversation runs on stays its own from here on.
@@ -5056,7 +5119,7 @@ export function createSession(seed             ) {
     }
     batch(() => {
       // Queued prompts are delivered once a new turn starts.
-      setStore("messages", (m) => m.type === "user" && !!m.queued, produce((m     ) => {
+      setStore("messages", (m) => m.type === "user" && !!m.queued && (!delivered || delivered.has(m.id)), produce((m     ) => {
         m.queued = false
         m.time = Date.now()
       }))
@@ -5149,6 +5212,7 @@ export function createSession(seed             ) {
   }
 
   function finishTurn(info                     = {}) {
+    setStore("codexStream", undefined)
     if (oc) setTimeout(saveAcpHistory, 0)
     thinkingEnds()
     subThinking.clear()
@@ -5192,25 +5256,29 @@ export function createSession(seed             ) {
         return
       }
     }
-    void refreshContext()
+    void refreshContext(!info.error && !turn?.interrupted)
     void refreshUsage()
   }
 
-  async function refreshContext() {
+  async function refreshContext(allowCompaction = false) {
+    const source = current
+    if (!source || store.engine) return
     try {
-      const usage = await current?.q.getContextUsage()
-      if (!usage || !usage.totalTokens) return
+      const usage = await source.q.getContextUsage()
+      if (source !== current || !usage?.totalTokens) return
       setStore("context", { tokens: usage.totalTokens, percent: Math.round(usage.percentage), max: usage.maxTokens })
     } catch (error) {
       log("context error", error)
+      return
     }
-    maybeCompact()
+    if (allowCompaction) maybeCompact()
   }
 
   /** "Small sessions": compact before the context grows into the expensive range. */
   let compactRequested = false
+  let compactFailed = false
   function maybeCompact() {
-    if (config.smallSessions === false) return
+    if (store.engine || oc || config.smallSessions === false) return
     const limit = config.compactAt ?? COMPACT_AT
     const tokens = store.context?.tokens ?? 0
     if (tokens < limit) {
@@ -5218,6 +5286,7 @@ export function createSession(seed             ) {
       return
     }
     if (compactRequested || store.status !== "idle" || store.compacting || !current) return
+    if (store.pause || store.resumeAt || store.authRequired || store.fatal || unsent.length || Object.keys(store.tasks).length) return
     compactRequested = true
     pushNotice(`Context passed ${Math.round(limit / 1000)}K tokens · compacting (small sessions)`, "info")
     send("/compact")
@@ -5327,8 +5396,10 @@ export function createSession(seed             ) {
           setStore("compacting", message.status === "compacting")
           if (message.permissionMode) setStore("mode", message.permissionMode)
         })
-        if (message.compact_result === "failed")
+        if (message.compact_result === "failed") {
+          compactRequested = compactFailed = true
           pushNotice(`Compaction failed${message.compact_error ? `: ${message.compact_error}` : ""}`, "error")
+        }
         return
       case "session_writes_lost":
         // Claude Code could not save (the disk or its quota is full): say so, the chat on screen is all there is.
@@ -5338,6 +5409,8 @@ export function createSession(seed             ) {
         )
         return
       case "compact_boundary": {
+        compactFailed = false
+        compactRequested = true
         const meta = message.compact_metadata ?? {}
         pushNotice(
           `Session compacted${meta.trigger === "auto" ? " automatically" : ""} · ${Number(meta.pre_tokens ?? 0).toLocaleString()} tokens summarized`,
@@ -5697,8 +5770,12 @@ export function createSession(seed             ) {
     liveOutput += chars / 4
     if (currentStreamMessage) noteSpend(currentStreamMessage, store.modelId, { output_tokens: Math.round(liveOutput) })
     // At most a few updates a second.
-    if (Date.now() - liveShown < 250 || !liveBase) return
+    if (Date.now() - liveShown < 250) return
     liveShown = Date.now()
+    if (store.engine === "codex" && !replaying && ocPrompting) {
+      setStore("codexStream", { since: store.codexStream?.since ?? liveShown, tokens: Math.round(liveOutput) })
+    }
+    if (!liveBase) return
     const tokens = Math.round(liveBase + liveOutput)
     setStore("context", (prev) => ({ tokens, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
   }

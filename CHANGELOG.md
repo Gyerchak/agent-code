@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.39.0 — 2026-12-19
+
+- Follow Codex weekly and rolling limits between whole percentage readings. Estimates use local token counts from this installation or box, including child threads, and show a ~ prefix. The sidebar shows tokens while the estimate is learning. Meter updates use no model calls.
+- Refresh active Codex usage about every 250 ms and Claude transcript usage about every 350 ms. The web app follows the selected tab twice a second during work. Provider polling stays at its existing rate.
+- Keep Codex in charge of its context window. Send /compact separately from queued chat and instructions, track native progress and restore open memories once on completion. Claude Code checks its small-session threshold after successful turns and skips paused sessions and background work.
+
 ## v5.38.0 — 2026-12-19
 
 - Pick up completed local builds in each idle window. The engine can replace itself on supported systems while keeping the terminal, the window's tabs and their order. Startup prompts run only once.

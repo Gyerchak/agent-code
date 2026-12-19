@@ -118,14 +118,14 @@ function saveCache() {
   }
 }
 
-async function pass() {
+async function pass(running) {
   if (busy) return
   busy = true
   const begun = Date.now()
   try {
     let changed = false
     // The whole list now and then (new transcripts); in between only the ones written in the last 15 minutes.
-    if (Date.now() - listedAt > 30_000) {
+    if (Date.now() - listedAt > (running ? 3000 : 20_000)) {
       listedAt = Date.now()
       const list = await transcriptList(projectsDir(), Date.now() - WEEK)
       for (const item of list) {
@@ -154,14 +154,16 @@ async function pass() {
   }
 }
 
-/** Start following the transcripts (once per process): every 2 s. */
-export function startSpendLedger() {
+/** Follow running agents closely, with slower idle checks for other windows. */
+export function startSpendLedger(working) {
   if (started) return
   started = true
   loadCache()
-  void pass()
-  const timer = setInterval(() => void pass(), 2000)
-  timer.unref?.()
+  async function tick() {
+    await pass(working())
+    setTimeout(tick, working() ? 350 : 2000).unref?.()
+  }
+  void tick()
 }
 
 /** API-price dollars Claude requests cost from `from` (ms) until `to` (now), every session on this computer. */

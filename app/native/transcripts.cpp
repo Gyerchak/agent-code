@@ -27,20 +27,47 @@ struct Job {
   napi_deferred promise{};
   std::string path, error, result;
   int64_t start{}, end{};
-  bool listing{}, tail{};
+  bool listing{}, tail{}, codex{};
 };
 
 const char *field(yyjson_val *obj, const char *name) {
   return yyjson_get_str(yyjson_obj_get(obj, name));
 }
 
-void record(yyjson_mut_doc *doc, yyjson_mut_val *rows, std::string_view line) {
-  if (!line.contains("\"usage\""sv) || !line.contains("\"assistant\""sv))
+void record(yyjson_mut_doc *doc, yyjson_mut_val *rows, std::string_view line,
+            bool codex) {
+  if (codex
+          ? !line.contains("\"token_count\""sv)
+          : !line.contains("\"usage\""sv) || !line.contains("\"assistant\""sv))
     return;
   Document in(yyjson_read(line.data(), line.size(), 0), yyjson_doc_free);
   if (!in)
     return;
   auto *entry = yyjson_doc_get_root(in.get());
+  if (codex) {
+    auto *payload = yyjson_obj_get(entry, "payload");
+    auto *limits = yyjson_obj_get(payload, "rate_limits");
+    auto *info = yyjson_obj_get(payload, "info");
+    auto type = field(entry, "type");
+    auto event = field(payload, "type");
+    auto pool = field(limits, "limit_id");
+    if (!type || type != "event_msg"sv || !event || event != "token_count"sv ||
+        !pool || pool != "codex"sv)
+      return;
+    auto *row = yyjson_mut_arr(doc);
+    yyjson_mut_arr_append(rows, row);
+    for (auto *value : {yyjson_obj_get(entry, "timestamp"),
+                        yyjson_obj_get(info, "total_token_usage"),
+                        yyjson_obj_get(info, "last_token_usage"),
+                        yyjson_obj_get(limits, "primary"),
+                        yyjson_obj_get(limits, "secondary")}) {
+      if (value)
+        yyjson_mut_arr_append(row, yyjson_val_mut_copy(doc, value));
+      else
+        yyjson_mut_arr_add_null(doc, row);
+    }
+    return;
+  }
   auto *message = yyjson_obj_get(entry, "message");
   auto *usage = yyjson_obj_get(message, "usage");
   auto type = field(entry, "type");
@@ -84,10 +111,10 @@ int64_t scan(Job &job, yyjson_mut_doc *doc, yyjson_mut_val *rows) {
       if (pos == chunk.npos)
         break;
       if (pending.empty())
-        record(doc, rows, chunk.substr(0, pos));
+        record(doc, rows, chunk.substr(0, pos), job.codex);
       else {
         pending.append(chunk.substr(0, pos));
-        record(doc, rows, pending);
+        record(doc, rows, pending, job.codex);
         pending.clear();
       }
       chunk.remove_prefix(pos + 1);
@@ -99,7 +126,7 @@ int64_t scan(Job &job, yyjson_mut_doc *doc, yyjson_mut_val *rows) {
   // The effort report historically includes the final line even without a
   // newline.
   if (!pending.empty() && job.tail)
-    record(doc, rows, pending);
+    record(doc, rows, pending, job.codex);
   return committed;
 }
 
@@ -182,10 +209,12 @@ void complete(napi_env env, napi_status status, void *data) {
   napi_delete_async_work(env, job->work);
 }
 
+template <bool Codex>
 napi_value dispatch(napi_env env, napi_callback_info info) {
   size_t argc = 4, len = 0;
   napi_value args[4], promise, name;
   auto job = std::make_unique<Job>();
+  job->codex = Codex;
   if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok ||
       argc != 4 ||
       napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
@@ -216,8 +245,12 @@ napi_value dispatch(napi_env env, napi_callback_info info) {
 
 napi_value init(napi_env env, napi_value exports) {
   napi_value fn;
-  napi_create_function(env, "read", NAPI_AUTO_LENGTH, dispatch, nullptr, &fn);
+  napi_create_function(env, "read", NAPI_AUTO_LENGTH, dispatch<false>, nullptr,
+                       &fn);
   napi_set_named_property(env, exports, "read", fn);
+  napi_create_function(env, "codex", NAPI_AUTO_LENGTH, dispatch<true>, nullptr,
+                       &fn);
+  napi_set_named_property(env, exports, "codex", fn);
   napi_create_function(env, "timeline", NAPI_AUTO_LENGTH, spend::create,
                        nullptr, &fn);
   napi_set_named_property(env, exports, "timeline", fn);

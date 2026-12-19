@@ -248,6 +248,8 @@ export function quotaWindows(snapshot) {
         name: primary ? name : [pool.label || pool.poolId, name].join(" · "),
         label: label || String(name).slice(0, 5),
         primary,
+        meterId: meter.meterId,
+        observedAt: Date.now(),
         utilization: Math.max(0, Math.min(100, meter.usedPercent)),
         resetsAt: Date.parse(meter.resetsAt) || undefined,
       })

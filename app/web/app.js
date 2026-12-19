@@ -508,15 +508,17 @@ function renderPanels() {
   $("tasks").innerHTML = (tab?.tasks ?? []).map((task) => `<div>● ${escape(task.description ?? task.type ?? "task")}</div>`).join("") || "<div>none running</div>"
 }
 
-/** The plan meters, to one decimal like the terminal's (readings plus the live estimate between them). */
+/** Provider readings and local estimates use the same notation as the terminal. */
 function renderUsage() {
   const limits = state.boot?.limits ?? {}
   const bar = (label, window) => {
     if (!window) return ""
-    const raw = window.resetsAt && window.resetsAt <= Date.now() ? 0 : (window.utilization ?? 0)
-    const used = window.hit || raw >= 100 ? 100 : Math.floor(raw * 10) / 10
+    const expired = window.resetsAt && window.resetsAt <= Date.now()
+    const used = expired ? 0 : window.hit ? 100 : (window.utilization ?? 0)
+    const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + Math.min(99.999, used).toFixed(3) : (Math.floor(used * 10) / 10).toFixed(1)
+    const learning = !expired && window.learningTokens ? `+${Number(window.learningTokens).toLocaleString()} tokens · calibrating · ` : ""
     const reset = window.resetsAt ? new Date(window.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : ""
-    return `<div>${escape(label)} ${used >= 100 ? "100" : used.toFixed(1)}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${reset ? `resets ${escape(reset)}` : ""}</div>`
+    return `<div>${escape(label)} ${percent}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${learning}${reset && !expired ? `resets ${escape(reset)}` : ""}</div>`
   }
   const box = $("usage")
   if (box && state.tab?.quota) {
@@ -592,17 +594,26 @@ function restoreView() {
   } catch {}
 }
 
-// The meters move every few seconds while the page is open.
-setInterval(() => {
-  if (!state.boot || document.visibilityState !== "visible") return
-  void get("web/limits")
-    .then((limits) => {
-      state.boot.limits = limits
-      renderUsage()
-      followBuild(limits.release)
-    })
-    .catch(() => {})
-}, 3000)
+// Only fetch the small local snapshot. Never overlap requests on slow links.
+let readingLimits = false
+let nextLimits = 0
+setInterval(async () => {
+  if (readingLimits || !state.boot || document.visibilityState !== "visible") return
+  if (state.tab?.status !== "running" && Date.now() < nextLimits) return
+  const key = state.active
+  readingLimits = true
+  try {
+    const limits = await get(`web/limits?tab=${encodeURIComponent(key ?? "")}`)
+    if (key !== state.active) return
+    state.boot.limits = limits
+    if (state.tab && state.tab.key === key && limits.model === state.tab.modelValue) state.tab.quota = limits.quota
+    renderUsage()
+    followBuild(limits.release)
+  } catch {} finally {
+    readingLimits = false
+    nextLimits = Date.now() + 1800
+  }
+}, 500)
 
 /** The terminal sidebar's control rows: a click, a right click and ctrl+click run the same commands as there. */
 function renderControls() {

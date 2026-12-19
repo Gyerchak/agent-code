@@ -1,4 +1,5 @@
 import { RGBA, TextAttributes } from "@opentui/core"
+import { displayQuota } from "../context/codexusage"
 import { isWindows } from "../context/platform"
 import os from "node:os"
 import { providerKind, providerName, providers, splitModel } from "../context/providers"
@@ -692,7 +693,7 @@ export function Prompt(props                                         ) {
   const kind = createMemo(() => providerKind(store.model))
   const roomForLimits = () => (props.home ? width() >= 70 : dimensions().width >= 60)
   const meters = createMemo(() => {
-    if (store.engine) return (store.quota ?? []).filter((item) => item.primary).slice(0, 2)
+    if (store.engine) return displayQuota(store).filter((item) => item.primary).slice(0, 2)
     if (kind() !== "anthropic" || !limits.available) return []
     return [
       limits.fiveHour && { ...liveWindow(limits.fiveHour, "fiveHour"), label: "5h" },
@@ -1150,11 +1151,12 @@ export function barUsed(window) {
   return window.resetsAt && window.resetsAt <= clock() ? 0 : window.utilization
 }
 
-/** "42.7%": the reading plus the estimate since it (see liveWindow), to one decimal. */
+/** Keep estimated values visibly distinct from provider readings. */
 export function usedText(window) {
-  // One decimal always (the width stays put while the meter moves); a full window says 100%.
   const used = barUsed(window)
-  return window.hit || used >= 100 ? "100%" : `${(Math.floor(used * 10) / 10).toFixed(1)}%`
+  if (window.resetsAt && window.resetsAt <= clock()) return "0.0%"
+  if (window.hit || used >= 100) return "100%"
+  return window.estimated ? `~${Math.min(99.999, used).toFixed(3)}%` : `${(Math.floor(used * 10) / 10).toFixed(1)}%`
 }
 
 /** Columns a footer UsageBar takes: "5h ▰▰▰▱▱▱ 42%" and, with `reset`, " 2h13m". */
@@ -1166,7 +1168,9 @@ function barLength(label, window, reset) {
 export function UsageBar(props                                                                             ) {
   const width = () => props.width ?? BAR_WIDTH
   const used = () => barUsed(props.window)
-  const filled = () => Math.min(width(), Math.round((used() / 100) * width()))
+  const eighths = () => Math.min(width() * 8, Math.round(used() * width() * 8 / 100))
+  const filled = () => Math.floor(eighths() / 8)
+  const partial = () => "▏▎▍▌▋▊▉".at(eighths() % 8 - 1)
   const color = () => (used() >= 90 ? theme.error : used() >= 75 ? theme.warning : theme.success)
   // `mini`: no room for the bar — the label and the percent only (reactive: the footer's room changes).
   return (
@@ -1179,8 +1183,8 @@ export function UsageBar(props                                                  
       }
     >
     <text fg={theme.textMuted} wrapMode="none" flexShrink={0}>
-      {props.label} <span style={{ fg: color() }}>{"▰".repeat(filled())}</span>
-      <span style={{ fg: theme.border }}>{"▱".repeat(width() - filled())}</span> {usedText(props.window)}
+      {props.label} <span style={{ fg: color() }}>{"▰".repeat(filled())}{eighths() % 8 ? partial() : ""}</span>
+      <span style={{ fg: theme.border }}>{"▱".repeat(width() - Math.ceil(eighths() / 8))}</span> {usedText(props.window)}
       <Show when={props.reset !== false && props.window.resetsAt && props.window.resetsAt > clock()}>
         <span style={{ fg: theme.textMuted }}> {shortReset(props.window.resetsAt )}</span>
       </Show>

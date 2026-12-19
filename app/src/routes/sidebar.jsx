@@ -18,6 +18,7 @@ import { actions, clock } from "../context/app"
 import { dialog } from "../ui/dialog"
 import { Spinner } from "../component/spinner"
 import { UsageBar } from "../component/prompt"
+import { displayQuota } from "../context/codexusage"
 import { FileTreeSection } from "../component/filetree"
 import { openChild, TASK_KINDS, taskEntries } from "./session"
 import { Slot } from "../plugin/slots"
@@ -135,7 +136,10 @@ function Meter(props                                             ) {
     <Show when={props.window}>
       {(w                       ) => (
         <box>
-          <UsageBar label={props.label} window={w()} width={18} reset={false} />
+          <UsageBar label={props.label} window={w()} width={Math.max(4, Math.min(18, 26 - props.label.length))} reset={false} />
+          <Show when={w().learningTokens && w().resetsAt > clock()}>
+            <text fg={theme.textMuted}>+{w().learningTokens.toLocaleString()} tokens · calibrating</text>
+          </Show>
           <Show when={!w().resetsAt || w().resetsAt  > clock()}>
             <text fg={theme.textMuted}>{resetsIn(w().resetsAt)}</text>
           </Show>
@@ -153,7 +157,7 @@ export function UsageSection() {
   const kind = createMemo(() => providerKind(store.model))
   return (
     <Switch>
-      <Match when={kind() === "anthropic" && limits.available && (limits.fiveHour || limits.week)}>
+      <Match when={!store.engine && kind() === "anthropic" && limits.available && (limits.fiveHour || limits.week)}>
         <Section title="Usage" right={<text fg={theme.textMuted}>{catalog.plan ? planTitle() : ""}</text>}>
           <Show when={limits.rolling !== false}>
             <Meter label="5-hour " window={liveWindow(limits.fiveHour, "fiveHour")} />
@@ -192,7 +196,7 @@ export function UsageSection() {
       </Match>
       <Match when={store.engine && store.quota?.length}>
         <Section title={store.engine === "codex" ? "Codex usage" : "Usage"}>
-          <For each={store.quota}>{(item) => <Meter label={item.name + " "} window={item} />}</For>
+          <For each={displayQuota(store)}>{(item) => <Meter label={item.name + " "} window={item} />}</For>
         </Section>
       </Match>
       <Match when={kind() === "go" && catalog.go}>

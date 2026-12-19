@@ -53,7 +53,23 @@ function parseLine(bytes, rows) {
     u.cache_read_input_tokens ?? 0, u.cache_creation_input_tokens ?? 0])
 }
 
-async function portableRead(file, start, end, tail) {
+export async function codexUsage(file, start, end) {
+  if (native?.codex) {
+    try { return JSON.parse(await native.codex(file, start, end, false)) }
+    catch (error) { log("native Codex usage", String(error)) }
+  }
+  return portableRead(file, start, end, false, (bytes, rows) => {
+    if (!bytes.includes('"token_count"')) return
+    let entry
+    try { entry = JSON.parse(bytes.toString("utf8")) } catch { return }
+    const p = entry?.payload
+    const limits = p?.rate_limits
+    if (entry?.type === "event_msg" && p?.type === "token_count" && limits?.limit_id === "codex")
+      rows.push([entry.timestamp, p.info?.total_token_usage, p.info?.last_token_usage, limits.primary, limits.secondary])
+  })
+}
+
+async function portableRead(file, start, end, tail, parse = parseLine) {
   const handle = await open(file, "r")
   let offset = start
   let rest = []
@@ -67,7 +83,7 @@ async function portableRead(file, start, end, tail) {
       let pos = 0
       for (let i; (i = data.indexOf(10, pos)) >= 0;) {
         const part = data.subarray(pos, i)
-        parseLine(rest.length ? Buffer.concat([...rest, part]) : part, rows)
+        parse(rest.length ? Buffer.concat([...rest, part]) : part, rows)
         rest = []
         pos = i + 1
         offset = at + pos
@@ -75,7 +91,7 @@ async function portableRead(file, start, end, tail) {
       if (pos < bytesRead) rest.push(data.subarray(pos))
       at += bytesRead
     }
-    if (tail && rest.length) parseLine(Buffer.concat(rest), rows)
+    if (tail && rest.length) parse(Buffer.concat(rest), rows)
     return { offset, rows }
   } finally { await handle.close() }
 }

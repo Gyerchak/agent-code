@@ -89,7 +89,8 @@ import {
 import { agentColor, setTheme, themeName, themeList, theme } from "./context/theme"
 import { log, logFile } from "./context/log"
 import { Logo } from "./component/logo"
-import { Prompt, setPromptText } from "./component/prompt"
+import { Prompt, setPromptText, usedText } from "./component/prompt"
+import { displayQuota } from "./context/codexusage"
 import { ModBand, ModStatus } from "./component/mods"
 import { cycleChild, openChild, Session, subagentParts, TASK_KINDS, taskEntries } from "./routes/session"
 import { dialog, DialogConfirm, DialogHost, DialogPrompt, DialogSelect, setDialogRefocus } from "./ui/dialog"
@@ -1298,7 +1299,7 @@ function DialogHarness() {
       add("Approval mode", stats.approval_mode, "Codex index")
       add("Branch", stats.git_branch, "Codex index")
     }
-    for (const meter of store.quota ?? []) add(meter.name, meter.utilization + "% used" + (meter.resetsAt ? " · resets " + new Date(meter.resetsAt).toLocaleString() : ""), "Usage")
+    for (const meter of displayQuota(store)) add(meter.name, usedText(meter) + " used" + (meter.resetsAt ? " · resets " + new Date(meter.resetsAt).toLocaleString() : ""), "Usage")
     add("Memory folder", memory.dir, "Local data")
     add("Memories", config.memoryUse === false ? "off" : listMemories(memory).length + " saved · " + openMemories(store.sessionID).length + " open", "Local data")
     if (store.engine) add("Local tools offered", tools.join(", ") || "none", "Local data")
@@ -2682,14 +2683,14 @@ function DialogSettings() {
     {
       key: "smallSessions",
       title: "Small sessions",
-      description: `auto-compact past ${Math.round((config.compactAt ?? 90_000) / 1000)}K tokens`,
+      description: `Claude Code auto-compacts past ${Math.round((config.compactAt ?? 90_000) / 1000)}K tokens · Codex manages its own context`,
       get: flag("smallSessions", true),
       set: write("smallSessions"),
     },
     {
       key: "backgroundCompaction",
       title: "Background compaction",
-      description: "prepare the summary early so compaction doesn't wait (unused ones still cost tokens)",
+      description: "Claude Code prepares a summary early (unused summaries still cost tokens)",
       get: flag("backgroundCompaction", false),
       set: write("backgroundCompaction"),
       restart: true,

@@ -15,6 +15,7 @@ import { stateDir } from "./paths"
 import { findBinary, openCommand, spawnOptions } from "./platform"
 // tabs before session: tabs.js has to load first (it imports session.js, which reaches back to it).
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
+import { displayQuota } from "./codexusage"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
 import { controlRows } from "./controls"
@@ -1615,7 +1616,7 @@ const WEB_SETTINGS = [
   { key: "subagents", title: "Subagents", fallback: true, restart: true },
   { key: "memoryUse", title: "Memory", fallback: true, restart: true },
   { key: "autoResume", title: "Auto-resume after a limit", fallback: true },
-  { key: "smallSessions", title: "Small sessions (auto-compact)", fallback: true },
+  { key: "smallSessions", title: "Claude Code auto-compaction", fallback: true },
 ]
 
 function webMessages(session) {
@@ -1675,12 +1676,17 @@ function webDialog() {
   return { open, dialog: open ? (dialogMirror() ?? { kind: "other" }) : undefined }
 }
 
+function webQuota(s) {
+  if (!s) return
+  const go = s.model?.startsWith("opencode-go/") && !s.engine
+  return go
+    ? ["rolling", "weekly", "monthly"].filter((key) => catalog.go?.[key]).map((key) => ({ name: key, ...catalog.go[key] }))
+    : s.engine ? displayQuota(s) : undefined
+}
+
 function webTab(session, full) {
   const s = session.store
-  const go = s.model?.startsWith("opencode-go/") && !s.engine
-  const quota = go
-    ? ["rolling", "weekly", "monthly"].filter((key) => catalog.go?.[key]).map((key) => ({ name: key, ...catalog.go[key] }))
-    : s.engine ? (s.quota ?? []) : undefined
+  const quota = webQuota(s)
   return {
     ...tabSummary(session),
     sessionId: s.sessionID,
@@ -1750,7 +1756,8 @@ async function webApi(request, response, url, parts, who) {
     // The plan meters alone (the page asks every few seconds while it is open): readings plus the live estimate.
     if (what === "limits") {
       const { limits, liveWindow } = await import("./session")
-      return json(response, 200, { release: webRelease(), fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
+      const tab = findSession(url.searchParams.get("tab") ?? "")?.store
+      return json(response, 200, { release: webRelease(), quota: webQuota(tab), model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
     }
     if (what === "boot") {
       const { agentList, limits, liveWindow } = await import("./session")
