@@ -1,4 +1,4 @@
-import { codexChildKey } from "./codexworkers.js"
+import { codexChildKey, workerCalls } from "./codexworkers.js"
 
 export function isSubagentTool(name) {
   return name === "Task" || name === "Agent"
@@ -9,6 +9,7 @@ export const TASK_KINDS = [
   { id: "subagent", title: "Subagents" },
   { id: "remote", title: "Remote agents" },
   { id: "shell", title: "Shell processes" },
+  { id: "tool", title: "Tools" },
   { id: "terminal", title: "Terminals (! commands)" },
   { id: "monitor", title: "Monitors" },
   { id: "workflow", title: "Workflows" },
@@ -16,6 +17,15 @@ export const TASK_KINDS = [
 ]
 
 export const isWorker = (entry) => entry.kind === "subagent" || entry.kind === "remote"
+
+// Keep active work visible. Replayed calls may not have timestamps, so use
+// their original order as a fallback rather than assigning a fictitious time.
+export function recentWork(entries, limit) {
+  const active = [], finished = []
+  for (const entry of entries) (entry.running ? active : finished).push(entry)
+  finished.sort((a, b) => (b.end || b.start || 0) - (a.end || a.start || 0) || b.order - a.order)
+  return [...active, ...finished.slice(0, Math.max(0, limit - active.length))]
+}
 
 export function workCounts(entries) {
   const workers = { running: 0, total: 0 }
@@ -53,8 +63,24 @@ export function subagentTitle(part) {
 }
 
 const working = (part) => part.status === "running" || part.status === "pending" || !!part.background
-const short = (value) => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 120) : ""
-const isShell = part => !part.terminalInteraction && (!!part.shell || /^(bash|exec_command|shell|shell_command|run_command|powershell)$/i.test(part.name))
+const short = (value) => typeof value === "string" ? value.slice(0, 512).replace(/\s+/g, " ").trim().slice(0, 120) : ""
+const isShell = part => !!part.shell || /^(bash|exec_command|shell|shell_command|run_command|powershell)$/i.test(part.name)
+
+// Launches belong in Subagents. Reads of an existing task or terminal are
+// updates to that work, not new tasks. Raw Codex records use snake_case.
+const launch = /^(?:agent|task|subagent|spawn_?agent)$/i
+const poll = /^(?:wait_?agent|write_stdin|bash_?output|task_?output)$/i
+
+// Tool titles can contain the entire request, including prompts, URLs or
+// credentials. Use the protocol name and, for files, just the basename.
+function toolLabel(part) {
+  const name = typeof part.name === "string" && /^[\w.:-]{1,120}$/.test(part.name) ? part.name : "Tool"
+  const label = name.startsWith("mcp__") ? name.replace(/^mcp__(.+?)__/, "$1 · ") : name
+  const file = part.input?.file_path ?? part.input?.filePath
+  if (typeof file !== "string" || !file || file.length > 4096 || /[?&#]|:\/\//.test(file)) return label
+  const base = file.slice(Math.max(file.lastIndexOf("/"), file.lastIndexOf("\\")) + 1)
+  return base ? (label + " · " + short(base)).slice(0, 120) : label
+}
 
 function workerEntry(part, row, task, nested) {
   const name = short(row?.agent_nickname) || short(part?.input?.subagent_type) || short(row?.agent_role)
@@ -92,23 +118,30 @@ export function taskEntries(store, indexed = []) {
   const entries = []
   const seen = new Set()
   function addTool(part, owner = null, childId, finished) {
+    if (!part.id) return
+    const task = live.size ? live.get(part.id) : undefined
+    if (task?.task.worker || launch.test(part.name)) return
+    if (part.terminalInteraction || poll.test(part.name)) {
+      if (task) live.delete(part.id)
+      return
+    }
     const kind = isShell(part) ? "shell"
-      : part.name === "Monitor" ? "monitor" : /workflow/i.test(part.name) ? "workflow" : undefined
-    if (!kind || !part.id) return
+      : part.name === "Monitor" ? "monitor" : /workflow/i.test(part.name) ? "workflow" : "tool"
     const key = owner ? "tool:child/" + encodeURIComponent(childId) + "/" + part.id : "tool:" + part.id
     if (seen.has(key)) return
     seen.add(key)
-    const command = part.input?.command || part.input?.cmd || part.title || part.name
-    const title = kind === "shell" ? "$ " + short(String(command)) : short(part.input?.description || part.input?.name || part.name)
-    const task = live.get(part.id)
+    const title = kind === "tool" ? toolLabel(part) : kind === "shell"
+      ? "$ " + short(String(part.input?.command || part.input?.cmd || part.title || part.name))
+      : short(part.input?.description || part.input?.name || part.name)
     const running = !!task || (working(part) && !finished)
+    const detail = kind === "tool" ? undefined : short(part.taskSummary || part.childTitle || part.input?.description)
     entries.push({
       kind, key, title, owner, childId, toolId: part.id, running,
       failed: part.status === "error" || !!part.result?.exitCode,
-      detail: short(part.taskSummary || part.childTitle || part.input?.description) || (part.result?.exitCode != null ? "exit " + part.result.exitCode : undefined),
+      detail: detail || (part.result?.exitCode != null ? "exit " + part.result.exitCode : undefined),
       task: task?.id, start: part.start || task?.task.start, end: running ? undefined : part.end || (finished > 0 ? finished : undefined),
     })
-    live.delete(part.id)
+    if (task) live.delete(part.id)
   }
   for (const message of store.messages) {
     if (message.type === "shell") entries.push({ kind: "terminal", key: "shell:" + message.id, title: "! " + short(message.command),
@@ -143,7 +176,7 @@ export function taskEntries(store, indexed = []) {
     }
     // Codex can publish a worker to the local thread index before ACP
     // delivers its first event. A matching live call wins over the index.
-    for (const item of row?.shells ?? []) addTool(item, entry.key, childId, finished)
+    if (row) for (const item of workerCalls(row)) addTool(item, entry.key, childId, finished)
   }
   for (const { id, task } of live.values()) {
     entries.push({ kind: task.worker ? "subagent" : kindOf(task.type), key: "task:" + id, title: task.description || task.type || "Task", running: true, detail: task.type, task: id, start: task.start })
@@ -165,7 +198,7 @@ export function taskOutput(store, entry) {
     for (const msg of messages) {
       const part = msg.parts?.find(p => p.type === "tool" && p.id === toolId)
       if (part) return {
-        command: part.input?.command ?? part.input?.cmd,
+        command: entry.kind === "shell" ? part.input?.command ?? part.input?.cmd : undefined,
         output: [...new Set([part.output, part.taskSummary, part.error].filter(Boolean))].join("\n"),
       }
     }

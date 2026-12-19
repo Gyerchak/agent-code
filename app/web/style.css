@@ -180,6 +180,10 @@ textarea#input { width: 100%; resize: none; border: 0; outline: none; background
   cursor: pointer;
 }
 .controls .ctl .ctl-options:hover { background: var(--element); }
+.controls .ctl .ctl-delivery {
+  display: flex; gap: 8px; align-items: baseline; flex: 1;
+  padding: 0; border: 0; background: transparent; text-align: left;
+}
 .bar i.warn { background: var(--warning); } .bar i.bad { background: var(--error); }
 .row-buttons { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .row-buttons button, .row-buttons input { background: var(--element); border: 1px solid var(--border); border-radius: 9px; padding: 6px 10px; outline: none; }

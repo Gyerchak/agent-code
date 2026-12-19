@@ -60,7 +60,8 @@ Open `/models`, choose a model, then press **Tab** to pick Chat, Build or Plan. 
 | Return to a conversation | `/sessions` |
 | See what workers are doing | `/workflow` or the **Workflow** button |
 | Compare main and worker usage by provider | `/spend` |
-| Change Codex follow-up delivery | `/queue` |
+| Inspect tools and shell calls | `/tasks` |
+| Queue Codex messages or steer an active turn | **Follow-ups** above **Auto-resume**, or `/queue` |
 | Open a browser window | `acode-web` from your terminal |
 | Pair a phone | `/remote` → enable the server → scan the pairing QR |
 

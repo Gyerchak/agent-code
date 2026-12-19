@@ -1,9 +1,9 @@
 // Native slash commands always have their own queue boundaries. This policy
 // applies only to messages a person submits from a composer or dictation.
 export const followupModes = [
-  { value: "queue", title: "Queue in order", description: "Default · one turn per message when ready. Uses tokens." },
-  { value: "hold", title: "Hold for my next message", description: "Save locally until your next idle send." },
-  { value: "steer", title: "Steer active turn", description: "Text only. Uses tokens." },
+  { value: "queue", title: "Queue in order", description: "Default · send each message as a new turn when ready." },
+  { value: "steer", title: "Steer mid-turn", description: "Add text to ongoing work. Queue if unavailable." },
+  { value: "hold", title: "Hold for later", description: "Keep locally until your next idle send or explicit release." },
 ]
 
 export function followupMode(value) {
@@ -35,7 +35,7 @@ export function supportsSteering(hello) {
 }
 
 export async function steerText(session, text) {
-  if (!session?.steering || session.harness !== "codex") return "hold"
+  if (!session?.steering || session.harness !== "codex") return "queue"
   try {
     const result = await session.client.request("_session/steering", {
       sessionId: session.id,
@@ -43,10 +43,10 @@ export async function steerText(session, text) {
       _meta: { steering: { idleBehavior: "promptRequired" } },
     }, 30_000)
     if (result?.outcome === "injected") return "steered"
-    if (result?.outcome === "promptRequired") return "hold"
+    if (result?.outcome === "promptRequired") return "queue"
   } catch (error) {
     // Unknown method / invalid parameters are refusals before delivery.
-    if ([-32601, -32602].includes(error?.code)) return "hold"
+    if (error?.notSent || [-32601, -32602].includes(error?.code)) return "queue"
   }
   // Losing an acknowledgement must never cause automatic replay.
   return "unknown"

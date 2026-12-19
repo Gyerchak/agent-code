@@ -26,7 +26,7 @@ import { quotaWindows, AcpClient, acpToolProgress, acpToolInput, acpToolName, op
 import { attachmentMeta } from "./attachments"
 import { modPlugins, modsShows } from "./mods"
 import { billingLabel, catalog, codexContext, modelMeta, setCatalog, SUBAGENT_TIERS, tierModels } from "./catalog"
-import { config, saveConfig } from "./config"
+import { config, saveConfig, syncQueuePreference } from "./config"
 import { effectiveLimit, formatLimit, limitChoice } from "./contextlimit"
 import { VARIANT } from "./local"
 import { log } from "./log"
@@ -45,7 +45,8 @@ import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspe
 import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { isSubagentTool } from "./tasklist"
-import { followupMode, nextPromptBatch, steerText, supportsSteering } from "./followups"
+import { nextPromptBatch, steerText, supportsSteering } from "./followups"
+import { currentFollowupMode } from "./queueconfig"
 export { isSubagentTool } from "./tasklist"
 import { codexDollars } from "./codexcost"
 import { reasoningActivity, reasoningForTurn } from "./transcriptparts"
@@ -3311,6 +3312,9 @@ export function createSession(seed             ) {
       exit: (error) => {
         if (gen !== generation) return
         const was = oc
+        const recover = was?.harness === "codex" && store.ready && ocQueue.length &&
+          !store.authRequired && !store.pause && !store.resumeAt && !store.revert && !lastTurn()?.interrupted &&
+          !unsent.some(item => !item.followup)
         disconnectChildren(was)
         holdWaitingAcp(was)
         ocPrompting = false
@@ -3325,6 +3329,12 @@ export function createSession(seed             ) {
         })
         // The kept chat (DeepSeek Harness can't reload its own) gets the turn that just ended too.
         saveHistory(was)
+        // Only the unsent tail survives a dropped adapter. Never synthesize
+        // a "continue" or replay the turn whose acknowledgement was lost.
+        if (recover) setTimeout(() => {
+          if (!disposed && gen === generation && !oc && !store.pause && !store.authRequired && store.resumeAt === undefined &&
+              unsent.some(item => !item.followup)) void reviveHarness()
+        }, 500).unref?.()
       },
     }, launch, harness.name)
     client.proc.once("close", () => { quotaSync?.close(); bridge?.close() })
@@ -4129,28 +4139,44 @@ export function createSession(seed             ) {
       store.commands.some((command) => command.name === text.split(/\s/)[0].slice(1))
   }
 
-  function settleFollowup(id, state) {
+  function settleFollowup(id, state, disconnecting = false) {
     const index = unsent.findIndex((item) => item.id === id && item.followup === "steering")
     if (index < 0) return
     const accepted = state === "steered"
-    const { text } = unsent[index]
-    if (accepted) unsent.splice(index, 1)
+    const { text, extra } = unsent[index]
+    const queue = state === "queue"
+    if (accepted || queue) unsent.splice(index, 1)
     else unsent[index].followup = state
-    setStore("messages", (m) => m.id === id, { followup: state, unsent: !accepted })
+    if (queue) {
+      // The adapter explicitly declined insertion. This message preceded
+      // any prompts that arrived while its acknowledgement was pending.
+      ocQueue.unshift({ id, text, pastes: extra.pastes, images: [], attachments: [] })
+    }
+    setStore("messages", (m) => m.id === id, { followup: queue ? undefined : state, unsent: !accepted && !queue, queued: queue })
     saveUnsent()
     if (accepted && ocPrompting) liveTokens(text.length, true)
     if (state === "unknown") pushNotice("Codex did not confirm delivery. Check the conversation before resending.", "warning")
+    if (disconnecting || !oc || ocPrompting || !ocQueue.length) return
+    // The original turn can finish before the steering response arrives.
+    if (store.pause || store.resumeAt !== undefined || store.authRequired || store.fatal) {
+      holdRefused(ocQueue.splice(0), !!store.authRequired)
+      return
+    }
+    setStore("status", "running")
+    void promptOpencode()
   }
 
   function deferFollowup(text, extra) {
     if (oc?.harness !== "codex" || !extra.manual || nativeCommand(text)) return false
-    const mode = followupMode(config.codexQueue).value
+    syncQueuePreference()
+    const mode = currentFollowupMode()
     if (mode === "queue" || !(ocPrompting || store.status === "running")) return false
     // Never let an injection overtake older waiting messages or run during a
-    // native command. Keep files intact for the normal attachment converter.
+    // native command. Files and unsupported messages follow normal FIFO.
     const steer = mode === "steer" && oc.steering && ocPrompting && !oc.command && !store.compacting &&
       !store.pause && !store.revert && !lastTurn()?.interrupted && !ocQueue.length && !unsent.length &&
       !extra.images?.length && !extra.attachments?.length && !!text.trim() && !text.trimStart().startsWith("/")
+    if (mode === "steer" && !steer) return false
     const id = holdUnsent(text, extra, true, steer ? "steering" : "hold")
     if (steer) {
       const session = oc
@@ -4201,8 +4227,9 @@ export function createSession(seed             ) {
     }
     if (store.resumeAt !== undefined) cancelAutoResume(api)
     const id = randomUUID()
-    const running = ocPrompting || store.status === "running"
-    if (!running && oc.harness === "codex" && extra.manual && !nativeCommand(text)) takeFollowups()
+    const running = ocPrompting || store.status === "running" || unsent.some(item => item.followup === "steering")
+    if (!running && oc.harness === "codex" && extra.manual && !nativeCommand(text))
+      takeFollowups(false, currentFollowupMode() === "hold")
     const files = [...text.matchAll(/(?:^|\s)@([^\s]+)/g)].map((match) => match[1])
     batch(() => {
       setStore("messages", (list) => [
@@ -4317,7 +4344,7 @@ export function createSession(seed             ) {
 
   function holdWaitingAcp(session) {
     clearTimeout(wakeTimer)
-    for (const item of unsent) if (item.followup === "steering") settleFollowup(item.id, "unknown")
+    for (const item of unsent) if (item.followup === "steering") settleFollowup(item.id, "unknown", true)
     // Keep only prompts known not to have been admitted. A request that was
     // in progress when the transport died may already have run tools.
     const wait = session?.busyWait
@@ -4365,6 +4392,7 @@ export function createSession(seed             ) {
   async function promptOpencode() {
     const session = oc
     if (!session || ocPrompting || !ocQueue.length) return
+    if (session.harness === "codex" && unsent.some(item => item.followup === "steering")) return
     // Keep native commands separate from neighbouring messages and deferred
     // instructions. Codex recognizes /compact before its command list arrives.
     const { native, count } = nextPromptBatch(ocQueue, session.harness, nativeCommand)
@@ -4440,7 +4468,7 @@ export function createSession(seed             ) {
       error = errorMessage(failure)
       // Refused before the harness took it (JSON-RPC invalid request/params, unknown method) or for want of a login.
       if (!session.progress && HARNESS_AUTH_ERROR.test(error)) refused = "auth"
-      else if (!dispatch.submitted || (!session.progress && [-32600, -32601, -32602].includes(failure?.code))) refused = "params"
+      else if (!dispatch.submitted || failure?.notSent || (!session.progress && [-32600, -32601, -32602].includes(failure?.code))) refused = "params"
     } finally {
       session.manualCompact = false
       if (gen === generation) ocPrompting = false

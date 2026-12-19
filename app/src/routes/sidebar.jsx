@@ -1,9 +1,9 @@
 import { thinkingText } from "../context/usagebreakdown.js"
-import { workCounts } from "../context/tasklist"
+import { recentWork, workCounts } from "../context/tasklist"
 import { ControlHint, PlanRow } from "../component/control-row"
 import { TextAttributes } from "@opentui/core"
 import { accessEngineName } from "../context/access"
-import { scheduleControls, showFableControls } from "../context/controls"
+import { followupControl, scheduleControls, showFableControls } from "../context/controls"
 import os from "node:os"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js"
@@ -265,12 +265,7 @@ export function TasksSection(props) {
   const entries = createMemo(() => props.entries ?? taskEntries())
   const running = createMemo(() => entries().filter((entry) => entry.running).length)
   const counts = createMemo(() => workCounts(entries()))
-  // Keep the session overview short even after dozens of worker launches.
-  const visible = createMemo(() => {
-    if (props.full || entries().length <= 4) return entries()
-    const active = entries().slice(0, running())
-    return active.length >= 4 ? active : [...active, ...entries().slice(-(4 - active.length))]
-  })
+  const visible = createMemo(() => recentWork(entries(), props.full ? 40 : 4))
   const groups = createMemo(() =>
     TASK_KINDS.map((kind) => ({ ...kind, items: visible().filter((entry) => entry.kind === kind.id) })).filter((group) => group.items.length),
   )
@@ -308,7 +303,7 @@ export function TasksSection(props) {
           )}
         </For>
         <Show when={visible().length < entries().length}>
-          <text fg={theme.primary} onMouseUp={() => runCommand("tasks.list")}>View all work ›</text>
+          <text fg={theme.primary} onMouseUp={() => runCommand("tasks.all")}>View all work ›</text>
         </Show>
       </Section>
     </Show>
@@ -583,6 +578,7 @@ function engineLabel() {
 
 export function SidebarFooter() {
   const dimensions = useTerminalDimensions()
+  const followup = createMemo(() => followupControl(store))
   const [hint, setHint] = createSignal()
   const hints = {
     show: read => setHint(() => read),
@@ -600,6 +596,7 @@ export function SidebarFooter() {
         <ResumeRow />
         <StopAfterRow />
         <PauseBar />
+        <Show when={followup()}>{row => <PlanRow {...row()} color={theme[row().color]} />}</Show>
         <AutoResumeToggle />
         <Show when={showFableControls(store)}>
           <FableFallbackToggle />

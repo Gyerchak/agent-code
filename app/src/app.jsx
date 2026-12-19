@@ -1,7 +1,8 @@
-import { isWorker, workCounts, taskOutput } from "./context/tasklist"
+import { isWorker, recentWork, workCounts, taskOutput } from "./context/tasklist"
 import { openWeekly } from "./component/weekly"
 import { Workflow } from "./component/workflow"
 import { followupMode, followupModes } from "./context/followups"
+import { currentFollowupMode, setFollowupMode } from "./context/queueconfig"
 import { freezeEntry, weeklyLabel } from "./context/weekly"
 import { copyText } from "./context/clipboard"
 import { forgetConversation, memoryEnabled, readConversation } from "./context/conversations"
@@ -1905,6 +1906,8 @@ function TaskDetails(props) {
 /** Keep all launch paths on the same live list, with local filters for each view. */
 function DialogTasks(props) {
   const dimensions = useTerminalDimensions()
+  const [query, setQuery] = createSignal("")
+  const [limit, setLimit] = createSignal(60)
   const [section, setSection] = createSignal(props.section ?? "all")
   const [useSaved, setUseSaved] = createSignal(!props.section)
   const tasks = createMemo(() => section() === "all" ? taskEntries() : taskEntries().filter(entry => isWorker(entry) === (section() === "workers")))
@@ -1927,6 +1930,7 @@ function DialogTasks(props) {
     return kinds.length ? kinds : undefined
   }
   const setShown = (kinds) => {
+    setLimit(60)
     if (!useSaved()) return setLocalKinds(kinds)
     config.taskKinds = kinds && kinds.length && kinds.length < TASK_KINDS.length ? kinds : undefined
     saveConfig()
@@ -1935,7 +1939,17 @@ function DialogTasks(props) {
   const options = createMemo(() => {
     const entries = tasks()
     const filter = shown()
-    const visible = filter ? entries.filter((entry) => filter.includes(entry.kind)) : entries
+    // Search all calls before instantiating rows. A long coding conversation
+    // can contain thousands of tool invocations.
+    const terms = query().toLowerCase().split(/\s+/).filter(Boolean)
+    const matches = entries.filter(entry => {
+      if (filter && !filter.includes(entry.kind)) return false
+      if (!terms.length) return true
+      const kind = TASK_KINDS.find(k => k.id === entry.kind)?.title
+      const haystack = [kind, entry.title, entry.detail, entry.running ? "running" : "finished"].join(" ").toLowerCase()
+      return terms.every(term => haystack.includes(term))
+    })
+    const visible = recentWork(matches, limit())
     const detailWidth = Math.max(8, Math.min(42, Math.floor(dimensions().width / 3)))
     const rows = visible.map((entry) => ({
         title: entry.title,
@@ -1964,7 +1978,9 @@ function DialogTasks(props) {
             ...(filter ? [{ title: "All types", value: "kind:all", category: "Show", side: false, gutter: <text fg={theme.textMuted}>{" ↺ "}</text> }] : []),
           ]
         : []
-    return [...rows, ...filters]
+    if (matches.length > visible.length)
+      rows.push({ title: "Show older work", value: ":more", category: "History", footer: (matches.length - visible.length) + " more", side: false })
+    return terms.length ? rows : [...rows, ...filters]
   })
   const only = (option) => {
     if (!option.value.startsWith("kind:") || option.value === "kind:all") return
@@ -1975,9 +1991,11 @@ function DialogTasks(props) {
       title={title()}
       memoryKey={"tasks." + section()}
       workList
+      search={text => { setQuery(text); setLimit(60) }}
       tabs={[{ key: "all", title: "All" }, { key: "workers", title: "Subagents" }, { key: "other", title: "Tasks" }]}
       tab={section()}
       onTab={key => {
+        setLimit(60)
         setUseSaved(false)
         setLocalKinds(undefined)
         setSection(key)
@@ -1986,6 +2004,7 @@ function DialogTasks(props) {
       emptyText={section() === "workers" ? "No subagents in this session" : "No tasks in this session"}
       side={{ label: "only", run: only }}
       onSelect={(option) => {
+        if (option.value === ":more") return setLimit(n => n + 60)
         if (option.value === "kind:all") return setShown(undefined)
         if (option.value.startsWith("kind:")) {
           const kind = option.value.slice(5)
@@ -2794,21 +2813,28 @@ function DialogSavedSettings() {
   )
 }
 
+function selectCodexDelivery(tab, value) {
+  const { mode, released } = setFollowupMode(value, tab)
+  const option = followupMode(mode)
+  const message = released ? `Queued ${released} held message${released === 1 ? "" : "s"} in order.` : option.description
+  toast.show({ variant: "info", title: option.title, message, duration: 3500 })
+}
+
 function DialogCodexQueue() {
   const tab = active()
-  const current = followupMode(config.codexQueue).value
-  const unavailable = () => tab.store.engine === "codex" && tab.store.ready && !tab.store.canSteer
+  const unavailable = () => !tab.store.ready || !tab.store.canSteer
   const ready = () => tab.store.messages.filter(m => m.followup === "hold").length
   const held = () => tab.store.messages.filter((m) => m.followup === "hold" || m.followup === "unknown").length
   return (
     <DialogSelect
       title="Codex follow-ups during a turn"
-      current={current}
+      current={currentFollowupMode()}
       options={[
         ...followupModes.map((mode) => ({
           ...mode,
-          gutter: <text fg={mode.value === current ? theme.success : theme.textMuted}>{mode.value === current ? "[x]" : "[ ]"}</text>,
-          footer: mode.value === "steer" && unavailable() ? "unavailable · holds" : undefined,
+          description: mode.value === "queue" && ready() ? `Also release ${ready()} held message${ready() === 1 ? "" : "s"} into the queue.` : mode.description,
+          gutter: <text fg={mode.value === currentFollowupMode() ? theme.success : theme.textMuted}>{mode.value === currentFollowupMode() ? "[x]" : "[ ]"}</text>,
+          footer: mode.value === "steer" && unavailable() ? "unavailable · queues" : undefined,
         })),
         ...(ready() ? [{ value: "release", title: "Queue held messages", footer: String(ready()), description: "Send in order, starting when free. Uses tokens." }] : []),
         ...(held() ? [{ value: "discard", title: "Discard local notes…", footer: String(held()), description: "this session only" }] : []),
@@ -2830,10 +2856,10 @@ function DialogCodexQueue() {
             }}
           />
         ))
-        config.codexQueue = option.value
-        saveConfig()
+        if (option.value === "steer" && unavailable())
+          return toast.show({ variant: "warning", message: "This Codex connection cannot steer an active turn. Choose Queue to send when ready." })
+        selectCodexDelivery(tab, option.value)
         dialog.pop()
-        toast.show({ variant: "info", title: option.title, message: option.description, duration: 5000 })
       }}
     />
   )
@@ -2971,7 +2997,7 @@ function DialogSettings() {
       gutter: <text fg={setting.get() ? theme.success : theme.textMuted}>{setting.get() ? "[x]" : "[ ]"}</text>,
       // Saving, restoring and resetting the settings are actions, not switches.
       ...(setting.key === "transcriptDetail" ? { footer: transcriptDetail(), gutter: <text fg={theme.textMuted}>{" ≡ "}</text> } : {}),
-      ...(setting.key === "codexQueue" ? { footer: followupMode(config.codexQueue).title, gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
+      ...(setting.key === "codexQueue" ? { footer: followupMode(currentFollowupMode()).title, gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
       ...(setting.key === "context.limit" ? { footer: limitSummary(store), gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
       ...(setting.key === "autoResumeMode" ? { footer: config.autoResumeMode === "one" ? "one at a time" : "all at once", gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> } : {}),
       ...(setting.key === "access" ? { footer: accessEngineName(store), gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
@@ -4170,8 +4196,8 @@ export function App() {
       run: () => dialog.replace(() => <Workflow entries={taskEntries()} />, undefined, "xlarge") },
     { id: "tasks.all", title: "All session work", palette: false, category: "Session", run: () => dialog.replace(() => <DialogTasks section="all" />, undefined, "large") },
     { id: "tasks.workers", title: "Subagents", slash: "workers", category: "Session", run: () => dialog.replace(() => <DialogTasks section="workers" />, undefined, "large") },
-    { id: "tasks.other", title: "Background tasks", slash: "background-tasks", category: "Session", run: () => dialog.replace(() => <DialogTasks section="other" />, undefined, "large") },
-    { id: "tasks.list", title: "Tasks (subagents and background)", category: "Session", slash: "tasks", slashAliases: ["agents-running", "bashes"], run: () => dialog.replace(() => <DialogTasks />, undefined, "large") },
+    { id: "tasks.other", title: "Tools and processes", slash: "background-tasks", category: "Session", run: () => dialog.replace(() => <DialogTasks section="other" />, undefined, "large") },
+    { id: "tasks.list", title: "Tasks (subagents, tools and processes)", category: "Session", slash: "tasks", slashAliases: ["agents-running", "bashes"], run: () => dialog.replace(() => <DialogTasks />, undefined, "large") },
     {
       id: "config.reload",
       title: "Reload configuration",
@@ -4354,6 +4380,15 @@ export function App() {
     { id: "mods.list", title: "Mods", category: "System", slash: "mods", enabled: claudeHosted, run: () => dialog.replace(() => <DialogMods />, undefined, "large") },
     { id: "settings.show", title: "Settings", category: "System", slash: "settings", slashAliases: ["config", "options"], run: () => dialog.replace(() => <DialogSettings />, undefined, "large") },
     { id: "codex.queue", title: "Codex follow-ups", category: "Session", slash: "queue", enabled: () => nativeEngine() === "codex", run: () => dialog.replace(() => <DialogCodexQueue />, undefined, "large") },
+    {
+      id: "codex.queue.toggle", title: "Switch Codex follow-ups between Queue and Steer", category: "Session",
+      enabled: () => nativeEngine() === "codex",
+      run: () => {
+        const tab = active()
+        if (!tab.store.ready || !tab.store.canSteer) return runCommand("codex.queue")
+        selectCodexDelivery(tab, currentFollowupMode() === "queue" ? "steer" : "queue")
+      },
+    },
     { id: "tab.next", title: "Next tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(1) },
     { id: "tab.prev", title: "Previous tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(-1) },
     {

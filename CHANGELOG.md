@@ -1,5 +1,12 @@
 # Changelog
 
+## v5.52.0 — 2026-12-19
+
+- **Follow-ups** above Auto-resume shows how Codex handles the next message. Queue is the default. Left-click to switch between Queue and Steer on supported adapters. Right-click or use `/queue` for all modes, including Hold.
+- Windows sharing settings now follow the same delivery choice. Choosing Queue releases confirmed held notes on the selected tab. When the adapter declines mid-turn input, Agent Code queues the message in order. A lost acknowledgement stays marked uncertain.
+- Recover unsent queued messages when a Codex adapter disconnects. The interrupted turn is never automatically repeated by this recovery.
+- Tasks now includes tool calls from the main conversation and its workers. Search the full history or open older results in batches. Worker launches and terminal polling do not inflate the task count.
+
 ## v5.51.0 — 2026-12-19
 
 - Open **Workflow** in the sidebar or type `/workflow` to see worker relationships, overlapping activity and peak concurrency. The monitor uses local events and sends no model prompts.

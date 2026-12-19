@@ -2,7 +2,8 @@ import { claudeAvailable } from "./claudesdk"
 import { currentClaudeModels, modelOrder } from "./modelpicker"
 import { transcriptParts } from "./transcriptparts"
 import { workflowSnapshot } from "./workflow"
-import { followupNotes, followupMode, followupModes } from "./followups"
+import { followupNotes, followupModes } from "./followups"
+import { currentFollowupMode, setFollowupMode } from "./queueconfig"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes, X509Certificate } from "node:crypto"
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -21,7 +22,7 @@ import { findBinary, openCommand, spawnOptions } from "./platform"
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
 import { displayQuota, indexedChildren } from "./codexusage"
 import { sessionUsage } from "./apivalue"
-import { isWorker, taskEntries, taskOutput } from "./tasklist"
+import { isWorker, recentWork, taskEntries, taskOutput } from "./tasklist"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
@@ -699,10 +700,11 @@ async function handleApi(request, response, url, who) {
           return json(response, 200, { ok: true, released })
         }
         if (!followupModes.some(mode => mode.value === body.mode)) return json(response, 400, { error: "Unknown queue mode" })
-        config.codexQueue = body.mode
-        saveConfig()
+        if (body.mode === "steer" && !session.store.canSteer)
+          return json(response, 409, { error: "This Codex adapter does not support mid-turn messages." })
+        const change = setFollowupMode(body.mode, session)
         broadcast("tab", { key: session.key })
-        return json(response, 200, { ok: true, mode: body.mode })
+        return json(response, 200, { ok: true, ...change })
       }
       case "send": {
         const attachments = await saveUploads(body.attachments)
@@ -1790,9 +1792,8 @@ function webActivity(s) {
   const workflow = workflowSnapshot(entries)
   // Keep the live snapshot small even for sessions with thousands of commands.
   // The full list remains available in the Work dialog.
-  const recent = new Set(entries.filter(e => !isWorker(e) && !e.running).slice(-32))
-  const tasks = entries
-    .filter(entry => entry.running || isWorker(entry) || recent.has(entry))
+  const recent = recentWork(entries.filter(e => !isWorker(e)), 32)
+  const tasks = [...entries.filter(isWorker), ...recent]
     .map(({ key, kind, title, detail, running, failed, model, indexed, owner, start, end }) => ({
       key, kind, title, detail, running, failed, model, owner: owner ?? null, start, end,
       saved: !!indexed && !end && !running, worker: isWorker({ kind }),
@@ -1804,7 +1805,7 @@ function webActivity(s) {
     else if (msg.queued) queuedCount++
   }
   return { tasks, counts: workflow.counts, workflow, spend: spend && { ...spend, models: undefined },
-    heldCount, queuedCount, canSteer: !!s.canSteer, followupMode: followupMode(config.codexQueue).value }
+    heldCount, queuedCount, canSteer: !!s.canSteer, followupMode: currentFollowupMode() }
 
 }
 

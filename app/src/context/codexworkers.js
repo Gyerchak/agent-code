@@ -75,14 +75,14 @@ function consume(state, row, line) {
       if (text) state.parts.push({ type: "text", text: text.slice(0, 16384), progress: p.phase === "commentary", done: true, id: p.id || String(state.offset) })
       state.activity = "Responding"
     } else if (p.type === "custom_tool_call" || p.type === "function_call") {
-      state.tools++
       const name = p.name || "Tool"
       const tool = { type: "tool", name, title: name, id: p.call_id || p.id || String(state.offset), input: {}, raw: "", start: at, status: "running" }
+      if (state.calls.has(tool.id)) return
+      state.calls.set(tool.id, tool)
       state.parts.push(tool)
-      if (/^(exec_command|shell|shell_command|run_command|bash)$/i.test(name)) state.shells.set(tool.id, tool)
       state.activity = name
     } else if (p.type === "custom_tool_call_output" || p.type === "function_call_output") {
-      const part = state.shells.get(p.call_id) ?? state.parts.findLast(item => item.type === "tool" && item.id === p.call_id)
+      const part = state.calls.get(p.call_id)
       if (part) {
         part.status = "completed"
         part.end = at
@@ -103,7 +103,7 @@ async function ingest(file, row) {
   const { size, ino, mtimeMs } = await stat(file)
   let state = cache.get(row.id)
   if (!state || state.ino !== ino || state.size > size || state.offset + maxRead < size) {
-    state = { ino, offset: Math.max(0, size - maxRead), tools: 0, parts: [], shells: new Map() }
+    state = { ino, offset: Math.max(0, size - maxRead), parts: [], calls: new Map() }
     cache.set(row.id, state)
   }
   if (state.size !== size) {
@@ -123,9 +123,16 @@ async function ingest(file, row) {
   }
   // An "open" edge persists after the worker finishes, even across restarts.
   const running = !!state.start && !state.end && !row.archived && row.status !== "closed" && Date.now() - mtimeMs < recent
-  return { running, failed: !!state.failed, start: state.start, end: state.end, tools: state.tools,
-    shells: Array.from(state.shells.values(), ({ id, name, status, start, end }) => ({ id, name, status, start, end })),
+  return { running, failed: !!state.failed, start: state.start, end: state.end, tools: state.calls.size,
     activity: running ? state.activity || "Working" : undefined, revision: state.offset }
+}
+
+// Keep the full call index out of the reactive thread rows. Only the revision
+// changes when more records arrive, so idle refreshes need not serialize the
+// entire call history. Older cached rows may only have shell metadata.
+export function workerCalls(row) {
+  const state = cache.get(row.id)
+  return state && state.offset === row.revision ? state.calls.values() : row.shells ?? []
 }
 
 export async function workerRows(rows, roots, sessions) {

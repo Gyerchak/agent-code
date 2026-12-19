@@ -6,6 +6,7 @@ import { accessEngineName } from "./access"
 import { catalog } from "./catalog"
 import { preferenceControl, memoryControl } from "./preferences"
 import { config } from "./config"
+import { currentFollowupMode } from "./queueconfig"
 import { providerKind } from "./providers"
 import { applicableSchedule, describeEntry, fableFallback, fableUpgrade, orchestrator, scheduleOf, subagentRouting, untilText, whenText } from "./session"
 
@@ -104,6 +105,25 @@ export function showFableControls(s) {
     (catalog.plan === "max" || catalog.plan === "ultra")
 }
 
+// Keep the quick switch between immediate guidance and ordered delivery.
+// Holding messages is always an explicit choice in the menu.
+export function followupControl(s) {
+  if (s.engine ? s.engine !== "codex" : !s.model?.startsWith("codex/")) return
+  const mode = currentFollowupMode()
+  const quick = s.ready && s.canSteer
+  const steer = mode === "steer"
+  const hold = mode === "hold"
+  const next = mode === "queue" ? "steer" : "queue"
+  const action = quick ? `Left ${next} · Right menu` : "Click for delivery modes"
+  return {
+    id: "followups", on: true, color: hold ? "warning" : steer && quick ? "secondary" : "success",
+    icon: hold ? "Ⅱ" : steer && quick ? "↗" : "≡",
+    label: "Follow-ups · " + (hold ? "Hold" : steer && quick ? "Steer" : "Queue"),
+    extra: steer && !quick ? " · steer unavailable" : "",
+    action, click: quick ? "codex.queue.toggle" : "codex.queue", right: "codex.queue",
+  }
+}
+
 /** Every control row of a tab: the schedule rows, then the switches and Access. */
 export function controlRows(s, phone) {
   const fallback = fableFallback()
@@ -114,6 +134,7 @@ export function controlRows(s, phone) {
   return [
     ...scheduleControls(s),
     ...[preferenceControl(s), memoryControl(s)].filter((row) => row.available),
+    ...[followupControl(s)].filter(Boolean),
     {
       id: "autoresume",
       icon: resumeOn ? "◉" : "○",

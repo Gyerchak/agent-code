@@ -39,7 +39,8 @@ for (const engine of [undefined, "codex", "dsh", "opencode"]) {
     }
     const indexed = engine === "codex" ? [{ id: "worker", parent: "root", running: true, shells: [tool("c", "exec_command")] }] : []
     const entries = taskEntries(store, indexed)
-    assert.deepEqual(workCounts(entries), { workers: { total: 1, running: 1 }, tasks: { total: 3, running: 2 } })
+    assert.deepEqual(workCounts(entries), { workers: { total: 1, running: 1 }, tasks: { total: 4, running: 3 } })
+    assert.equal(entries.find(e => e.key === "tool:read").kind, "tool")
     const view = workflowSnapshot(entries)
     assert.deepEqual(view.mainShells, { running: 1, total: 2 })
     assert.deepEqual(view.nodes[0].shells, { running: 1, total: 1 })

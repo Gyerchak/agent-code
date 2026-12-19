@@ -120,7 +120,12 @@ manual memory edits send no prompt. Model inference and content sent with a futu
   Codex applies a supported window on idle reconnect. The usable amount can be smaller.
   Claude Code uses an after-turn compaction threshold, which can consume tokens. Other ACP
   harnesses warn when reported usage reaches the threshold. They control their own compaction.
-- **Codex follow-ups** in Settings or `/queue` offers three delivery modes. **Queue** sends messages in order, one turn at a time. **Hold** keeps notes locally until the next manual message or **Queue held messages**. **Steer** can add plain text to an active turn on supported adapters. A lost acknowledgement leaves a note marked uncertain for manual review. Sending input consumes provider usage.
+- **Follow-ups** sits above **Auto-resume** in Codex sessions. Left-click to switch between **Queue** and **Steer** when supported. Right-click or type `/queue` to choose a mode. Phones have the same choices in Settings.
+  - **Queue** is the default. Each message starts a separate turn in send order once the current turn finishes. Selecting Queue also releases confirmed held messages on this tab.
+  - **Steer mid-turn** sends plain text to an active Codex turn. Files, unsupported input and confirmed refusals go into the queue. If delivery is uncertain, check the thread before resending.
+  - **Hold for later** keeps input locally until you send a new idle message or choose **Queue held messages**. Only this option intentionally waits for another manual send.
+  - Windows with shared settings follow the same mode. Switching in another window never sends saved notes by itself. Any text delivered to the model can use tokens.
+- **Tools** in the Tasks list includes file operations, searches and MCP calls from the main conversation and its workers. Each call counts once. Select an entry to see its available output. Search covers older calls too, even when only the recent ones are displayed.
 - **Workflow** in the sidebar or `/workflow` opens a local timeline. Select a worker to see its transcript. Use Tab to filter running workers and T for all work. The time axis uses reported start and end events. Parallel thinking times can add up to more than elapsed time. The monitor never sends a model prompt.
 - **Subagents and Tasks** below the prompt show separate running and total counts. Click either
   group, use `/workers` or `/background-tasks`, or open `/tasks`, the Work tab or

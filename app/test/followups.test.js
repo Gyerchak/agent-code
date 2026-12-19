@@ -34,7 +34,9 @@ test("held notes join only the next manual turn, never a native command", () => 
 test("a missing steering acknowledgement is never a confirmed rejection", async () => {
   const send = async request => steerText({ id: "s", harness: "codex", steering: true, client: { request } }, "note")
   assert.equal(await send(async () => { throw new Error("offline") }), "unknown")
-  assert.equal(await send(async () => ({ outcome: "promptRequired" })), "hold")
+  assert.equal(await send(async () => ({ outcome: "promptRequired" })), "queue")
+  assert.equal(await send(async () => { throw Object.assign(new Error("not supported"), { code: -32601 }) }), "queue")
+  assert.equal(await steerText({ steering: false, harness: "codex" }, "note"), "queue")
   assert.equal(await send(async (method, body) => {
     assert.equal(method, "_session/steering")
     assert.equal(body._meta.steering.idleBehavior, "promptRequired")

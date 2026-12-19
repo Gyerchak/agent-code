@@ -41,7 +41,7 @@ const placeholders = {
 
 
 /** The engine the focused tab runs on: Claude Code or another harness (opencode, DeepSeek Harness, Codex). */
-const engineName = () => (store.engine ? (harnessById(store.engine)?.name ?? store.engine) : "Claude Code")
+const engineName = () => harnessById(store.engine ?? store.model?.split("/")[0])?.name ?? store.engine ?? "Claude Code"
 
 function WorkLink(props) {
   const [hover, setHover] = createSignal(false)

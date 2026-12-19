@@ -49,9 +49,15 @@ export class AcpClient {
       this.stderr = (this.stderr + data).slice(-4000)
     })
     this.proc.on("error", (error) => this.ended(error.message))
-    // Writing to a harness that just died fails with EPIPE: without a listener that is an uncaught error, which ends
-    // all of Agent Code. The exit handler reports the death.
-    this.proc.stdin?.on("error", () => {})
+    // A broken pipe can outlive the child process's RPC loop. Fail pending
+    // calls without guessing whether an in-flight turn was accepted.
+    const disconnected = reason => {
+      if (this.closing) return
+      this.ended(`${this.label} ${reason}${this.lastError()}`)
+      this.close()
+    }
+    this.proc.stdin?.on("error", error => disconnected(error.message))
+    this.proc.stdout.once("end", () => disconnected("closed its response stream"))
     this.proc.on("exit", (code) => this.ended(`${this.label} exited (${code ?? "signal"})${this.lastError()}`))
   }
 
@@ -74,7 +80,8 @@ export class AcpClient {
   }
 
   request(method, params, timeoutMs = 0) {
-    if (this.closing) return Promise.reject(new Error(`${this.label} is not running`))
+    if (this.closing || !this.proc.stdin?.writable)
+      return Promise.reject(Object.assign(new Error(`${this.label} is not running`), { notSent: true }))
     const id = ++this.next
     let timer
     const request = new Promise((resolve, reject) => {

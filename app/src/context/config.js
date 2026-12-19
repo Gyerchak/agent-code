@@ -131,9 +131,11 @@ delete (config       ).subagentProviders
 export function reloadConfig() {
   flushConfig()
   const fresh = load()
+  const changedQueue = config.codexQueue !== fresh.codexQueue
   for (const key of Object.keys(config)) delete config[key]
   Object.assign(config, fresh)
   base = structuredClone(config)
+  if (changedQueue) setRevision(n => n + 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +227,20 @@ export function resetSettings() {
 const [revision, setRevision] = createSignal(0)
 export const configRevision = revision
 
+// A delivery preference changed in another window must reach the next send.
+// Refresh only this key, leaving pending drafts and other local edits alone.
+export function syncQueuePreference() {
+  if (base.codexQueue !== config.codexQueue) return
+  let latest
+  try { latest = read().codexQueue } catch { return }
+  if (latest === config.codexQueue) return
+  for (const target of [base, config]) {
+    if (latest === undefined) delete target.codexQueue
+    else target.codexQueue = latest
+  }
+  setRevision(n => n + 1)
+}
+
 let timer
 export function saveConfig() {
   setRevision((n) => n + 1)
@@ -279,6 +295,7 @@ function writeConfig() {
   unreadable = 0
   try {
     const merged = merge(base, config                       , disk)
+    const changedQueue = config.codexQueue !== merged.codexQueue
     mkdirSync(configDir, { recursive: true })
     // Write-then-rename: a crash mid-write can't leave a cut-off config.
     const temp = `${file}.${process.pid}.tmp`
@@ -288,6 +305,7 @@ function writeConfig() {
     for (const key of Object.keys(config)) if (!(key in merged)) delete (config       )[key]
     Object.assign(config, copy(merged))
     base = copy(merged)
+    if (changedQueue) setRevision(n => n + 1)
   } catch (error) {
     log("config write failed", error)
     timer = setTimeout(writeConfig, 3000)

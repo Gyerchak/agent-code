@@ -1,4 +1,4 @@
-import { createWorkflow, createQueue, quotaValue, renderSpend } from "./phone/workflow.js"
+import { createWorkflow, quotaValue, renderSpend } from "./phone/workflow.js"
 // Agent Code web app: the browser side. It talks to an Agent Code window: the one on this computer (acode-web's
 // server on 127.0.0.1, with the launcher's one-time code in the address, #c=…), or any window's Remote server from
 // another device (signed in with a pairing code or a login; #pair=… / #user=… fill the sign-in in). Chats live in
@@ -545,21 +545,12 @@ const span = (ms) => {
 }
 
 const workflow = createWorkflow($("workflow"), showWorker)
-const updateQueue = createQueue($("queue-settings"), async body => {
-  const key = state.active
-  if (!key) return
-  try {
-    await post("tabs/" + encodeURIComponent(key) + "/queue", body)
-    if (key === state.active) await refreshTab()
-  } catch (error) { toast(error.message) }
-})
 
 function renderContext() {
   const tab = state.tab
   const context = []
   const codex = tab?.modelValue?.startsWith("codex/")
   renderSpend($("spending"), tab)
-  updateQueue(tab)
   workflow.update(tab && { ...tab, limits: state.boot?.limits })
   if (tab?.context?.tokens || (codex && tab?.context?.max)) {
     const { tokens, max, percent, estimated, maxEstimated } = tab.context
@@ -812,6 +803,13 @@ function renderControls() {
     div.className = `ctl${row.on ? "" : " off"}${row.highlight ? " lit" : ""}`
     div.title = row.action || row.hint || row.label
     div.innerHTML = `<span class="icon">${escape(row.icon ?? "")}</span><span>${escape(row.label)}<span class="extra">${escape(row.extra ?? "")}</span></span>`
+    if (row.id === "followups") {
+      const delivery = document.createElement("button")
+      delivery.className = "ctl-delivery"
+      delivery.setAttribute("aria-label", row.label + ". " + div.title)
+      delivery.append(...div.children)
+      div.append(delivery)
+    }
     div.onclick = (event) => void runCommandId(event.ctrlKey && row.ctrl ? row.ctrl : row.click)
     div.oncontextmenu = (event) => {
       event.preventDefault()
@@ -869,7 +867,12 @@ const dialogAct = (op, args = {}) => {
   // browser must not redirect a terminal tab into its child transcript.
   if (state.dialog?.workList && op === "select" && /^(agent|task|tool|shell):/.test(args.value))
     return showWorker(args.value)
-  return post("web/dialog", { op, seq: state.dialog?.seq, ...args }).catch((error) => toast(error.message)).then(() => refreshDialog())
+  // Going from Queue to Steer and back can complete within one status tick.
+  // Refresh after choosing a delivery mode even if no tab event fires.
+  const delivery = op === "select" && ["queue", "steer", "hold", "release"].includes(args.value)
+  return post("web/dialog", { op, seq: state.dialog?.seq, ...args })
+    .catch((error) => toast(error.message))
+    .then(() => delivery ? Promise.all([refreshDialog(), refreshTab()]) : refreshDialog())
 }
 
 function renderDialog() {
@@ -999,12 +1002,17 @@ function renderCommands() {
 
 function renderComposer() {
   const tab = state.tab
+  const codex = tab?.engine === "codex" || tab?.modelValue?.startsWith("codex/")
+  const delivery = tab?.followupMode?.value ?? tab?.followupMode
+  const followup = tab?.status === "running" && codex ? delivery === "hold" ? "Hold until the next manual send"
+    : delivery === "steer" && tab.canSteer && !state.files.length ? "Steer the current turn" : "Queue for the next turn" : ""
+  $("input").placeholder = followup ? followup + "…" : "Ask anything, drop files or type / for commands"
   const running = tab?.status === "running" && !$("input").value.trim() && !state.files.length
   const send = $("send")
   send.textContent = running ? "■" : "↑"
   send.classList.toggle("stop", running)
-  send.title = running ? "Stop" : "Send (Enter to send, Shift+Enter for a new line)"
-  send.setAttribute("aria-label", running ? "Stop" : "Send")
+  send.title = running ? "Stop" : followup || "Send (Enter to send, Shift+Enter for a new line)"
+  send.setAttribute("aria-label", running ? "Stop" : followup || "Send")
   const mode = $("mode")
   // Lists are rebuilt only when they change (a rebuild closes a list that is open, while a reply streams).
   const modes = (state.boot?.agents ?? []).map((agent) => `<option value="${escape(agent.id)}">${escape(agent.name)}</option>`).join("")

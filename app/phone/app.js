@@ -196,9 +196,10 @@ function renderActivity() {
     .map(m => (m.label || m.name) + " " + quotaValue(m).text).join(" · ") || "Usage ›"
   const mode = tab.followupMode?.value ?? tab.followupMode
   const codex = tab.engine === "codex" || tab.modelValue?.startsWith("codex/")
-  $("send").setAttribute("aria-label", tab.status === "running" && codex ? mode || "Queue" : "Send")
-  $("prompt").placeholder = tab.status === "running" && codex ? mode === "hold" ? "Hold for next send…" :
-    mode === "steer" && tab.canSteer ? "Steer this turn…" : mode === "steer" ? "Steering unavailable · hold…" : "Queue next message…" : "Ask anything…"
+  const followup = tab.status === "running" && codex ? mode === "hold" ? "Hold for next manual send" :
+    mode === "steer" && tab.canSteer && !state.files.length ? "Steer this turn" : "Queue next message" : ""
+  $("send").setAttribute("aria-label", followup || "Send")
+  $("prompt").placeholder = (followup || "Ask anything") + "…"
 }
 
 $("agents").onclick = () => workflow.open("agents")

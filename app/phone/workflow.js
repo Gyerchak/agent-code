@@ -188,9 +188,9 @@ export function createWorkflow(button, inspect) {
   return { open, update, close: () => dialog.close(), visible: () => dialog.open }
 }
 
-// Both clients use the harness setting. Changing it never sends held text.
+// The phone shares Codex delivery preferences with the terminal.
 export function createQueue(element, submit) {
-  element.innerHTML = '<label>Codex follow-ups <select aria-label="Default Codex follow-up mode"><option value="queue">Queue</option><option value="hold">Hold</option><option value="steer">Steer</option></select></label><small></small><button type="button" hidden></button>'
+  element.innerHTML = '<label>Codex follow-ups <select aria-label="Default Codex follow-up mode"><option value="queue">Queue</option><option value="steer">Steer mid-turn</option><option value="hold">Hold</option></select></label><small></small><button type="button" hidden></button>'
   const select = element.querySelector("select")
   const hint = element.querySelector("small")
   const release = element.querySelector("button")
@@ -203,8 +203,9 @@ export function createQueue(element, submit) {
     select.value = mode
     select.querySelector('[value="steer"]').disabled = !tab.canSteer
     const help = mode === "queue" ? "Send in order when idle." : mode === "hold" ? "Join the next manual message." :
-      tab.canSteer ? "Add text to the active turn." : "Steering unavailable. Text will be held."
-    hint.textContent = [tab.queuedCount ? tab.queuedCount + " queued" : "", help].filter(Boolean).join(" · ")
+      tab.canSteer ? "Guide the active turn with text. Attachments queue." : "Steering unavailable. Messages will queue."
+    hint.textContent = [tab.queuedCount ? tab.queuedCount + " queued" : "", help,
+      tab.heldCount && mode !== "queue" ? "Choosing Queue releases held messages." : ""].filter(Boolean).join(" · ")
     release.hidden = !tab.heldCount
     release.textContent = "Queue " + tab.heldCount + " held"
   }
