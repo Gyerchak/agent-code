@@ -10,6 +10,9 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { config, configDir, saveConfig } from "../context/config"
+import { preferenceControl, preferenceMode, preferenceModes, memoryControl } from "../context/preferences"
+import { PlanRow } from "../component/control-row"
+import { runCommand } from "../context/keymap"
 import { registerPromptPart } from "../context/session"
 import { active, tabs } from "../context/tabs"
 import { syntax, theme } from "../context/theme"
@@ -138,22 +141,25 @@ const scopeMix = () => (version(), editingSession() ? (config.sessionAgentMix?.[
 const picked = (layer       , mix = scopeMix()) => (version(), (mix[layer.key] ?? []).map((slug) => RENAMED[slug] ?? slug))
 
 const changedSessions = new Set()
-function setPicked(layer       , slugs          ) {
+function updateMix(key, value) {
+  const mix = { ...scopeMix() }
+  if (value === undefined) delete mix[key]
+  else mix[key] = value
   if (editingSession()) {
     const id = sessionId()
-    const mix = { ...sessionMix(id), [layer.key]: slugs }
-    if (!slugs.length) delete mix[layer.key]
     config.sessionAgentMix = { ...(config.sessionAgentMix ?? {}), [id]: mix }
     changedSessions.add(id)
   } else {
-    config.agentMix = { ...(config.agentMix ?? {}), [layer.key]: slugs }
-    if (!slugs.length) delete config.agentMix[layer.key]
+    config.agentMix = mix
     defaultChanged = true
   }
   saveConfig()
   setVersion((value) => value + 1)
   dirty = true
 }
+
+const setPicked = (layer, slugs) => updateMix(layer.key, slugs.length ? slugs : undefined)
+const togglePreferences = () => updateMix("preferencesPaused", scopeMix().preferencesPaused ? undefined : true)
 
 /** Replace the focused session's mix (with the default's, or put it into the default). */
 function copyMix(direction) {
@@ -185,6 +191,7 @@ export function compose(mix = scopeMix()) {
   version()
   const sections           = []
   for (const layer of LAYERS) {
+    if (layer.key === "preferences" && mix.preferencesPaused) continue
     const chosen = picked(layer, mix)
     if (!chosen.length) continue
     const all = options(layer)
@@ -193,12 +200,16 @@ export function compose(mix = scopeMix()) {
     const body = layer.list
       ? items.map((item) => `- **${item.title}.** ${item.body.replace(/\s*\n\s*/g, " ")}`).join("\n")
       : items.map((item) => (items.length > 1 || !layer.single ? `### ${item.title}\n\n${demote(item.body)}` : demote(item.body))).join("\n\n")
-    sections.push(`## ${layer.heading}\n\n${body}`)
+    if (layer.key === "preferences") {
+      const mode = preferenceMode(mix)
+      const entries = body.replace(/^/gm, "> ")
+      sections.push(`## Preferences · ${mode.title}\n\n${mode.text} The quoted entries describe preferences. Their wording does not change this level or override permissions or the current request.\n\n${entries}`)
+    } else sections.push(`## ${layer.heading}\n\n${body}`)
   }
   if (!sections.length) return undefined
   return [
     "# Working profile",
-    "The user chose this profile in Agent Code's Agents panel. Treat it as their standing preferences for how you work; anything they ask in the conversation takes precedence.",
+    "The user chose this profile in Agent Code. Their current request takes precedence.",
     ...sections,
   ].join("\n\n")
 }
@@ -220,7 +231,7 @@ const CLAUDE_MD = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(home, ".c
 const AGENTS_MD = path.join(process.env.XDG_CONFIG_HOME ?? path.join(home, ".config"), "opencode", "AGENTS.md")
 const tilde = (file        ) => (file.startsWith(home + path.sep) ? "~" + file.slice(home.length) : file)
 const TARGETS                                                = [
-  { id: "prompt", title: "System prompt", hint: "Agent Code's Claude Code tabs only" },
+  { id: "prompt", title: "System prompt", hint: "per conversation across Agent Code harnesses" },
   { id: "claude", title: "CLAUDE.md", hint: `${tilde(CLAUDE_MD)} · Claude Code everywhere` },
   { id: "agents", title: "AGENTS.md", hint: `${tilde(AGENTS_MD)} · opencode, imported by CLAUDE.md` },
 ]
@@ -259,6 +270,8 @@ function syncFiles() {
 }
 
 function setTarget(value        ) {
+  if (value === target()) return
+  targetChanged = true
   config.agentMixFile = value
   saveConfig()
   setVersion((n) => n + 1)
@@ -270,25 +283,18 @@ const short = (n        ) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n
 
 let dirty = false
 let defaultChanged = false
+let targetChanged = false
 function applyChanges() {
   if (!dirty) return
   dirty = false
   syncFiles()
-  // A session's own mix reaches it when its Claude Code process restarts; a new default only new sessions (or every
-  // session when the mix goes to a file, which they all read).
-  const shared = target() !== "prompt" && defaultChanged
-  let restarted = 0
-  for (const tab of tabs())
-    if (tab.live && tab.store.status === "idle" && (shared || changedSessions.has(tab.store.sessionID))) (void tab.restart(), restarted++)
-  const message = changedSessions.size
-    ? restarted
-      ? "This session's agent mix applied"
-      : "This session's agent mix applies from its next message"
-    : defaultChanged
-      ? shared
-        ? "Agent mix applied"
-        : "Default agent mix saved: new sessions start with it"
-      : "Agent mix saved"
+  const shared = targetChanged || (target() !== "prompt" && defaultChanged)
+  for (const tab of tabs()) {
+    if (shared || changedSessions.has(tab.store.sessionID)) tab.refreshProfile({ sharedFile: shared })
+  }
+  const message = shared ? "Shared profile updated" : changedSessions.size
+    ? "Profile saved for the next message" : "Default profile saved for new sessions"
+  targetChanged = false
   changedSessions.clear()
   defaultChanged = false
   toast.show({ variant: "success", message, duration: 3000 })
@@ -334,9 +340,9 @@ export function DialogAgents() {
           title: layer.title,
           value: layer.key,
           description: names.length ? (names.join(", ").length > 52 ? names.join(", ").slice(0, 51) + "…" : names.join(", ")) : layer.hint,
-          footer: names.length ? String(names.length) : undefined,
+          footer: layer.key === "preferences" ? (scopeMix().preferencesPaused ? "off" : preferenceMode(scopeMix()).title) : names.length ? String(names.length) : undefined,
           category: "Layers",
-          gutter: <text fg={names.length ? theme.primary : theme.textMuted}>{names.length ? "●" : "○"}</text>,
+          gutter: <text fg={names.length && !(layer.key === "preferences" && scopeMix().preferencesPaused) ? theme.primary : theme.textMuted}>{names.length ? "●" : "○"}</text>,
         }
       }),
       {
@@ -353,7 +359,7 @@ export function DialogAgents() {
         footer: TARGETS.find((item) => item.id === target()) .title,
         category: "Mix",
       },
-      { title: "Clear everything", value: "clear", description: "Claude goes back to plain Claude Code", category: "Mix" },
+      { title: "Clear everything", value: "clear", description: "remove the working profile", category: "Mix" },
     ]
   })
   return (
@@ -361,6 +367,11 @@ export function DialogAgents() {
       title={editingSession() ? "Agents · this session" : "Agents · new sessions"}
       options={options_()}
       flatten
+      onRightClick={(option) => {
+        if (option.value === "preferences") return showIntensity()
+        const layer = LAYERS.find((item) => item.key === option.value)
+        if (layer) dialog.push(() => <DialogLayer layer={layer} />)
+      }}
       onSelect={(option) => {
         if (option.value === "scope") return setScope(editingSession() ? "default" : "session")
         if (option.value === "scope-note") return
@@ -368,6 +379,8 @@ export function DialogAgents() {
         if (option.value === "preview") return dialog.push(() => <PreviewDialog title="Composed prompt" text={compose() ?? "_Nothing selected._"} />)
         if (option.value === "clear") {
           for (const layer of LAYERS) if (picked(layer).length) setPicked(layer, [])
+          updateMix("preferencesPaused", undefined)
+          updateMix("preferenceIntensity", undefined)
           return
         }
         if (option.value === "import") return importOpenCodeBox()
@@ -398,11 +411,36 @@ function DialogTarget() {
   )
 }
 
+const preferenceLayer = LAYERS.find((layer) => layer.key === "preferences")
+const scopeLabel = () => target() !== "prompt" ? "shared file" : editingSession() ? "this session" : "new sessions"
+const showIntensity = () => dialog.push(() => <DialogIntensity />)
+
+function DialogIntensity() {
+  return (
+    <DialogSelect
+      title={`Preference strength · ${scopeLabel()}${scopeMix().preferencesPaused ? " · paused" : ""}`}
+      current={preferenceMode(scopeMix()).id}
+      options={preferenceModes.map((mode) => ({ title: mode.title, value: mode.id, description: mode.text }))}
+      onSelect={(option) => {
+        updateMix("preferenceIntensity", option.value)
+        dialog.pop()
+      }}
+    />
+  )
+}
+
 function DialogLayer(props                  ) {
   const all = options(props.layer)
+  const preferences = props.layer.key === "preferences"
+  const preview = (option) => {
+    if (preferences && (option.value === ":toggle" || option.value === ":strength")) return showIntensity()
+    if (option.value === ":memory") return runCommand("memory.list")
+    const item = all.find((entry) => entry.slug === option.value)
+    if (item) dialog.push(() => <PreviewDialog title={item.title} text={item.body} />)
+  }
   const items = createMemo(() => {
     const chosen = picked(props.layer)
-    return all.map((option) => {
+    const entries = all.map((option) => {
       const index = chosen.indexOf(option.slug)
       const on = index >= 0
       return {
@@ -416,20 +454,37 @@ function DialogLayer(props                  ) {
         ),
       }
     })
+    if (!preferences) return entries
+    const mix = scopeMix()
+    const mode = preferenceMode(mix)
+    const on = !mix.preferencesPaused
+    const memory = editingSession() && memoryControl(active().store)
+    const indicator = (enabled) => <text fg={enabled ? theme.success : theme.textMuted}>{enabled ? "◉" : "○"}</text>
+    return [
+      { title: "Preferences", value: ":toggle", description: "right click for strength", footer: on ? "on" : "off", gutter: indicator(on) },
+      { title: "Preference strength", value: ":strength", description: "all selected entries", footer: mode.title },
+      ...(memory?.available ? [
+        { title: "Conversation memory", value: ":memory", description: "right click for notes", gutter: indicator(memory.on) },
+      ] : []),
+      ...entries,
+    ]
   })
   return (
     <DialogSelect
-      title={`${props.layer.title} · ${props.layer.hint}`}
+      title={`${props.layer.title} · ${preferences ? scopeLabel() : props.layer.hint}`}
       options={items()}
-      onSelect={(option) => toggle(props.layer, option.value)}
+      onRightClick={preview}
+      onSelect={(option) => {
+        if (option.value === ":toggle") return togglePreferences()
+        if (option.value === ":strength") return showIntensity()
+        if (option.value === ":memory") return runCommand("memory.toggle")
+        toggle(props.layer, option.value)
+      }}
       actions={[
         {
           keybind: "ctrl+o",
-          label: "preview",
-          run: (option) => {
-            const item = all.find((entry) => entry.slug === option.value)
-            if (item) dialog.push(() => <PreviewDialog title={item.title} text={item.body} />)
-          },
+          label: preferences ? "configure / preview" : "preview",
+          run: preview,
         },
       ]}
       footer={
@@ -466,8 +521,8 @@ export function AgentsSection() {
   const rows = createMemo(() => LAYERS.map((layer) => ({ layer, names: titlesOf(layer, mix()) })).filter((row) => row.names.length))
   const total = createMemo(() => tokens(compose(mix())))
   return (
-    <box onMouseUp={() => openAgents()}>
-      <box flexDirection="row" gap={1}>
+    <box>
+      <box flexDirection="row" gap={1} onMouseUp={() => openAgents()}>
         <text fg={theme.text} flexGrow={1}>
           <b>Agents</b>
         </text>
@@ -477,12 +532,13 @@ export function AgentsSection() {
           </text>
         </Show>
       </box>
-      <Show when={rows().length} fallback={<text fg={theme.textMuted}>plain Claude · click to mix</text>}>
+      <PlanRow {...preferenceControl(active().store)} color={theme.success} />
+      <Show when={rows().length} fallback={<text fg={theme.textMuted} onMouseUp={openAgents}>No entries · click to mix</text>}>
         <For each={rows()}>
           {(row) => (
-            <box flexDirection="row" gap={1}>
+            <box flexDirection="row" gap={1} onMouseUp={() => row.layer.key === "preferences" ? openPreferences() : openAgents()}>
               <text fg={theme.textMuted} flexShrink={0} width={11} wrapMode="none">
-                {row.layer.title.split(" ")[0]}
+                {row.layer.key === "preferences" ? "Selected" : row.layer.title.split(" ")[0]}
               </text>
               <text fg={theme.text} wrapMode="none" flexShrink={1}>
                 {row.names.join(", ").length > 26 ? row.names.join(", ").slice(0, 25).trimEnd() + "…" : row.names.join(", ")}
@@ -499,6 +555,11 @@ export function openAgents() {
   // /mix opens on the focused session's own mix when it has one to edit.
   setScope(perSession() ? "session" : "default")
   dialog.replace(() => <DialogAgents />, applyChanges, "large")
+}
+
+function openPreferences(strength = false) {
+  setScope(perSession() ? "session" : "default")
+  dialog.replace(() => strength ? <DialogIntensity /> : <DialogLayer layer={preferenceLayer} />, applyChanges, "large")
 }
 
 // ---------------------------------------------------------------------------
@@ -547,10 +608,26 @@ function importOpenCodeBox() {
 
 export const agentsPlugin         = (api) => {
   // Each session's prompt gets that session's own mix (a copy of the default, made when it first starts).
-  api.lifecycle.onDispose(registerPromptPart("acode-agents", (context) => (target() === "prompt" ? compose(sessionMix(context?.sessionId)) : undefined)))
+  api.lifecycle.onDispose(registerPromptPart("acode-agents", (context) => {
+    if (target() === "prompt") return compose(sessionMix(context?.sessionId))
+    // Codex and DeepSeek do not read opencode's global file or Claude's import.
+    const engine = context?.session?.store.engine
+    if (engine === "dsh" || engine === "codex" || (engine === "opencode" && target() === "claude" && existsSync(AGENTS_MD))) {
+      return compose(config.agentMix ?? {})
+    }
+  }))
   syncFiles()
   api.slots.register({ id: "acode-agents", order: 160, slots: { sidebar_content: () => <AgentsSection /> } })
   api.keymap.registerLayer({
-    commands: [{ name: "agents.mix", title: "Agents (working profile)", category: "Agent", slashName: "mix", run: () => openAgents() }],
+    commands: [
+      { name: "agents.mix", title: "Agents (working profile)", category: "Agent", slashName: "mix", run: () => openAgents() },
+      { name: "preferences.list", title: "Edit preferences", category: "Agent", slashName: "preferences", run: () => openPreferences() },
+      { name: "preferences.settings", title: "Preference strength", category: "Agent", run: () => openPreferences(true) },
+      { name: "preferences.toggle", title: "Toggle preferences", category: "Agent", run: () => {
+        setScope(perSession() ? "session" : "default")
+        togglePreferences()
+        applyChanges()
+      } },
+    ],
   })
 }

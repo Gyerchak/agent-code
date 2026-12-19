@@ -5,7 +5,7 @@ import { randomUUID, createHash } from "node:crypto"
 import { mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from "node:fs"
 import path from "node:path"
 import { createSignal } from "solid-js"
-import { config, saveConfig } from "./config"
+import { config, configRevision, saveConfig } from "./config"
 import { stateDir } from "./paths"
 import { log } from "./log"
 
@@ -71,11 +71,29 @@ export function openMemories(id) {
   return (last && legacy[last]) || legacy[primary] || []
 }
 
+export function memoryEnabled(id) {
+  revision()
+  configRevision()
+  if (config.memoryUse === false) return false
+  if (!id) return true
+  const saved = record(id)
+  const primary = saved?.conversation ?? config.sessionChains?.[id]?.[0] ?? id
+  return !(primary === id ? saved : record(primary))?.memoryPaused
+}
+
+export function setMemoryPaused(id, paused) {
+  updateSelection(id, { memoryPaused: paused, open: openMemories(id) })
+}
+
 export function setOpen(id, names) {
+  updateSelection(id, { open: [...new Set(names)] })
+}
+
+function updateSelection(id, changes) {
   if (!id) return
   const primary = identity(id)
   const current = record(primary) ?? { version: 1, id: primary, conversation: primary, previous: [] }
-  atomicText(manifest(primary), JSON.stringify({ ...current, open: [...new Set(names)] }))
+  atomicText(manifest(primary), JSON.stringify({ ...current, ...changes }))
   bump((n) => n + 1)
 }
 
@@ -91,7 +109,8 @@ export function linkConversation(previous, id) {
 export function forkConversation(source, id) {
   if (!source || !id || source === id) return
   const previous = sessionChain(source)
-  atomicText(manifest(id), JSON.stringify({ version: 1, id, conversation: id, previous, open: openMemories(source) }))
+  const memoryPaused = record(identity(source))?.memoryPaused
+  atomicText(manifest(id), JSON.stringify({ version: 1, id, conversation: id, previous, open: openMemories(source), memoryPaused }))
   bump((n) => n + 1)
 }
 

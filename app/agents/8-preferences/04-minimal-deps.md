@@ -1,11 +1,6 @@
 ---
 title: Minimal deps
-summary: The fewer dependencies, the better
+summary: A small dependency footprint
 ---
 
-The fewer dependencies, the better:
-
-- Standard library before packages; plain files before frameworks.
-- Question every dependency: what does it buy us, what does it cost?
-- Prefer boring, maintained, long-lived tools.
-- If it can be written in 10 lines instead of installing a package — write.
+The user favors standard libraries, plain files and maintained tools with a long track record. A short local solution is attractive when a package would add more maintenance cost than value.

@@ -3,9 +3,4 @@ title: Docs first
 summary: Documentation drives the design
 ---
 
-Documentation drives the design:
-
-- Write the README/user story before the code — it is the spec.
-- Every feature ships with its docs or it is not finished.
-- Keep examples runnable; keep docs next to the code they describe.
-- Changelog every user-visible change; document the why.
+The user likes a README or user story to define the feature before implementation. They value runnable examples and documentation alongside each feature, with changelog entries explaining the reasons for visible changes.

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { config } from "../context/config"
-import { atomicText, openMemories, setOpen } from "../context/conversations"
+import { atomicText, memoryEnabled, openMemories, setOpen } from "../context/conversations"
 import { harnessHome } from "../context/harnesshome"
 import { log } from "../context/log"
 import { importLibrary, markdown, projectRoot, readMemory } from "../context/memorylibrary"
@@ -77,7 +77,7 @@ export function resetMemoryContext(session) {
 }
 
 export function pendingMemory(session) {
-  if (config.memoryUse === false) return
+  if (!memoryEnabled(session.store.sessionID)) return resetMemoryContext(session)
   const names = openMemories(session.store.sessionID)
   if (!names.length) return resetMemoryContext(session)
   const library = sessionStore(session.store)
@@ -151,10 +151,13 @@ export function saveMemory(store, { name, type, description, content, mode }) {
 const text = (value) => ({ content: [{ type: "text", text: value }] })
 
 /** The memory tools for one session (registered as a tool part of Agent Code's MCP server). */
-export function memoryTools(session, { tool, z }) {
+export function memoryTools(session, { tool: register, z }) {
   if (config.memoryUse === false) return []
   const store = () => sessionStore(session.store)
   const sid = () => session.store.sessionID
+  // The SDK and ACP bridge can keep these handlers for the life of a thread.
+  const tool = (name, description, schema, run, options) => register(name, description, schema,
+    async (...args) => memoryEnabled(sid()) ? run(...args) : { ...text("Memory is paused for this conversation."), isError: true }, options)
   return [
     tool(
       "memory_list",
@@ -244,7 +247,7 @@ export function memoryTools(session, { tool, z }) {
 export const indexInContext = () => config.memoryIndex === "context"
 
 export function memoryPrompt(context = {}) {
-  if (config.memoryUse === false) return
+  if (!memoryEnabled(context.sessionId ?? context.session?.store.sessionID)) return
   const list = indexInContext() && context.session ? listMemories(sessionStore(context.session.store)) : []
   const index = indexInContext() ? list.map((m) => "- " + path.basename(m.file, ".md") + " — " + m.description).join("\n") : ""
   return `# Agent Code memory

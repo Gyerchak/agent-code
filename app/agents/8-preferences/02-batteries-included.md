@@ -1,11 +1,6 @@
 ---
 title: Batteries included
-summary: Prefer a complete, working setup over a minimal one
+summary: Complete, runnable setups with convenient defaults
 ---
 
-Prefer a complete, working setup over a minimal one:
-
-- Use well-known libraries and frameworks freely to save time.
-- One solid stack, consistently applied, beats five clever experiments.
-- Convenience first: defaults, generators, and scaffolding are friends.
-- Ship a runnable whole, then optimize hotspots later.
+The user values a complete working setup, one consistent stack and familiar libraries or frameworks. Generators, scaffolding and sensible defaults save time. Performance tuning usually follows a runnable first version and focuses on measured hotspots.

@@ -1,3 +1,4 @@
+import { PlanRow } from "../component/control-row"
 import { TextAttributes } from "@opentui/core"
 import { accessEngineName } from "../context/access"
 import { scheduleControls, showFableControls } from "../context/controls"
@@ -446,32 +447,6 @@ export function PluginsSection() {
 }
 
 const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-
-/** One schedule row: a click runs `click`, a right click `right` (freeze / unfreeze); ctrl+click `ctrl`. */
-function PlanRow(props) {
-  const [hover, setHover] = createSignal(false)
-  return (
-    <box
-      flexShrink={0}
-      paddingLeft={1}
-      backgroundColor={hover() || props.highlight ? theme.backgroundElement : theme.backgroundPanel}
-      onMouseOver={() => setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={(event) => runCommand(event?.button === 2 ? props.right : event?.modifiers?.ctrl && props.ctrl ? props.ctrl : props.click)}
-    >
-      <text fg={props.on ? theme.text : theme.textMuted} wrapMode="none" truncate>
-        <span style={{ fg: props.on ? (props.color ?? theme.warning) : theme.textMuted }}>{props.icon}</span>
-        {`  ${props.label}`}
-        <Show when={props.extra}>
-          <span style={{ fg: theme.textMuted }}>{props.extra}</span>
-        </Show>
-        <Show when={hover() && props.hint}>
-          <span style={{ fg: theme.textMuted }}>{` (${props.hint})`}</span>
-        </Show>
-      </text>
-    </box>
-  )
-}
 
 /** One of the schedule rows (context/controls.js: the web app shows the same). */
 function ControlRow(props) {

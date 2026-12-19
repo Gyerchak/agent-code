@@ -3,6 +3,7 @@
 // ctrl are command ids (a click, a right click, ctrl+click).
 import { accessEngineName } from "./access"
 import { catalog } from "./catalog"
+import { preferenceControl, memoryControl } from "./preferences"
 import { config } from "./config"
 import { providerKind } from "./providers"
 import { describeEntry, fableFallback, fableUpgrade, orchestrator, scheduleOf, subagentRouting, untilText, whenText } from "./session"
@@ -96,6 +97,7 @@ export function controlRows(s, phone) {
   const resumeOn = config.autoResume !== false
   return [
     ...scheduleControls(s),
+    ...[preferenceControl(s), memoryControl(s)].filter((row) => row.available),
     {
       id: "autoresume",
       icon: resumeOn ? "◉" : "○",

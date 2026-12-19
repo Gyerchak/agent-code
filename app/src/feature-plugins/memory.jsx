@@ -6,6 +6,9 @@ import { existsSync, rmSync } from "node:fs"
 import path from "node:path"
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
 import { config, saveConfig } from "../context/config"
+import { memoryEnabled, setMemoryPaused } from "../context/conversations"
+import { memoryControl } from "../context/preferences"
+import { PlanRow } from "../component/control-row"
 import { registerPromptPart, registerSettingsPart, registerToolPart } from "../context/session"
 import { refreshIndex, setOpen, saveMemory, indexInContext, listMemories, memoryPrompt, memoryTools, openCost, openMemories, openMemoriesChanged, sessionStore } from "./memorytools"
 import { appendContext, store, tabs } from "../context/tabs"
@@ -41,7 +44,7 @@ const selected = (note, names = openMemories(store.sessionID)) => names.some((na
 
 function toggleMemory(note) {
   if (!note) return
-  if (config.memoryUse === false) return toast.show({ variant: "info", message: "Turn on Use memory first" })
+  if (!useOn()) return toast.show({ variant: "info", message: "Turn on memory for this conversation first" })
   const id = store.sessionID
   if (!id) return toast.show({ variant: "info", message: "Start a session first" })
   const close = selected(note)
@@ -56,7 +59,7 @@ function toggleMemory(note) {
 }
 
 function readAllMemory() {
-  if (!useOn()) return toast.show({ variant: "info", message: "Turn on Use memory first" })
+  if (!useOn()) return toast.show({ variant: "info", message: "Turn on memory for this conversation first" })
   const notes = memories()
   if (!notes.length) return toast.show({ variant: "info", message: "No memories saved yet" })
   appendContext("Project notes selected as reference material for this conversation:\n\n" +
@@ -82,7 +85,20 @@ function setFlag(key                             , value         ) {
   bump()
   for (const tab of tabs()) if (tab.live && tab.store.status === "idle") void tab.restart()
 }
-const useOn = () => (version(), config.memoryUse !== false)
+const useOn = () => (version(), memoryEnabled(store.sessionID))
+function toggleConversationMemory() {
+  const id = store.sessionID
+  if (!id) return toast.show({ variant: "info", message: "Start a session first" })
+  if (config.memoryUse === false) return toast.show({ variant: "info", message: "Enable memory globally in /memories first" })
+  const pause = useOn()
+  try {
+    setMemoryPaused(id, pause)
+  } catch (error) {
+    return toast.show({ variant: "error", message: "Could not save memory setting. " + error.message })
+  }
+  for (const tab of tabs()) tab.refreshProfile({ memory: tab.store.sessionID === id })
+  toast.show({ variant: "info", message: pause ? "Memory paused · open notes kept" : "Memory resumes with the next message" })
+}
 const learnOn = () => (version(), config.memoryLearn !== false)
 
 const LEARN_PROMPT_TOOLS = `# Learning from failures
@@ -108,7 +124,8 @@ export function DialogMemory() {
     return [
       { title: "Remember something…", value: "add", description: `save a note in the ${storeName()} store`, category: "Memory" },
       { title: "Read all memory now", value: "readall", description: "add the whole library to this tab once", category: "Memory" },
-      { title: "Use memory", value: "use", description: "use the current store for memory tools", category: "Memory", gutter: check(useOn()) },
+      { title: "Memory in this conversation", value: "conversation", description: "pause without closing notes", category: "Memory", gutter: check(useOn()) },
+      { title: "Enable memory globally", value: "use", description: "allow memory tools across conversations", category: "Memory", gutter: check(config.memoryUse !== false) },
       { title: "Learn from failures", value: "learn", description: "save a lesson whenever something fails", category: "Memory", gutter: check(learnOn()) },
       {
         title: "Index in context",
@@ -164,7 +181,8 @@ export function DialogMemory() {
       options={options()}
       emptyText="Nothing remembered yet"
       onSelect={(option) => {
-        if (option.value === "use") return setFlag("memoryUse", !useOn())
+        if (option.value === "conversation") return toggleConversationMemory()
+        if (option.value === "use") return setFlag("memoryUse", config.memoryUse === false)
         if (option.value === "learn") return setFlag("memoryLearn", !learnOn())
         if (option.value === "index") return setFlag("memoryIndex", indexInContext() ? "request" : "context")
         if (option.value === "link") return linkOpenCodeBox()
@@ -232,12 +250,14 @@ function MemoryPreview(props                                                    
 export function MemorySection() {
   // Memory tools may add or edit notes during a turn.
   createEffect(on(() => store.status, () => bump(), { defer: true }))
-  const own = createMemo(() => useOn() && sessionStore(store))
+  const enabled = createMemo(() => memoryEnabled(store.sessionID))
+  const own = createMemo(() => enabled() && sessionStore(store))
   const open = createMemo(() => (openMemoriesChanged(), new Set(openMemories(store.sessionID).map((name) => name.toLowerCase()))))
   const isOpen = (memory) => open().has(memory.name.toLowerCase()) || open().has(path.basename(memory.file, ".md").toLowerCase())
   // Open ones first: they are what this session has in its context.
   const list = createMemo(() => {
-    const all = useOn() ? listMemories(own()) : []
+    version()
+    const all = enabled() ? listMemories(own()) : []
     return [...all.filter(isOpen), ...all.filter((memory) => !isOpen(memory))]
   })
   const shown = createMemo(() => list().slice(0, 5))
@@ -249,41 +269,40 @@ export function MemorySection() {
     return { index: Math.ceil(index / 3.5), open: opened }
   })
   return (
-    <box onMouseUp={() => openMemory()}>
-      <box flexDirection="row" gap={1}>
-        <text fg={theme.text} flexGrow={1} wrapMode="none">
-          <b>Memory</b>
-          <span style={{ fg: theme.textMuted }}> · {storeName()}</span>
-        </text>
-        <text fg={useOn() ? theme.textMuted : theme.warning}>{useOn() ? (list().length ? String(list().length) : "") : "off"}</text>
-      </box>
-      <Show when={useOn() && (tokens().index > 0 || tokens().open > 0)}>
-        <text fg={theme.textMuted} wrapMode="none" truncate>
-          {indexInContext() ? "index" : "note"} ≈{tokens().index.toLocaleString()} tok{tokens().open ? ` · open here ≈${tokens().open.toLocaleString()} tok` : ""}
-        </text>
-      </Show>
-      <Show when={list().length} fallback={<text fg={theme.textMuted}>{useOn() ? "nothing yet · click to add" : "memory is off"}</text>}>
-        <For each={shown()}>
-          {(memory) => {
-            // Hovered: what it takes in the context (open) or would take (if opened).
-            const [hover, setHover] = createSignal(false)
-            return (
-              <box onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)}>
-              <text fg={isOpen(memory) ? theme.text : theme.textMuted} wrapMode="none" truncate>
-                <span style={{ fg: isOpen(memory) ? theme.success : typeColor(memory.type) }}>{isOpen(memory) ? "●" : "•"}</span> {memory.name}
-                {isOpen(memory) ? <span style={{ fg: theme.textMuted }}> open</span> : ""}
-                <Show when={hover()}>
-                  <span style={{ fg: theme.textMuted }}>{` · ≈${openCost(memory).toLocaleString()} tok${isOpen(memory) ? " in context" : " if opened"}`}</span>
-                </Show>
-              </text>
-              </box>
-            )
-          }}
-        </For>
-        <Show when={list().length > shown().length}>
-          <text fg={theme.textMuted}>+{list().length - shown().length} more</text>
+    <box>
+      <PlanRow {...memoryControl(store)} color={theme.success} />
+      <box onMouseUp={() => openMemory()}>
+        <Show when={useOn()}>
+          <text fg={theme.textMuted}>{storeName()} · {list().length} saved</text>
         </Show>
-      </Show>
+        <Show when={useOn() && (tokens().index > 0 || tokens().open > 0)}>
+          <text fg={theme.textMuted} wrapMode="none" truncate>
+            {indexInContext() ? "index" : "note"} ≈{tokens().index.toLocaleString()} tok{tokens().open ? ` · open here ≈${tokens().open.toLocaleString()} tok` : ""}
+          </text>
+        </Show>
+        <Show when={list().length} fallback={<text fg={theme.textMuted}>{useOn() ? "nothing yet · click to add" : "memory is off"}</text>}>
+          <For each={shown()}>
+            {(memory) => {
+              // Hovered: what it takes in the context (open) or would take (if opened).
+              const [hover, setHover] = createSignal(false)
+              return (
+                <box onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)}>
+                <text fg={isOpen(memory) ? theme.text : theme.textMuted} wrapMode="none" truncate>
+                  <span style={{ fg: isOpen(memory) ? theme.success : typeColor(memory.type) }}>{isOpen(memory) ? "●" : "•"}</span> {memory.name}
+                  {isOpen(memory) ? <span style={{ fg: theme.textMuted }}> open</span> : ""}
+                  <Show when={hover()}>
+                    <span style={{ fg: theme.textMuted }}>{` · ≈${openCost(memory).toLocaleString()} tok${isOpen(memory) ? " in context" : " if opened"}`}</span>
+                  </Show>
+                </text>
+                </box>
+              )
+            }}
+          </For>
+          <Show when={list().length > shown().length}>
+            <text fg={theme.textMuted}>+{list().length - shown().length} more</text>
+          </Show>
+        </Show>
+      </box>
     </box>
   )
 }
@@ -315,12 +334,15 @@ function linkOpenCodeBox() {
 export const memoryPlugin         = (api) => {
   // Only acode supplies the index and open notes, including on Claude SDK providers.
   api.lifecycle.onDispose(registerSettingsPart("acode-memory", () => ({ autoMemoryEnabled: false })))
-  api.lifecycle.onDispose(registerPromptPart("acode-memory", () =>
-    config.memoryUse !== false && config.memoryLearn !== false && !boxDir ? LEARN_PROMPT_TOOLS : undefined))
+  api.lifecycle.onDispose(registerPromptPart("acode-memory", (context) =>
+    memoryEnabled(context?.sessionId ?? context?.session?.store.sessionID) && config.memoryLearn !== false && !boxDir ? LEARN_PROMPT_TOOLS : undefined))
   api.lifecycle.onDispose(registerPromptPart("acode-memory-tools", memoryPrompt))
   api.lifecycle.onDispose(registerToolPart("acode-memory", (session, sdk) => memoryTools(session, sdk)))
   api.slots.register({ id: "acode-memory", order: 170, slots: { sidebar_content: () => <MemorySection /> } })
   api.keymap.registerLayer({
-    commands: [{ name: "memory.list", title: "Memory", category: "Agent", slashName: "memories", run: () => openMemory() }],
+    commands: [
+      { name: "memory.list", title: "Memory", category: "Agent", slashName: "memories", run: () => openMemory() },
+      { name: "memory.toggle", title: "Toggle conversation memory", category: "Agent", run: toggleConversationMemory },
+    ],
   })
 }

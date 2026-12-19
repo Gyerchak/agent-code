@@ -152,6 +152,17 @@ manual memory edits send no prompt. Model inference and content sent with a futu
 - `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
   routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
   tools determine what they can enforce.
+- **Preferences** in the sidebar switches all selected preferences off or on with a left click.
+  Right-click to choose **Be aware** (background information, the default), **When best**,
+  **When necessary**, **Whenever possible** or **Only**. Ctrl+click or type `/preferences` to
+  change selections. Pausing keeps the choices and strength until you turn them back on.
+  These modes guide the model within your request and permissions. They apply to the Preferences layer.
+- In `/mix`, choose this session or the default for new sessions and preview the composed prompt.
+  System prompt changes take effect on the next ordinary message. With a shared AGENTS.md or
+  CLAUDE.md target, the same default profile applies to everyone reading that file.
+- **Memory** in the sidebar pauses or resumes access to the open notes and memory tools for this
+  conversation. Right-click for `/memories`. The selection survives a pause. A pause cannot retract
+  text already delivered to the model. The global memory switch remains independent.
 - `/memories` opens one Markdown library for the current project. **Ctrl+O** opens or closes the
   highlighted note for this conversation. Changing models, reopening the chat or compacting it restores
   open notes on the next ordinary message. Forks start with the same selection and can change it independently.

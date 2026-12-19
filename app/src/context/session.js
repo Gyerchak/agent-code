@@ -1,6 +1,6 @@
 import { pathToFileURL } from "node:url"
 import { acpTools } from "./acptools"
-import { linkConversation, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
+import { linkConversation, memoryEnabled, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
 import { pendingMemory, resetMemoryContext, sessionStore } from "../feature-plugins/memorytools"
 import os from "node:os"
 import { findBinary } from "./platform"
@@ -2147,6 +2147,7 @@ function promptChange(sessionId, parts, from, baseline) {
   const removed = Object.keys(before).filter((id) => !now[id])
   if (!changed.length && !removed.length) return undefined
   const lines = ["[Agent Code] The user changed Agent Code's settings since this conversation began. Your system prompt may still show the earlier instructions; where they differ, these replace them."]
+  if (changed.some((part) => part.id === "acode-agents")) lines.push("The working profile below replaces the entire previous profile. Omitted preferences no longer apply.")
   if (changed.length) lines.push("", ...changed.map((part) => part.text))
   if (removed.length) lines.push("", `No longer applies (ignore these parts of your system prompt): ${removed.map((id) => `"${before[id].title || id}"`).join(", ")}.`)
   return lines.join("\n")
@@ -2426,6 +2427,30 @@ export function createSession(seed             ) {
   const agentLimits = makeAgentLimits()
   // Agent Code's instructions this tab's Claude Code process started with (recorded again at a compaction).
   let startedParts = []
+  let liveParts = []
+  let profileDirty = false
+
+  // Claude's original prompt stays fixed until compaction. Deliver one change
+  // with the next ordinary message, without interrupting or starting a turn.
+  function refreshLiveProfile() {
+    const ids = ["acode-agents", "acode-memory", "acode-memory-tools"]
+    const parts = liveParts.filter((part) => !ids.includes(part.id))
+    for (const id of ids) {
+      try {
+        const text = promptParts.get(id)?.({ sessionId: store.sessionID, session: api })?.trim()
+        if (text) parts.push({ id, text })
+      } catch (error) {
+        log("prompt part failed", id, error)
+      }
+    }
+    const note = promptChange(store.sessionID, parts, undefined, promptRecord(liveParts))
+    if (note) {
+      appendContext(note)
+      rememberPromptParts(store.sessionID, parts)
+    }
+    liveParts = parts
+    profileDirty = false
+  }
   const key = seed.windowKey ?? randomUUID()
   const from = seed.from?.store
   const [store, setStore] = createStore              ({
@@ -2575,7 +2600,9 @@ export function createSession(seed             ) {
     const own = store.messages.filter((m) => !m.fromChain)
     if (!previous) return undefined
     if (!own.some((m) => m.type === "user" && !m.unsent)) {
-      if (sessionChain(previous).length || openMemories(previous).length) handedFrom = previous
+      const mix = config.sessionAgentMix?.[previous]
+      if (sessionChain(previous).length || openMemories(previous).length ||
+        (config.memoryUse !== false && !memoryEnabled(previous)) || mix?.preferencesPaused || mix?.preferenceIntensity) handedFrom = previous
       return handedFrom
     }
     writeConversation(previous, store.cwd, store.engine, own.filter((m) => !m.unsent && !m.queued))
@@ -2787,6 +2814,8 @@ export function createSession(seed             ) {
     // goes in as one note. A new conversation records the current ones.
     const goneNote = options.resume || options.continue ? promptChange(sessionKey, instructionParts, options.fork ? options.resume : undefined) : undefined
     startedParts = instructionParts
+    liveParts = startedParts
+    profileDirty = false
     const disallowed = [
       ...(accessFor(store).askQuestions ? [] : ["AskUserQuestion"]),
       ...(accessFor(store).web ? [] : ["WebFetch", "WebSearch"]),
@@ -3087,7 +3116,7 @@ export function createSession(seed             ) {
     try {
       if (tools.length) bridge = await acpTools(tools, (name) =>
         gen === generation && oc?.client === client && !!oc?.id && harnessModel(store.model)?.harness.id === harness.id &&
-        (name === "todowrite" ? config.planning : config.memoryUse !== false && (name !== "memory_save" || store.mode !== "plan")))
+        (name === "todowrite" ? config.planning : memoryEnabled(store.sessionID) && (name !== "memory_save" || store.mode !== "plan")))
     } catch (error) {
       pushNotice("Local tools unavailable: " + errorMessage(error), "warning")
     }
@@ -3823,7 +3852,7 @@ export function createSession(seed             ) {
     if (store.ready && store.mode === "plan" && !oc?.caps.modes?.values.some((v) => /plan|read.?only/i.test(v))) {
       extra.push({ id: "native-plan", text: "# Plan mode\nRead and plan only. Do not edit files or run commands that change anything. Present the plan for approval." })
     }
-    if (skip.has("acode-memory-tools") && promptParts.has("acode-memory-tools") && config.memoryUse !== false) {
+    if (skip.has("acode-memory-tools") && promptParts.has("acode-memory-tools") && memoryEnabled(id)) {
       extra.push({ id: "memory-manual", text: "Open notes from this conversation are provided as reference material. The user can manage them in /memories." })
     }
     const parts = behaviourParts(extra, { sessionId: id, session: api }, skip)
@@ -4287,7 +4316,9 @@ export function createSession(seed             ) {
     if (compact) compactRequested = true
     lastWork = Date.now()
     // The earlier conversation goes as a block of its own, before the message.
-    const memory = !compact && !/^\/[\w-]+(?:\s|$)/.test(text) && promptParts.has("acode-memory-tools") && pendingMemory(api)
+    const ordinary = !compact && !/^\/[\w-]+(?:\s|$)/.test(text)
+    if (ordinary && profileDirty) refreshLiveProfile()
+    const memory = ordinary && promptParts.has("acode-memory-tools") && pendingMemory(api)
     if (memory) content.push({ type: "text", text: memory.text })
     const carry = compact ? undefined : pendingCarry(1)
     if (carry) content.push({ type: "text", text: carry })
@@ -5473,6 +5504,8 @@ export function createSession(seed             ) {
         setStore("compacting", false)
         // A compaction records the system prompt again, from this process's instructions.
         rememberPromptParts(store.sessionID, startedParts)
+        liveParts = startedParts
+        profileDirty = true
         emit("compacted")
         return
       }
@@ -6265,6 +6298,14 @@ export function createSession(seed             ) {
   }
 
   const api = Object.assign(self, {
+    refreshProfile({ memory = false, sharedFile = false } = {}) {
+      if (memory) resetMemoryContext(api)
+      if (sharedFile && (current || oc)) {
+        if (store.status === "idle" && !store.booting) void restart()
+        else restartAfterTurn = true
+      } else if (current || store.booting) profileDirty = true
+      // ACP recalculates harnessInstructions for each ordinary turn.
+    },
     updateBlocker() {
       if (store.booting || store.compacting || store.status !== "idle" || ocPrompting || ocQueue.length) return "the current turn"
       if (store.pause || store.resumeAt || store.authRequired || unsent.length) return "paused or unsent work"

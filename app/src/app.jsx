@@ -1,5 +1,5 @@
 import { copyText } from "./context/clipboard"
-import { forgetConversation } from "./context/conversations"
+import { forgetConversation, memoryEnabled } from "./context/conversations"
 import { currentClaudeModels, modelOrder, providerOrder } from "./context/modelpicker"
 import { findBinary, isWindows, openCommand, spawnOptions } from "./context/platform"
 import { dataDir } from "./context/paths"
@@ -1284,7 +1284,7 @@ function DialogHarness() {
     }
     for (const meter of displayQuota(store)) add(meter.name, usedText(meter) + " used" + (meter.resetsAt ? " · resets " + new Date(meter.resetsAt).toLocaleString() : ""), "Usage")
     add("Memory folder", memory.dir, "Local data")
-    add("Memories", config.memoryUse === false ? "off" : listMemories(memory).length + " saved · " + openMemories(store.sessionID).length + " open", "Local data")
+    add("Memories", !memoryEnabled(store.sessionID) ? "off" : listMemories(memory).length + " saved · " + openMemories(store.sessionID).length + " open", "Local data")
     if (store.engine) add("Local tools offered", tools.join(", ") || "none", "Local data")
     add("Subagents", config.subagents === false ? "off" : store.engine ? "native · settings sent as instructions" : "Claude Code", "Agents")
     add("Orchestrator", orchestrator().enabled && config.subagents !== false ? "on" : "off", "Agents")

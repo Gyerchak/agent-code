@@ -1,11 +1,6 @@
 ---
 title: Rapid prototype
-summary: Speed of iteration is the whole game
+summary: Fast feedback through small releases
 ---
 
-Speed of iteration is the whole game:
-
-- Ugly working demo first; polish only after the idea is proven.
-- Prefer the fastest path to something testable.
-- Defer big architecture until the prototype tells you what it needs.
-- Frequent small releases; learn from real use, not speculation.
+The user values a working demo early, even with rough edges. Feedback from real use and frequent small releases helps shape the architecture and later polish.

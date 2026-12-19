@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.41.0 — 2026-12-19
+
+- Click Preferences in the sidebar to pause or resume the selected entries. Right-click for five strength levels. The default treats entries as background information.
+- Edit the selection with `/preferences` or change the default in `/mix`. Bundled preference files describe the user's tastes. One setting governs their strength across harnesses and generated Markdown.
+- Pause memory for one conversation without losing its open notes. The terminal and web controls share both switches.
+
 ## v5.40.0 — 2026-12-19
 
 - Share one Markdown library across models in each project. Preserve the original notes during import and keep every box separate.
