@@ -59,7 +59,7 @@ function WorkLink(props) {
 }
 
 export function WorkSummary(props) {
-  const labels = () => props.labels ?? workLabels(props.counts, props.columns < 32 ? "tiny" : "full")
+  const labels = () => props.labels ?? workLabels(props.counts, props.columns < 36 ? "tiny" : "full")
   return (
     <box flexDirection="row" gap={props.gap ?? 2} flexShrink={0}>
       <box flexDirection="row" gap={1} flexShrink={0}>
@@ -70,6 +70,7 @@ export function WorkSummary(props) {
       </box>
       <WorkLink command="tasks.other" running={props.counts.tasks.running}>{labels()[1]}</WorkLink>
       <WorkLink command="tasks.all">All</WorkLink>
+      <WorkLink command="tasks.workflow" running={props.counts.workers.running || props.counts.tasks.running}>Map</WorkLink>
     </box>
   )
 }

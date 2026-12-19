@@ -10,7 +10,7 @@ test("wide footer keeps both work links beside full usage bars", () => {
   assert.deepEqual(layout.labels, ["Subagents 1/3", "Tasks 2/4"])
   assert.equal(layout.stacked, false)
   assert.equal(layout.mode, "full")
-  assert.equal(layout.size, 80)
+  assert.equal(layout.size, 85)
 })
 
 test("80 columns with a docked sidebar leave 46 cells for counts and percentages", () => {
@@ -20,11 +20,12 @@ test("80 columns with a docked sidebar leave 46 cells for counts and percentages
   assert.ok(layout.size <= 46)
   const estimates = workLayout(counts, 46, 2, { ...sizes, mini: 22 })
   assert.ok(estimates.size <= 46)
-  assert.deepEqual(estimates.labels, ["Sub 1/3", "Tasks 2/4"])
+  assert.deepEqual(estimates.labels, ["A 1/3", "T 2/4"])
+  assert.ok(estimates.size >= [...estimates.labels, "All", "Map"].join(" ").length + 2 + 22)
 })
 
 test("providers without meters reserve no extra gap or row", () => {
-  const layout = workLayout(counts, 88, 31, { full: 0, compact: 0, mini: 0 })
-  assert.equal(layout.size, 31)
+  const layout = workLayout(counts, 88, 36, { full: 0, compact: 0, mini: 0 })
+  assert.equal(layout.size, 36)
   assert.equal(layout.stacked, false)
 })

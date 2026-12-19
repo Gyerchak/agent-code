@@ -72,6 +72,13 @@ export function quotaValue(item) {
   return { used, text: (used >= 100 ? "100" : !reset && item.estimated ? "~" + value : value.replace(/0$/, "")) + "%" }
 }
 
+// A sample used to calibrate percentage estimates is not a recorded hit.
+export function sinceHitLabel(item) {
+  const known = Number.isSafeInteger(item.sinceHitTokens) && item.sinceHitTokens >= 0
+  if (!known && !item.primary) return ""
+  return (known ? number(item.sinceHitTokens) : "—") + " tokens since last limit hit"
+}
+
 const icon = '<svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 7v9a3 3 0 0 0 3 3h7M5 11h10"/><circle cx="5" cy="5" r="2"/><circle cx="18" cy="11" r="2.5"/><circle cx="18" cy="19" r="2.5"/></svg>'
 const stamp = n => n ? new Date(n).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—"
 const clamp = n => Math.min(100, Math.max(0, n))
@@ -105,13 +112,64 @@ function timeline(items, flow, tab, shells) {
     }).join("")
 }
 
+// The server sends workers in tree order and a bounded snapshot of active and
+// recent tasks. Attach those tasks to the reported owner, never to the worker
+// that merely happened to be running at the same time.
+function processMap(flow, tasks, tab, expanded) {
+  const owners = new Map(flow.nodes.map((node, i) => [node.key, "A" + (i + 1)]))
+  const byOwner = new Map()
+  const counts = flow.counts ?? tab.counts
+  for (const task of tasks) {
+    const owner = owners.has(task.owner) ? task.owner : task.owner ? "unlinked" : null
+    if (!byOwner.has(owner)) byOwner.set(owner, [])
+    byOwner.get(owner).push(task)
+  }
+  const now = Date.now()
+  function branch(item, depth, facts, label) {
+    const state = status(item)
+    const elapsed = item.start && (item.end || item.running) ? (item.running ? now : item.end) - item.start : undefined
+    const note = [facts, item.activity || item.detail].filter(Boolean).join(" · ")
+    return '<button class="wf-branch wf-' + state.toLowerCase() + '" data-entry="' + esc(item.key) +
+      '" style="--level:' + Math.min(depth, 5) + '">' +
+      '<span class="wf-kind">' + esc(label) + '</span><span class="wf-caption"><b>' + esc(item.title) +
+      '</b><small>' + esc(note) + '</small></span><span class="wf-progress">' + state +
+      (elapsed != null ? '<small>' + esc(time(elapsed)) + '</small>' : '') + '</span></button>'
+  }
+  const names = { shell: "Shell", terminal: "Term", monitor: "Watch", workflow: "Flow", tool: "Tool" }
+  function calls(owner, depth) {
+    const calls = byOwner.get(owner) ?? []
+    const group = owner ?? "root"
+    const open = expanded.has(group)
+    const active = calls.filter(task => task.running)
+    const complete = calls.filter(task => !task.running)
+    const visible = [...active, ...(open ? complete : complete.slice(0, 3))]
+    const more = complete.length - 3
+    return visible.map(task => branch(task, depth,
+      task.owner && !owners.has(task.owner) ? "Owner unavailable" : "", names[task.kind] || "Task")).join("") +
+      (more > 0 ? '<button class="wf-more" data-group="' + esc(group) + '" aria-expanded="' + open + '">' +
+        (open ? "Show fewer tasks" : "Show " + more + " more completed " + (more === 1 ? "task" : "tasks")) + "</button>" : "")
+  }
+  const active = (counts?.workers?.running || 0) + (counts?.tasks?.running || 0)
+  const running = tab.status === "running" || active
+  const label = tab.paused ? "Paused" : running ? "Live" : "Idle"
+  return '<div class="wf-root">' + icon + '<span><strong>Main session</strong><small>' + esc(current(tab)) +
+    '</small></span><span>' + label + (active ? ' · ' + number(active) + ' running' : '') + '</span></div>' +
+    (tasks.length || owners.size ? "" : '<p class="wf-wait">Tool calls and subagents appear here as work starts.</p>') +
+    calls(null, 0) + flow.nodes.map(node => {
+      const depth = Math.max(0, Number(node.depth) || 0)
+      const facts = ["from " + (owners.get(node.parent) || "main"), node.model].filter(Boolean).join(" · ")
+      return branch(node, depth, facts, owners.get(node.key)) + calls(node.key, depth + 1)
+    }).join("") + calls("unlinked", 0) +
+    (counts?.tasks?.total > tasks.length ? '<small>Showing active and recent tasks</small>' : "")
+}
+
 // One sheet for drill-down from the session sidebar or the phone's status row.
 export function createWorkflow(button, inspect) {
   const dialog = document.createElement("dialog")
   dialog.className = "wf-dialog"
   dialog.setAttribute("aria-label", "Session workflow")
   dialog.innerHTML = '<div class="wf-head">' + icon + '<strong>Workflow</strong><button class="wf-close" aria-label="Close workflow" autofocus>×</button></div>' +
-    '<div class="wf-nav"><button data-page="agents">Subagents</button><button data-page="tasks">Tasks</button><button data-page="usage">Usage</button></div>' +
+    '<div class="wf-nav"><button data-page="map">Map</button><button data-page="agents">Subagents</button><button data-page="tasks">Tasks</button><button data-page="usage">Usage</button></div>' +
     '<div class="wf-scroll"><div class="wf-report"></div><div class="wf-ledger" hidden><div class="wf-spending"></div><div class="wf-limits"></div></div></div>'
   document.body.append(dialog)
   const report = dialog.querySelector(".wf-report")
@@ -120,7 +178,8 @@ export function createWorkflow(button, inspect) {
   const spending = ledger.querySelector(".wf-spending")
   const pages = Array.from(dialog.querySelectorAll("[data-page]"))
   const summary = button.querySelector(".wf-count")
-  let tab, page = "agents", prior = ""
+  const expanded = new Set()
+  let tab, page = "map", prior = ""
   function render() {
     if (!dialog.open || !tab) return
     const flow = tab.workflow ?? { nodes: [] }
@@ -131,7 +190,7 @@ export function createWorkflow(button, inspect) {
     pages.forEach(node => {
       node.setAttribute("aria-pressed", String(node.dataset.page === page))
       const count = node.dataset.page === "agents" ? counts?.workers : node.dataset.page === "tasks" ? counts?.tasks : null
-      const text = node.dataset.page === "agents" ? "Subagents" : node.dataset.page === "tasks" ? "Tasks" : "Usage"
+      const text = { map: "Map", agents: "Subagents", tasks: "Tasks", usage: "Usage" }[node.dataset.page]
       node.textContent = text + (count ? " " + count.running + "/" + count.total : "")
     })
     ledger.hidden = page !== "usage"
@@ -143,18 +202,22 @@ export function createWorkflow(button, inspect) {
         ' tokens</b><progress max="100" value="' + clamp(100 * (ctx.tokens || 0) / ctx.max) + '"></progress></div>' : ""
       limitBox.innerHTML = context + quotaWindows(tab).map(item => {
         const { text, used } = quotaValue(item)
+        const sinceHit = sinceHitLabel(item)
         return '<div><b>' + esc(item.name || item.label) + ' · ' + text + '</b><progress max="100" value="' + used + '"></progress>' +
+          (sinceHit ? '<small>' + esc(sinceHit) + '</small>' : "") +
           (item.resetsAt ? '<small>Resets ' + esc(new Date(item.resetsAt).toLocaleString()) + '</small>' : "") + '</div>'
       }).join("")
       return
     }
-    const content = items.length ? (shells && counts?.tasks?.total > items.length ? '<small>Showing active and recent tasks</small>' : "") + timeline(items, flow, tab, shells) :
+    const content = page === "map" ? processMap(flow, tasks, tab, expanded) :
+      items.length ? (shells && counts?.tasks?.total > items.length ? '<small>Showing active and recent tasks</small>' : "") + timeline(items, flow, tab, shells) :
       '<div class="wf-empty">' + icon + '<b>No ' + (shells ? "tasks" : "subagents") + ' yet</b><span>Activity appears here as the session runs.</span></div>'
     if (content !== prior) {
-      const key = report.contains(document.activeElement) && document.activeElement.dataset.entry
+      const focused = report.contains(document.activeElement) && document.activeElement.dataset
       const scroll = report.parentNode.scrollTop
       report.innerHTML = prior = content
-      if (key) Array.from(report.querySelectorAll("button")).find(el => el.dataset.entry === key)?.focus({ preventScroll: true })
+      if (focused) Array.from(report.querySelectorAll("button")).find(el =>
+        focused.group ? el.dataset.group === focused.group : el.dataset.entry === focused.entry)?.focus({ preventScroll: true })
       report.parentNode.scrollTop = scroll
     }
   }
@@ -163,7 +226,7 @@ export function createWorkflow(button, inspect) {
     dialog.querySelector(".wf-scroll").scrollTop = 0
     render()
   }
-  function open(next = !tab?.counts?.workers?.total && tab?.counts?.tasks?.total ? "tasks" : "agents") {
+  function open(next = "map") {
     if (!tab) return
     if (!dialog.open) dialog.showModal()
     select(next)
@@ -173,16 +236,26 @@ export function createWorkflow(button, inspect) {
   dialog.querySelector(".wf-close").onclick = () => dialog.close()
   pages.forEach(node => node.onclick = () => select(node.dataset.page))
   report.onclick = event => {
+    const group = event.target.closest("[data-group]")?.dataset.group
+    if (group) {
+      if (expanded.has(group)) expanded.delete(group)
+      else expanded.add(group)
+      return render()
+    }
     const row = event.target.closest("[data-entry]")
     if (row) inspect(row.dataset.entry)
   }
   function update(next) {
-    if (dialog.open && keyFor(tab) !== keyFor(next)) dialog.close()
+    if (keyFor(tab) !== keyFor(next)) {
+      if (dialog.open) dialog.close()
+      expanded.clear()
+    }
     tab = next
     button.disabled = !tab
-    const count = tab?.workflow?.counts?.workers ?? tab?.counts?.workers
-    if (summary) summary.textContent = count?.total ? count.running + "/" + count.total : ""
-    button.classList.toggle("wf-live", !!count?.running)
+    const counts = tab?.workflow?.counts ?? tab?.counts
+    const active = (counts?.workers?.running || 0) + (counts?.tasks?.running || 0)
+    if (summary) summary.textContent = active ? active + " live" : ""
+    button.classList.toggle("wf-live", !!active)
     render()
   }
   return { open, update, close: () => dialog.close(), visible: () => dialog.open }

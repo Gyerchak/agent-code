@@ -31,7 +31,9 @@
 .wf-head svg { color: var(--wf-blue); }
 .wf-head .wf-close { margin-left: auto; font-size: 23px; width: 44px; height: 44px; border-radius: 12px; }
 .wf-nav { display: flex; flex: none; gap: 4px; padding: 0 16px; border-bottom: 1px solid var(--border); }
-.wf-nav button { flex: 1; min-height: 44px; border-radius: 0; border-bottom: 2px solid transparent; }
+.wf-nav button { flex: 1; min-width: 0; min-height: 44px; border-radius: 0; border-bottom: 2px solid transparent; overflow-wrap: anywhere; }
+.wf-nav button[data-page="agents"] { flex: 1.5; }
+.wf-nav button[data-page="tasks"] { flex: 1.25; }
 .wf-nav button[aria-pressed=true] { border-color: var(--wf-accent); color: var(--wf-accent); font-weight: 600; }
 .wf-scroll { padding: 16px 20px 22px; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .wf-origin, .wf-axis, .wf-state { display: flex; align-items: center; gap: 8px; }
@@ -51,6 +53,37 @@
 .wf-report .wf-running { --wf-status: var(--wf-blue); }
 .wf-report .wf-failed { --wf-status: var(--wf-error); }
 .wf-report .wf-saved { --wf-status: var(--wf-muted); }
+.wf-root {
+  display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 12px;
+  background: var(--element); border: 1px solid var(--border);
+}
+.wf-root svg, .wf-root > span:last-child { color: var(--wf-blue); flex-shrink: 0; }
+.wf-root > span:last-child { margin-left: auto; font-size: 12px; }
+.wf-root small, .wf-branch small { display: block; }
+.wf-wait { margin: 20px; color: var(--wf-muted); text-align: center; }
+.wf-report .wf-branch {
+  --wf-status: var(--wf-green);
+  --indent: calc(12px + var(--level) * 18px);
+  position: relative; display: grid; align-items: center; gap: 10px;
+  grid-template-columns: 48px minmax(0, 1fr) max-content; text-align: left;
+  min-height: 50px; width: 100%; padding: 8px 8px 8px calc(var(--indent) + 18px); border-radius: 8px;
+}
+.wf-report .wf-branch.wf-running { --wf-status: var(--wf-blue); }
+.wf-report .wf-branch.wf-failed { --wf-status: var(--wf-error); }
+.wf-report .wf-branch.wf-saved { --wf-status: var(--wf-muted); }
+.wf-branch::before {
+  content: ""; position: absolute; inset: 0 auto 0 var(--indent);
+  width: 13px; border-left: 1px solid var(--border);
+  background: linear-gradient(var(--border),var(--border)) center / 100% 1px no-repeat;
+}
+.wf-branch:last-of-type::before { bottom: 50%; background-position: bottom; }
+.wf-branch:hover, .wf-branch:focus-visible { background-color: var(--element); }
+.wf-dialog .wf-more { display: block; min-height: 40px; padding: 6px 12px; color: var(--wf-blue); font-size: 13px; }
+.wf-kind { color: var(--wf-accent); background: var(--bg); font-size: 12px; padding: 4px; text-align: center; font-weight: 600; border-radius: 7px; }
+.wf-caption b, .wf-caption small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-caption small:empty { display: none; }
+.wf-progress { text-align: right; color: var(--wf-status); font-size: 12px; font-weight: 600; }
+.wf-progress small { font-weight: 400; }
 .wf-node:hover, .wf-head .wf-close:hover, .wf-node:focus-visible { background-color: var(--element); }
 .wf-node .wf-title, .wf-node .wf-note { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wf-node .wf-note { color: var(--wf-blue); font-size: 13px; }
@@ -74,11 +107,14 @@
 .wf-metric span { display: block; color: var(--wf-muted); font: 12px/1.55 var(--mono, monospace); }
 .wf-limits { margin-top: 18px; display: grid; gap: 14px; }
 .wf-limits progress { display: block; width: 100%; height: 8px; margin: 4px 0; accent-color: var(--wf-blue); }
+.wf-limits small { display: block; }
 @media (max-width: 520px) {
   .wf-dialog { margin: auto 0 0; width: 100%; border-radius: 18px 18px 0 0; padding-bottom: env(safe-area-inset-bottom); }
   .wf-scroll { padding: 12px; }
   .wf-nav { font-size: 12px; padding: 0 6px; }
-  .wf-nav button:first-child { flex: 1.4; }
+  .wf-nav button { line-height: 1.15; }
+  .wf-report .wf-branch { --indent: calc(6px + var(--level) * 10px); gap: 6px; grid-template-columns: 42px minmax(0, 1fr) max-content; padding-right: 1px; }
+  .wf-root > span:last-child { flex-shrink: 1; text-align: right; max-width: 38%; }
   .wf-node { grid-template-columns: minmax(0,1fr); }
 }
 .wf-queue { font: 13px/1.5 var(--sans, system-ui); padding: 8px 0; }

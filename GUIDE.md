@@ -126,7 +126,8 @@ manual memory edits send no prompt. Model inference and content sent with a futu
   - **Hold for later** keeps input locally until you send a new idle message or choose **Queue held messages**. Only this option intentionally waits for another manual send.
   - Windows with shared settings follow the same mode. Switching in another window never sends saved notes by itself. Any text delivered to the model can use tokens.
 - **Tools** in the Tasks list includes file operations, searches and MCP calls from the main conversation and its workers. Each call counts once. Select an entry to see its available output. Search covers older calls too, even when only the recent ones are displayed.
-- **Workflow** in the sidebar or `/workflow` opens a local timeline. Select a worker to see its transcript. Use Tab to filter running workers and T for all work. The time axis uses reported start and end events. Parallel thinking times can add up to more than elapsed time. The monitor never sends a model prompt.
+- **Workflow map** in the sidebar and **Map** beside Tasks open a live process tree. You can also type `/map` or `/workflow`. The main session and each worker have their own tools and commands. Click a row to inspect its transcript or output. Expand older calls per branch. In the terminal, Tab filters to live work, W switches to the worker timeline and T opens all work. The monitor sends no model prompt.
+- **Tokens since last limit hit** counts locally recorded Codex input and output tokens since the last confirmed hit for that meter. Rolling and weekly counts are independent and include matching boxes. A dash means there is no recorded hit. Activity on other machines and history outside the local records may be missing.
 - **Subagents and Tasks** below the prompt show separate running and total counts. Click either
   group, use `/workers` or `/background-tasks`, or open `/tasks`, the Work tab or
   the web task list to see worker activity and open a transcript. Codex live updates and local
@@ -203,7 +204,7 @@ chats, `/settings` holds the options (and can save, restore or reset them), `/co
 
 1. On the computer, open `/remote` and enable the server for the window you want. Choose **Show the pairing code and QR**.
 2. Scan the code or open the displayed server address with `/phone/` appended. Sign in on the phone. For the full web interface use the same address without `/phone/`.
-3. Tap **Workflow** for workers, commands and usage. Use **Add to Home Screen** if your browser offers it. Installation and offline app assets need a secure browser context. Live chats need a connection to the computer.
+3. Tap **Process map** for workers, commands and usage. Use **Add to Home Screen** if your browser offers it. Installation and offline app assets need a secure browser context. Live chats need a connection to the computer.
 
 The computer runs the work. Switching windows can mean switching ports. Disconnect a device in Remote server settings. Desktop streaming requires a supported Linux desktop and its screen-sharing permission.
 

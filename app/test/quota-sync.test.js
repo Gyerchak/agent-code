@@ -53,3 +53,14 @@ test("sibling windows exchange only meter data and disconnect after login change
   await sleep(350)
   assert.equal(box[0].utilization, 63.7421)
 })
+
+test("a confirmed block travels with the meter and clears with a newer provider reading", () => {
+  const first = meter({ utilization: 99.87, observedAt: Date.now() - 3000 })
+  const hit = mergeQuota([first], [{ ...first, hit: true, observedAt: first.observedAt + 1000 }])
+  assert.equal(hit[0].hit, true)
+  const corrected = mergeQuota(hit, [{ ...first, utilization: 95.12, observedAt: first.observedAt + 2000 }])
+  assert.equal(corrected[0].hit, false)
+  assert.equal(corrected[0].utilization, 95.12)
+  const reset = [meter({ utilization: 0, resetsAt: first.resetsAt + 3600000 })]
+  assert.equal(mergeQuota(reset, hit), reset)
+})

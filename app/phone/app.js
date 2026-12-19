@@ -388,11 +388,12 @@ async function send() {
   const key = state.current
   const files = state.files
   if (!text && !files.length) return
-  if (!files.length && ["/workflow", "/tasks", "/spend", "/workers", "/background-tasks", "/queue"].includes(text)) {
+  if (!files.length && ["/workflow", "/workflows", "/map", "/tasks", "/spend", "/workers", "/background-tasks", "/queue"].includes(text.toLowerCase())) {
     if (!state.detail) return showError("Select a session first")
     $("prompt").value = ""
-    if (text === "/queue") return $("settings-button").click()
-    workflow.open(text === "/spend" ? "usage" : ["/tasks", "/background-tasks"].includes(text) ? "tasks" : "agents")
+    const command = text.toLowerCase()
+    if (command === "/queue") return $("settings-button").click()
+    workflow.open(command === "/spend" ? "usage" : ["/tasks", "/background-tasks"].includes(command) ? "tasks" : command === "/workers" ? "agents" : "map")
     return
   }
   $("send").disabled = true

@@ -1,5 +1,5 @@
 // Plan the activity strip in terminal cells. The arrow opens a worker directly,
-// and the three remaining links open filtered or combined lists.
+// and the remaining links open lists and the workflow map.
 export function workLabels(counts, style = "full") {
   const agent = style === "full" ? "Subagents" : style === "short" ? "Agents" : style === "compact" ? "Sub" : "A"
   return [
@@ -11,7 +11,7 @@ export function workLabels(counts, style = "full") {
 export function workLayout(counts, columns, inline, sizes) {
   function links(style, gap) {
     const labels = workLabels(counts, style)
-    const size = labels.join(" ".repeat(gap)).length + gap + 3 + (counts.workers.total ? 2 : 0)
+    const size = [...labels, "All", "Map"].join(" ".repeat(gap)).length + (counts.workers.total ? 2 : 0)
     return { labels, gap, size }
   }
   const wide = links("full", 2)

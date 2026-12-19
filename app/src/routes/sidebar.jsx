@@ -138,11 +138,10 @@ function Meter(props                                             ) {
       {(w                       ) => (
         <box>
           <UsageBar label={label()} window={w()} width={Math.max(4, Math.min(18, available() - label().length))} reset={false} />
-          <Show when={w().intervalTokens && w().resetsAt > clock()}>
-            <text fg={theme.textMuted}>~{w().intervalTokens.toLocaleString()} tokens since last % change</text>
-          </Show>
-          <Show when={w().learningTokens && w().resetsAt > clock()}>
-            <text fg={theme.textMuted}>+{w().learningTokens.toLocaleString()} tokens · calibrating</text>
+          <Show when={w().sinceHitTokens != null || w().primary}>
+            <text fg={theme.textMuted}>
+              {w().sinceHitTokens?.toLocaleString() ?? "—"} tokens{sidebarLayout(dimensions().width).content < 36 ? "\n" : " "}since last limit hit
+            </text>
           </Show>
           <Show when={!w().resetsAt || w().resetsAt  > clock()}>
             <text fg={theme.textMuted}>{resetsIn(w().resetsAt)}</text>
@@ -657,15 +656,15 @@ function SideTabs(props) {
 
 function WorkflowButton(props) {
   const [hover, setHover] = createSignal(false)
-  const workers = createMemo(() => workCounts(props.entries).workers)
+  const running = createMemo(() => props.entries.filter(entry => entry.running).length)
   return (
     <box flexDirection="row" gap={1} paddingLeft={1} paddingRight={1} flexShrink={0}
       backgroundColor={hover() ? theme.border : theme.backgroundElement}
       onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)}
       onMouseUp={e => { if (e.button === 0) runCommand("tasks.workflow") }}>
-      <text fg={theme.primary} flexGrow={1} wrapMode="none" truncate>⑂  Workflow</text>
-      <text fg={workers().running ? theme.secondary : theme.textMuted} flexShrink={0}>
-        {workers().total ? workers().running + "/" + workers().total + "  ›" : "›"}
+      <text fg={theme.primary} flexGrow={1} wrapMode="none" truncate>⑂  Workflow map</text>
+      <text fg={running() ? theme.secondary : theme.textMuted} flexShrink={0}>
+        {running() ? running() + " live  ›" : "›"}
       </text>
     </box>
   )

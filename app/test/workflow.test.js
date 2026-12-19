@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { taskEntries, taskOutput, workCounts } from "../src/context/tasklist.js"
-import { timelineSegment, workflowSnapshot } from "../src/context/workflow.js"
+import { processMap, timelineSegment, workflowSnapshot } from "../src/context/workflow.js"
 
 const tool = (id, name, fields) => ({ id, type: "tool", name, status: "running", ...fields })
 const message = (...parts) => ({ type: "assistant", parts })
@@ -48,3 +48,36 @@ for (const engine of [undefined, "codex", "dsh", "opencode"]) {
     assert(!JSON.stringify(view).includes("contents"))
   })
 }
+
+test("the map includes local commands without any subagents and folds old work per owner", () => {
+  const calls = Array.from({ length: 10 }, (_, n) => ({
+    key: "call" + n, title: "Command " + n, kind: "shell", order: n,
+    start: n + 1, end: n + 2, running: false,
+  }))
+  const flow = workflowSnapshot(calls, 20)
+  const folded = processMap(calls, flow, { now: 20 })
+  assert.equal(folded.nodes.length, 7)
+  assert.equal(folded.nodes[0].key, "call9")
+  assert.equal(folded.nodes.at(-1).title, "Show 4 earlier calls")
+  assert.equal(folded.startedAt, 5)
+  const all = processMap(calls, flow, { now: 20, expanded: new Set([null]) })
+  assert.equal(all.nodes.filter(n => n.kind === "shell").length, 10)
+  assert.equal(all.elapsedMs, 10)
+  assert.equal(processMap(calls, flow, { live: true }).nodes.length, 0)
+})
+
+test("live map preserves the chain to an active command under an idle worker", () => {
+  const entries = [
+    worker("parent", 1, 2), worker("child", 2, 3, "parent"),
+    { key: "tool:x", title: "Read", kind: "tool", owner: "child", running: true, start: 5 },
+    { key: "tool:y", title: "Write", kind: "tool", owner: "child", running: false, start: 3, end: 4 },
+    worker("other", 1, 4),
+  ]
+  const map = processMap(entries, workflowSnapshot(entries, 10), { live: true, now: 10 })
+  assert.deepEqual(map.nodes.map(n => [n.key, n.depth]), [["parent",0],["child",1],["tool:x",2]])
+  assert.equal(map.elapsedMs, 9)
+  assert.equal(map.counts.tasks.running, 1)
+  assert.equal(map.nodes.at(-1).worker, false)
+  assert.equal(map.nodes.at(-1).branch, "    └─")
+  assert.equal(entries[0].branch, undefined)
+})

@@ -71,3 +71,66 @@ export function timelineSegment(node, snapshot, width) {
   const end = node.running ? width : node.end ? Math.ceil((node.end - snapshot.startedAt) * width / span) : start + 1
   return { start, length: Math.max(1, Math.min(width, end) - start) }
 }
+
+// A process map extends the worker tree with the actual tools owned by each
+// session. Keep all running work and fold older calls separately per branch.
+export function processMap(entries, flow, { live = false, expanded = new Set(), now = Date.now() } = {}) {
+  const parentOf = new Map(flow.nodes.map(node => [node.key, node.parent]))
+  const visible = new Set()
+  const byOwner = new Map()
+  for (const entry of entries) {
+    if (isWorker(entry) || (live && !entry.running)) continue
+    const owner = parentOf.has(entry.owner) ? entry.owner : null
+    if (!byOwner.has(owner)) byOwner.set(owner, [])
+    byOwner.get(owner).push(entry)
+    if (owner) visible.add(owner)
+  }
+  // An idle parent is still needed to explain a running child's position.
+  for (let i = flow.nodes.length - 1; i >= 0; i--) {
+    const node = flow.nodes[i]
+    if (live && !node.running && !visible.has(node.key)) continue
+    visible.add(node.key)
+    if (node.parent) visible.add(node.parent)
+  }
+  const children = new Map()
+  for (const node of flow.nodes) {
+    if (!visible.has(node.key)) continue
+    if (!children.has(node.parent)) children.set(node.parent, [])
+    children.get(node.parent).push(node)
+  }
+  function branch(owner) {
+    const tasks = byOwner.get(owner) ?? []
+    const active = tasks.filter(task => task.running)
+    const done = tasks.filter(task => !task.running).sort((a, b) =>
+      (b.end || b.start || 0) - (a.end || a.start || 0) || b.order - a.order)
+    const limit = owner || visible.size ? 2 : 6
+    const open = expanded.has(owner)
+    const calls = open ? done : done.slice(0, limit)
+    const group = done.length > limit ? [{
+      key: "history:" + (owner ?? "main"), parent: owner, kind: "history",
+      title: open ? "Collapse earlier calls" : "Show " + (done.length - limit) + " earlier calls",
+    }] : []
+    return [...active, ...(children.get(owner) ?? []), ...calls, ...group]
+  }
+  const nodes = []
+  const stack = []
+  function push(owner, prefix, depth) {
+    const items = branch(owner)
+    for (let i = items.length - 1; i >= 0; --i)
+      stack.push({ item: items[i], prefix, depth, last: i === items.length - 1 })
+  }
+  push(null, "", 0)
+  let startedAt, lastTime
+  while (stack.length) {
+    const { item, prefix, depth, last } = stack.pop()
+    const worker = isWorker(item)
+    const node = { ...item, depth, last, worker, branch: prefix + (last ? "└─" : "├─") }
+    nodes.push(node)
+    if (node.start > 0) {
+      startedAt = Math.min(startedAt ?? node.start, node.start)
+      lastTime = Math.max(lastTime ?? 0, node.running ? now : node.end || node.start)
+    }
+    if (worker) push(node.key, (prefix + (last ? "  " : "│ ")).slice(-10), depth + 1)
+  }
+  return { ...flow, nodes, startedAt, elapsedMs: startedAt ? Math.max(0, lastTime - startedAt) : 0 }
+}

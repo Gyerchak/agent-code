@@ -170,10 +170,10 @@ body.pairing > :not(#pairing) { display: none !important; }
 #signin #code { letter-spacing: .14em; }
 #signin #login-error { color: var(--red); }
 #submit { width: 100%; min-height: 46px; }
-@media (max-width: 480px) { #host { display: none; } }
+@media (max-width: 480px) { #host, #workflow .wf-count { display: none; } }
 @media (max-width: 370px) {
   #activity button { font-size: 12px; padding: 2px; }
-  #workflow .wf-count, body > header .wf-launch::before { display: none; }
+  #workflow .wf-prefix, body > header .wf-launch::before { display: none; }
   #status { flex-basis: 55px; }
   .actions button { font-size: 12px; }
 }

@@ -58,7 +58,7 @@ Open `/models`, choose a model, then press **Tab** to pick Chat, Build or Plan. 
 | --- | --- |
 | Connect a provider | `/login` or `/connect` |
 | Return to a conversation | `/sessions` |
-| See what workers are doing | `/workflow` or the **Workflow** button |
+| Open the process map | `/map`, `/workflow` or the **Map** button |
 | Compare main and worker usage by provider | `/spend` |
 | Inspect tools and shell calls | `/tasks` |
 | Queue Codex messages or steer an active turn | **Follow-ups** above **Auto-resume**, or `/queue` |
@@ -67,10 +67,10 @@ Open `/models`, choose a model, then press **Tab** to pick Chat, Build or Plan. 
 
 ## Watch a workflow
 
-See which agent delegated a task, which workers ran together and how long each worked. Select a worker for its transcript or a shell command for its output. The view reads activity already reported by your local harness. Opening it spends no model tokens.
+See which tools and commands ran in the main session, which workers ran together and how long each worked. Select a worker for its transcript or a shell command for its output. The view reads activity already reported by your local harness. Opening it spends no model tokens.
 
 <p align="center">
-  <img src="workflow.png" width="58%" alt="Browser workflow for a package upgrade with four workers and overlapping timelines">
+  <img src="workflow.png" width="58%" alt="Browser workflow for a package upgrade with four workers and linked shell calls">
   <img src="phone.png" width="33%" alt="The same workflow in the phone app with a nested explorer">
 </p>
 

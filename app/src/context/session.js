@@ -42,7 +42,7 @@ import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
 import { sharedStateDir, claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
 import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
-import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
+import { indexedChildren, observeCodexHits, savedCodexTokens, startCodexLedger } from "./codexusage"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { isSubagentTool } from "./tasklist"
 import { nextPromptBatch, steerText, supportsSteering } from "./followups"
@@ -3278,6 +3278,7 @@ export function createSession(seed             ) {
     let quotaSync, latestQuota = 0
     const applyQuota = windows => {
       if (gen !== generation || oc?.client !== client || windows === store.quota) return
+      if (harness.id === "codex") observeCodexHits(windows)
       setStore("quota", reconcile(windows, { key: null }))
       if (store.sessionID && !store.booting) checkSchedules()
     }

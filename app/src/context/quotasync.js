@@ -42,9 +42,9 @@ export function mergeQuota(local, shared) {
     const other = byId.get(keyOf(m))
     if (!other || !valid(m) || Math.abs(m.resetsAt - other.resetsAt) > 5000) return m
     if (other.observedAt < m.observedAt || (other.observedAt === m.observedAt && Number.isInteger(other.utilization))) return m
-    if (other.observedAt === m.observedAt && other.utilization === m.utilization) return m
+    if (other.observedAt === m.observedAt && other.utilization === m.utilization && !!other.hit === !!m.hit) return m
     changed = true
-    return { ...m, utilization: other.utilization, observedAt: other.observedAt }
+    return { ...m, utilization: other.utilization, observedAt: other.observedAt, hit: other.hit === true }
   })
   return changed ? next : local
 }
@@ -70,8 +70,8 @@ export function quotaChannel({ directory, engine, login, write, onChange }) {
     publish(windows) {
       if (loginStamp(login) !== stamp) return windows
       const next = mergeQuota(windows, read())
-      const meters = next.filter(valid).map(({ poolId, meterId, utilization, observedAt, resetsAt }) =>
-        ({ poolId, meterId, utilization, observedAt, resetsAt }))
+      const meters = next.filter(valid).map(({ poolId, meterId, utilization, observedAt, resetsAt, hit }) =>
+        ({ poolId, meterId, utilization, observedAt, resetsAt, hit }))
       if (meters.length) {
         try { write(file, JSON.stringify({ stamp, meters })) } catch {}
       }

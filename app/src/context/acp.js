@@ -316,6 +316,7 @@ export function quotaWindows(snapshot, observedAt = Date.now()) {
         poolId: pool.poolId,
         meterId: meter.meterId,
         observedAt,
+        hit: meter.status === "exceeded",
         utilization: Math.max(0, Math.min(100, used)),
         resetsAt: Date.parse(meter.resetsAt) || undefined,
       })

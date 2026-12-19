@@ -1,5 +1,10 @@
 # Changelog
 
+## v5.53.0 — 2026-12-19
+
+- Click **Map** beside Tasks or **Workflow map** in the sidebar. The process map shows live and recent tools and commands under the main session or the worker that ran them. Open a row to inspect its output. Use `/map` or `/workflow` on desktop, web and phone.
+- The Codex sidebar now reports **tokens since last limit hit** separately for the rolling and weekly windows. Each count starts at a confirmed hit. A dash means no hit has been recorded.
+
 ## v5.52.0 — 2026-12-19
 
 - **Follow-ups** above Auto-resume shows how Codex handles the next message. Queue is the default. Left-click to switch between Queue and Steer on supported adapters. Right-click or use `/queue` for all modes, including Hold.

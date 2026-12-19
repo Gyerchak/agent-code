@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite"
 import { createSignal } from "solid-js"
 import { harnessHome } from "./harnesshome"
 import { codexUsage } from "./transcripts"
+import { hitCounts, recordHit } from "./codexhits.js"
 
 // Some Codex endpoints report whole percentages. Interpolate only inside the current percentage
 // point, from completed inferences in this window's CODEX_HOME. Never feed an
@@ -19,6 +20,7 @@ const root = harnessHome("codex")
 const sessions = path.resolve(root, "sessions") + path.sep
 const files = new Map()
 const [samples, publish] = createSignal(new Map())
+const [lastHits, publishHits] = createSignal({}, { equals: (a, b) => JSON.stringify(a) === JSON.stringify(b) })
 const [indexed, setIndexed] = createSignal([])
 export function indexedChildren(store) {
   if (store.engine !== "codex" || !store.sessionID) return []
@@ -60,6 +62,19 @@ const filename = createHash("sha256").update(root).digest("hex").slice(0, 20) + 
 let lastSaved
 let local = new Map()
 let lastShared = 0
+let checkpoints = {}
+let observations = {}
+let requests = []
+
+// Called only for accepted ACP snapshots, not animated/estimated meters.
+export function observeCodexHits(windows) {
+  for (const window of windows) {
+    if (!window.primary || window.estimated || !(window.hit || window.utilization >= 100)) continue
+    if (window.observedAt < since || loginStamp(login) !== currentLogin) continue
+    recordHit(observations, window.meterId, window.observedAt, window.resetsAt)
+    lastShared = 0
+  }
+}
 
 // Reset timestamps can vary by several seconds between successive updates.
 function matching(map, key) {
@@ -92,8 +107,10 @@ async function share() {
     }
   }
   merge(local)
+  const siblings = []
+  let concurrent
   try {
-    if (!lastSaved && local.size) {
+    if (!lastSaved) {
       try {
         const previousData = JSON.parse(await readFile(path.join(directory, filename), "utf8"))
         const prior = new Map(previousData.stamp === loginStamp(login) ? previousData.meters : [])
@@ -108,17 +125,31 @@ async function share() {
     }
     const stamp = loginStamp(login)
     if (stamp !== currentLogin) return
-    const data = JSON.stringify({ stamp, meters: [...local] })
-    if (data !== lastSaved && (local.size || lastSaved)) {
-      atomicText(path.join(directory, filename), data)
-      lastSaved = data
-    }
-    for (const file of await readdir(directory)) {
-      if (file === filename || !/^[a-f0-9]{20}\.json$/.test(file)) continue
+    for (const file of await readdir(directory).catch(() => [])) {
+      if (!/^[a-f0-9]{20}\.json$/.test(file)) continue
       try {
         const data = JSON.parse(await readFile(path.join(directory, file), "utf8"))
-        if (data.stamp === stamp) merge(data.meters)
+        if (data.stamp !== stamp) continue
+        if (file === filename) {
+          concurrent = data.hits
+          continue
+        }
+        merge(data.meters)
+        if (data.hits) siblings.push(data.hits)
       } catch {}
+    }
+    if (loginStamp(login) !== stamp) return
+    const result = hitCounts(checkpoints, observations, requests, siblings, Date.now(), concurrent)
+    checkpoints = result.local
+    observations = {}
+    // Cover a sibling reporting a hit shortly after our own tokens
+    // arrive. The checkpoint excludes already counted samples.
+    requests = requests.filter(row => row.time > Date.now() - 30_000)
+    publishHits(result.combined)
+    const data = JSON.stringify({ stamp, meters: [...local], hits: checkpoints })
+    if (data !== lastSaved && (local.size || lastSaved || Object.keys(checkpoints).length)) {
+      atomicText(path.join(directory, filename), data)
+      lastSaved = data
     }
   } catch {}
   publish(combined)
@@ -172,9 +203,12 @@ async function ingest(file) {
     // tokens are already part of output. Calibrate to observed steps below.
     const units = input - cached + cached * 0.1 + output * 5
     if (!Number.isFinite(units) || units < 0) continue
+    if (fresh) requests.push({ time, total: count, tokens: last?.total_tokens ?? input + output })
     for (const [id, meter] of [["primary", primary], ["secondary", secondary]]) {
       const reset = meter?.resets_at * 1000
       const used = providerPercent(meter?.used_percent, meter?.used_percent_precise)
+      // Hits remain meaningful *after* a reset, unlike quota estimates.
+      if (used === 100 || meter?.status === "exceeded") recordHit(observations, id, time, reset)
       if (!(reset > Date.now()) || !Number.isFinite(used) || used < 0 || used > 100) continue
       state.events.push({ key: id + "/" + reset, time, used, units, tokens: input + output })
     }
@@ -253,6 +287,10 @@ export function startCodexLedger(activity, tabs) {
       since = Date.now()
       files.clear()
       local.clear()
+      checkpoints = {}
+      requests = []
+      observations = {}
+      publishHits({})
       publish(new Map())
       listed = 0
       lastSaved = undefined
@@ -287,14 +325,17 @@ export function displayQuota(store, animate = true) {
   const quota = store.quota ?? []
   if (store.engine !== "codex") return quota
   const latest = samples()
+  const hits = lastHits()
   return quota.map((meter) => {
-    if (!meter.primary || !(meter.resetsAt > Date.now())) return meter
+    if (!meter.primary) return meter
+    if (hits[meter.meterId]) meter = { ...meter, ...hits[meter.meterId] }
+    if (!(meter.resetsAt > Date.now())) return meter
     const key = meter.meterId + "/" + meter.resetsAt
     const s = matching(latest, key)
     if (!s) return meter
     // A precise provider reading replaces interpolation immediately.
     if (s.used !== meter.utilization && s.changedAt <= meter.observedAt) return meter
-    const base = s.used === meter.utilization ? meter : { ...meter, utilization: s.used }
+    const base = s.used === meter.utilization ? meter : { ...meter, utilization: s.used, hit: s.used >= 100 }
     if (s.used >= 100 || !Number.isInteger(s.used)) return base
     // Drop the provisional output as soon as the inference appears on disk
     // or an ACP usage_update retires it, whichever happens first.

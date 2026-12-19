@@ -79,6 +79,7 @@
               <button id="worker-count" data-command="workers" title="Subagents running / total"></button>
               <button id="task-count" data-command="background-tasks" title="Tasks running / total"></button>
               <button id="all-work" title="View all work">All</button>
+              <button id="open-map" title="Open workflow process map" aria-haspopup="dialog">Map</button>
             </div>
             <button id="status-limits" class="hidden" title="View usage and reset times" aria-controls="usage"></button>
           </div>
@@ -96,7 +97,7 @@
       <aside id="right" class="right">
         <div class="inspector-head"><strong>Session</strong><button class="icon" data-icon="right" id="close-right" title="Hide session panel"></button></div>
         <div class="panel">
-          <button id="workflow" class="wf-launch" aria-haspopup="dialog">Workflow <span class="wf-count"></span></button>
+          <button id="workflow" class="wf-launch" aria-haspopup="dialog" title="Workflow · Process map">Process map <span class="wf-count"></span></button>
           <div class="row-buttons"><button data-command="tasks">Tasks</button><button data-command="agents">Agents</button><button data-command="memories">Memory</button><button data-command="settings">All settings</button></div>
         </div>
         <div class="panel">

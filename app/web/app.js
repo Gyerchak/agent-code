@@ -1,4 +1,4 @@
-import { createWorkflow, quotaValue, renderSpend } from "./phone/workflow.js"
+import { createWorkflow, quotaValue, renderSpend, sinceHitLabel } from "./phone/workflow.js"
 // Agent Code web app: the browser side. It talks to an Agent Code window: the one on this computer (acode-web's
 // server on 127.0.0.1, with the launcher's one-time code in the address, #c=…), or any window's Remote server from
 // another device (signed in with a pairing code or a login; #pair=… / #user=… fill the sign-in in). Chats live in
@@ -656,9 +656,9 @@ function renderUsage() {
       const short = window.label || (label === "5-hour" ? "5h" : label === "Weekly" ? "wk" : label)
       compact.push(`<span class="${color}">${escape(short)} ${percent}%</span>`)
     }
-    const learning = !expired && window.intervalTokens ? `~${Number(window.intervalTokens).toLocaleString()} tokens since last % change · ` : !expired && window.learningTokens ? `+${Number(window.learningTokens).toLocaleString()} tokens · calibrating · ` : ""
+    const sinceHit = sinceHitLabel(window)
     const reset = window.resetsAt ? new Date(window.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : ""
-    return `<div>${escape(label)} ${percent}%</div><div class="bar"><i class="${color}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${learning}${reset && !expired ? `resets ${escape(reset)}` : ""}</div>`
+    return `<div>${escape(label)} ${percent}%</div><div class="bar"><i class="${color}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${[sinceHit, reset && !expired && `resets ${escape(reset)}`].filter(Boolean).join(" · ")}</div>`
   }
   const meters = quota ?? (claude ? [
     limits.fiveHour && { ...limits.fiveHour, name: "5-hour" },
@@ -1149,7 +1149,7 @@ async function sendMessage() {
   if (state.uploads) return toast("Wait for the attachments to finish loading")
   const input = $("input")
   const text = input.value.trim()
-  if (text.toLowerCase() === "/workflow" && !state.files.length && state.tab) {
+  if (["/workflow", "/workflows", "/map"].includes(text.toLowerCase()) && !state.files.length && state.tab) {
     input.value = ""
     autosize()
     workflow.open()
@@ -1510,6 +1510,7 @@ function layout(part, hidden) {
 }
 
 function wire() {
+  $("open-map").onclick = () => workflow.open()
   $("all-work").onclick = () => void runCommandId("tasks.all")
   $("first-worker").onclick = () => {
     const first = state.tab?.tasks?.find(t => t.worker)
