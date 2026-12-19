@@ -1,5 +1,12 @@
 # Changelog
 
+## v5.38.0 — 2026-12-19
+
+- Pick up completed local builds in each idle window. The engine can replace itself on supported systems while keeping the terminal, the window's tabs and their order. Startup prompts run only once.
+- Use /live for update status and Settings → Live updates to opt out. Active turns, background tasks, drafts, open dialogs and connected remote devices defer the engine change.
+- Apply web styles immediately and refresh changed web code when the page is idle and free of drafts. The browser reconnects to the same local server address.
+- Build after a successful /update. Watch terminal and browser source files with npm run dev.
+
 ## v5.37.0 — 2026-12-19
 
 - Add a native C++23 Linux desktop window with three appearance profiles, independent box preferences and full terminal access. Open it with `acode-app` or the box launcher's `app` action.

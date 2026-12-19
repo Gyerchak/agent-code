@@ -9,12 +9,16 @@ import { statSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { App } from "./app"
 import { refreshCatalog } from "./context/catalog"
-import { closeWindow, registerWindow, watchWindows } from "./context/windows"
+import { closeWindow, registerWindow, watchWindows, windowStarted } from "./context/windows"
 import { refreshProviders } from "./context/providers"
 import { setExitHandler } from "./context/app"
 import { log } from "./context/log"
-import { flushConfig } from "./context/config"
-import { active, adoptTabs, app, continueLast, flushTabs, initTabs, disposeAll, openSession, refreshSessions, restoreTabs, setApp, startFresh } from "./context/tabs"
+import { config, flushConfig } from "./context/config"
+import { active, adoptTabs, app, continueLast, flushTabs, handoffTabs, initTabs, disposeAll, openSession, refreshSessions, restoreHandoff, restoreTabs, setApp, startFresh, tabs } from "./context/tabs"
+import { takeHandoff, watchBuilds } from "./context/live"
+import { dialog } from "./ui/dialog"
+import { toast } from "./ui/toast"
+import { voice } from "./context/voice"
 import { setSyntaxOwner, theme } from "./context/theme"
 import { builtins } from "./feature-plugins/builtins"
 import { provideHostModules } from "./plugin/loader"
@@ -63,6 +67,7 @@ function parseArgs(argv          ) {
 }
 
 const args = parseArgs(process.argv.slice(2))
+const handoff = takeHandoff()
 // `acode --pair`: the pairing codes of the Remote servers running now (a background one has no window to show it).
 if (args.pair) {
   const { runningPairings } = await import("./context/remote")
@@ -91,6 +96,7 @@ Options:
 
 setApp("cwd", process.cwd())
 if (args.model) setApp("defaultModel", args.model)
+if (handoff?.defaultModel) setApp("defaultModel", handoff.defaultModel)
 initTabs()
 // Plugins import these and must get Agent Code's instances (one Solid runtime, one renderer).
 provideHostModules({ "solid-js": solid, "solid-js/store": solidStore, "@opentui/solid": opentuiSolid, "@opentui/core": opentuiCore })
@@ -143,6 +149,47 @@ setupSlots(renderer, { theme }, reportSlotError)
 for (const plugin of builtins) registerBuiltin(plugin)
 
 let exiting = false
+let lastActivity = Date.now()
+renderer.stdin.on("data", () => { lastActivity = Date.now() })
+
+function updateBlocker() {
+  if (exiting || renderer.isDestroyed || renderer.controlState === "explicit_suspended") return "the terminal"
+  if (dialog.open) return "the open dialog"
+  if (voice.recording || voice.thinking || voice.speaking) return "voice activity"
+  if (remote.remoteState().clients.length) return "remote devices to disconnect"
+  if (remote.updateBusy()) return "web input"
+  if (Date.now() - lastActivity < 3000) return "a quiet moment"
+  for (const tab of tabs()) {
+    const reason = tab.updateBlocker()
+    if (reason) return reason
+  }
+}
+
+function replaceRuntime(bundle, saved) {
+  // Keep the PID and the window registry entry so siblings never adopt these
+  // tabs. Never replay argv, which may contain a prompt, --resume or --continue.
+  const env = { ...process.env, ACODE_LIVE_TABS: saved }
+  if (background) env.ACODE_BACKGROUND = "1"
+  for (const [name, value] of Object.entries(webEnv)) {
+    if (value !== undefined && name !== "ACODE_WEB_CODE") env[name] = value
+  }
+  flushConfig()
+  exiting = true
+  remote.stopRemoteServer(true)
+  disposeAll()
+  flushConfig()
+  void stopPlugins().catch(() => {})
+  try { renderer.destroy() } catch {}
+  try {
+    process.execve(process.execPath, [process.execPath, "--experimental-ffi", "--no-warnings", bundle], env)
+  } catch (error) {
+    log("live update failed", error.code)
+    closeWindow()
+    process.stderr.write("Automatic update failed. Open acode again to restore your saved tabs.\n")
+    process.exit(1)
+  }
+}
+
 async function shutdown(code = 0) {
   if (exiting) return
   exiting = true
@@ -238,6 +285,14 @@ const remoteScreen = memory
   : { kind: "terminal", capture: screenCapture, input: screenInput }
 remoteFn("setRemoteScreen")?.(remoteScreen)
 
+function serveWebWindow() {
+  remoteFn("setWebShutdown")?.(shutdown)
+  void Promise.resolve(remoteFn("startWebServer")?.(memory, webEnv)).catch((error) => {
+    log("web server", error)
+    process.exit(1)
+  })
+}
+
 if (background) {
   // No launcher and no window: the Remote server is the way in (it runs even if the sidebar switch was off).
   log("background mode", process.cwd())
@@ -259,13 +314,7 @@ if (background) {
     if (remoteFn("remoteSettings")()?.enabled && !remoteFn("remoteState")?.()?.running) remoteFn("startRemoteServer")?.()
   } else remoteFn("autostartPhoneServer")?.()
   // The web app's own server (acode-web starts Agent Code with these).
-  if (headless) {
-    remoteFn("setWebShutdown")?.(shutdown)
-    void Promise.resolve(remoteFn("startWebServer")?.(memory, webEnv)).catch((error) => {
-      log("web server", error)
-      process.exit(1)
-    })
-  }
+  if (headless && !handoff) serveWebWindow()
 }
 
 // Prices, plan type and OpenCode Go meters (prices daily, Go meters every 5 minutes).
@@ -279,8 +328,13 @@ void refreshProviders().catch((error) => log("providers error", error))
 createRoot(async () => {
   // Another window already runs on this folder: the saved tabs are its; this one starts with what it was asked
   // for (a session, a prompt) or a new empty tab, and its tab numbers go on from the other window's.
-  const others = await registerWindow(process.cwd())
-  if (others.length) {
+  const others = await registerWindow(process.cwd(), handoff)
+  if (handoff) {
+    await restoreHandoff(handoff)
+    // Reconnecting pages must see their existing tab keys on the first fetch.
+    if (headless && !background) serveWebWindow()
+    toast.show({ variant: "success", message: "Agent Code updated in this window", duration: 3000 })
+  } else if (others.length) {
     if (typeof args.resume === "string") await openSession(args.resume)
     else await startFresh()
     if (args.resume === true) {
@@ -312,5 +366,12 @@ createRoot(async () => {
   if (args.prompt) active().send(args.prompt)
   // Tabs from other windows are taken in only once this window's own start is done (no tab twice).
   watchWindows((list, where) => void adoptTabs(list, where))
+  watchBuilds({
+    enabled: () => config.liveUpdates !== false,
+    blocked: updateBlocker,
+    notify: (message) => toast.show({ variant: "info", message, duration: 4500 }),
+    snapshot: () => ({ ...handoffTabs(), started: windowStarted() }),
+    replace: replaceRuntime,
+  })
   void app
 })

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url"
 import { readAttachment } from "./attachments"
 import { config, saveConfig } from "./config"
 import { log } from "./log"
+import { liveBuild, replacingEngine } from "./live"
 import { stateDir } from "./paths"
 import { findBinary, openCommand, spawnOptions } from "./platform"
 // tabs before session: tabs.js has to load first (it imports session.js, which reaches back to it).
@@ -822,7 +823,15 @@ async function handle(request, response, mode) {
   try {
     // The phone app lives under /phone/ and asks for "api/…" relative to it.
     if (url.pathname.startsWith("/phone/api/")) url.pathname = url.pathname.slice("/phone".length)
-    if (url.pathname.startsWith("/api/")) return await route(request, response, url, mode, ip)
+    if (url.pathname.startsWith("/api/")) {
+      if (request.method === "GET") return await route(request, response, url, mode, ip)
+      activeWrites++
+      try { return await route(request, response, url, mode, ip) }
+      finally {
+        activeWrites--
+        lastWrite = Date.now()
+      }
+    }
     if (url.pathname === "/phone") {
       response.writeHead(301, { location: "/phone/" })
       return response.end()
@@ -832,10 +841,8 @@ async function handle(request, response, mode) {
     let root = phone ? appDir : webDir
     const rest = phone ? url.pathname.slice("/phone".length) : url.pathname
     const name = rest === "/" ? "index.html" : path.normalize(decodeURIComponent(rest)).replace(/^[/\\]+/, "")
-    if (!phone && (name === "app.js" || name === "style.css")) {
-      const built = statSync(path.join(builtWebDir, name), { throwIfNoEntry: false })
-      if (built && built.mtimeMs >= statSync(path.join(webDir, name)).mtimeMs) root = builtWebDir
-    }
+    if (!phone && ["app.js", "style.css", "icon.svg", "index.html"].includes(name) &&
+      existsSync(path.join(builtWebDir, name))) root = builtWebDir
     const file = path.join(root, name)
     if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile() || name === "launch.mjs") {
       response.writeHead(404)
@@ -1577,6 +1584,17 @@ const webDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "we
 const builtWebDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "web")
 let webToken
 let webCode
+let activeWrites = 0
+let lastWrite = 0
+
+export function updateBusy() {
+  return !!(webCode || desktop.proc || remoteClients.size || activeWrites || Date.now() - lastWrite < 4000)
+}
+
+function webRelease() {
+  const build = config.liveUpdates !== false && process.env.ACODE_LIVE_UPDATE !== "0" && liveBuild()
+  return build ? { page: build.page, css: build.css, waiting: replacingEngine(build) } : undefined
+}
 let webEnvSaved = {}
 // acode-web's memory renderer (its mock keys and mouse); undefined in a terminal window.
 let screen
@@ -1584,6 +1602,7 @@ let webServer
 
 /** Switches the web settings page shows (the plain on/off ones; the rest live in the terminal view's Settings). */
 const WEB_SETTINGS = [
+  { key: "liveUpdates", title: "Live updates when idle", fallback: true },
   { key: "chatByDefault", title: "New chats start in Chat mode", fallback: true },
   { key: "autoAllow", title: "Allow everything (no permission prompts)", access: true },
   { key: "askQuestions", title: "Clarifying questions", access: true },
@@ -1731,7 +1750,7 @@ async function webApi(request, response, url, parts, who) {
     // The plan meters alone (the page asks every few seconds while it is open): readings plus the live estimate.
     if (what === "limits") {
       const { limits, liveWindow } = await import("./session")
-      return json(response, 200, { fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
+      return json(response, 200, { release: webRelease(), fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
     }
     if (what === "boot") {
       const { agentList, limits, liveWindow } = await import("./session")

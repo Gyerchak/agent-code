@@ -60,8 +60,14 @@ export function otherWindows() {
 }
 
 /** Join the folder's windows; returns the windows that were already there (or started at the same moment). */
-export async function registerWindow(cwd) {
+export function windowStarted() { return me.started }
+
+export async function registerWindow(cwd, handoff) {
   me.cwd = cwd
+  if (handoff) {
+    me.started = handoff.started
+    me.tabs = handoff.tabs.filter((t) => t.id && !t.empty).map(({ id }) => ({ id }))
+  }
   registered = true
   write()
   // Two windows starting together both see none: the younger one waits a moment and looks again.

@@ -2431,7 +2431,7 @@ export function createSession(seed             ) {
   const agentLimits = makeAgentLimits()
   // Agent Code's instructions this tab's Claude Code process started with (recorded again at a compaction).
   let startedParts = []
-  const key = randomUUID()
+  const key = seed.windowKey ?? randomUUID()
   const from = seed.from?.store
   const [store, setStore] = createStore              ({
     cwd: seed.cwd,
@@ -6133,6 +6133,15 @@ export function createSession(seed             ) {
   }
 
   const api = Object.assign(self, {
+    updateBlocker() {
+      if (store.booting || store.compacting || store.status !== "idle" || ocPrompting || ocQueue.length) return "the current turn"
+      if (store.pause || store.resumeAt || store.authRequired || unsent.length) return "paused or unsent work"
+      if (pending.size || store.permissions.length || store.questions.length || store.elicitations.length) return "pending input"
+      if (Object.keys(store.tasks).length || store.subThinkingOpen?.length) return "background tasks"
+      if (draft.text || draft.attachments.size || draft.pastes.size) return "prompt drafts"
+      if (store.messages.some((m) => m.type === "user" && (m.queued || m.unsent))) return "queued messages"
+      if (!store.sessionID && store.messages.some((m) => m.type === "user")) return "the session to be saved"
+    },
     notice: pushNotice,
     start,
     stop,

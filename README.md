@@ -59,6 +59,14 @@ Or download this repository and run `install.sh` (Linux/macOS) or double-click `
 The installer copies Agent Code to `~/.local/share/acode` (Windows: `%LOCALAPPDATA%\acode`), builds it and adds the
 `acode` command to your PATH.
 
+### Live updates
+
+Open each pre-5.38 window once with the new version. After that, a completed local build automatically reaches open terminals, boxes and the engine inside the desktop app. Each window waits at least six quiet seconds. Use `/live` to see why it is waiting. Active turns, background tasks, drafts, permission prompts, paused work, voice activity, dialogs and remote connections can defer an update.
+
+On Linux and other systems with Node's `process.execve`, the window stays open while the engine replaces itself. The terminal may briefly redraw. Tabs resume from their saved histories with the previous selection and order. The original command-line prompt is never replayed. Browser styles update in place. A page with new JavaScript or HTML reloads once it is idle and has no drafts. A change to the native desktop window itself takes effect the next time it opens.
+
+Updates follow successful builds on this computer. Use `npm run dev` to build continuously while editing, or `npm run build` for one build. The `/update` command builds after a Git fast-forward. There is no periodic GitHub download. Turn off **Live updates** in Settings or start a window with `ACODE_LIVE_UPDATE=0` for manual updates.
+
 ### Linux desktop and native processing
 
 Run `acode-app [folder]` for a native C++23 window. Use **Appearance** to customize the Standard, Compact and Reading profiles. Each profile saves font, zoom, cell spacing, padding, colors, cursor and bell settings. Press **F11** for full screen. **Ctrl+Shift+C/V** copies a terminal selection or pastes from the clipboard.

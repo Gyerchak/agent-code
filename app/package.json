@@ -1,10 +1,10 @@
 {
   "name": "agent-code",
-  "version": "5.37.0",
+  "version": "5.38.0",
   "description": "Agent Code: one terminal for Claude Code, opencode, DeepSeek Harness and Codex",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "build:native": "make -f native/Makefile",
+    "build:native": "make -f native/Makefile && node scripts/build.mjs",
     "dev": "node scripts/build.mjs --watch"
   },
   "keywords": [

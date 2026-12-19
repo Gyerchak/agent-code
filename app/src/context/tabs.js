@@ -377,6 +377,57 @@ export function disposeAll() {
   for (const tab of tabs()) tab.stop()
 }
 
+// Keep only this window's tabs. The normal saved list includes other windows
+// and deliberately omits empty tabs, so it cannot describe an in-place update.
+export function handoffTabs() {
+  writeTabs()
+  return {
+    focus: active().key,
+    defaultModel: app.defaultModel,
+    tabs: tabs().map(({ key, store: s }) => ({
+      key, id: s.sessionID, model: s.model, effort: s.effort, mode: s.mode,
+      empty: !s.dormant && !s.messages.some((m) => m.type === "user"),
+      unseen: s.unseen, view: s.view, agentMode: s.agentMode, promptMode: s.promptMode,
+    })),
+  }
+}
+
+export async function restoreHandoff(saved) {
+  const first = active()
+  await refreshSessions()
+  const restored = await Promise.all(saved.tabs.map(async (item) => {
+    const tab = createSession({
+      cwd: app.cwd, windowKey: item.key, model: item.model, effort: item.effort, mode: item.mode,
+    })
+    if (item.id && !item.empty) {
+      const info = app.sessions.find((s) => s.sessionId === item.id)
+      const loaded = await tab.load(item.id, info?.customTitle ?? info?.summary, false).catch(() => false)
+      if (!loaded) {
+        tab.setStore("sessionID", item.id)
+        tab.setStore("view", "session")
+        tab.setStore("fatal", "Could not load history after the update. Reopen this session from /sessions.")
+        return tab
+      }
+    } else {
+      tab.setStore("sessionID", item.id ?? randomUUID())
+      tab.setStore("dormant", true)
+    }
+    tab.setStore("unseen", item.unseen)
+    if (item.agentMode) tab.setStore("agentMode", item.agentMode)
+    if (item.view) tab.setStore("view", item.view)
+    if (item.promptMode) tab.setStore("promptMode", item.promptMode)
+    return tab
+  }))
+  const selected = restored.find((tab) => tab.key === saved.focus) ?? restored[0]
+  batch(() => {
+    setTabs(restored)
+    setActiveTab(selected)
+  })
+  first.dispose({ moved: true })
+  persistTabs()
+  if (selected.store.dormant) void selected.ensureStarted().catch((error) => log("live update resume", error))
+}
+
 // ---------------------------------------------------------------------------
 // Persistence: open tabs per directory come back on the next plain `acode`.
 // ---------------------------------------------------------------------------

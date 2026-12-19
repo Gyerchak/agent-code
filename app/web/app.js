@@ -529,6 +529,69 @@ function renderUsage() {
   }
   if (box) box.innerHTML = bar("5-hour", limits.fiveHour) + bar("Weekly", limits.week) + (limits.scoped ?? []).map((window) => bar(window.name, window)).join("") || "<div>—</div>"
 }
+// The engine can swap under the same port. CSS swaps independently, and
+// the browser only reloads changed code once every local draft is clear.
+let updatingStyle
+let lastInteraction = Date.now()
+let pendingPage
+const viewKey = "acode.web.liveView"
+for (const type of ["keydown", "pointerdown", "input", "wheel"]) {
+  document.addEventListener(type, () => { lastInteraction = Date.now() }, { passive: true, capture: true })
+}
+
+function followBuild(release) {
+  const { dataset } = document.documentElement
+  if (!release || !dataset.page) return
+  if (release.css !== dataset.css && !updatingStyle) {
+    const old = document.querySelector('link[rel="stylesheet"]')
+    const link = old.cloneNode()
+    link.href = `style.css?v=${encodeURIComponent(release.css)}`
+    updatingStyle = true
+    link.onload = () => {
+      old.remove()
+      dataset.css = release.css
+      updatingStyle = false
+    }
+    link.onerror = () => { link.remove(); updatingStyle = false }
+    old.after(link)
+  }
+  if (release.page === dataset.page) { pendingPage = undefined; return }
+  if (pendingPage !== release.page) {
+    pendingPage = release.page
+    toast("Web update ready. Waiting for an idle page.")
+    lastInteraction = Date.now()
+    return
+  }
+  if ((release.waiting && tokenKind === "web") || Date.now() - lastInteraction < 6000 || state.sending || state.uploads || state.dialog || term.open ||
+      state.tab?.status === "running" || state.tab?.permissions?.length || $("input").value || state.files.length ||
+      document.querySelector(".overlay:not(.hidden)") || window.getSelection()?.toString()) return
+  for (const [key, draft] of drafts) if (key !== state.active && (draft.text || draft.files.length)) return
+  const chat = $("chat")
+  sessionStorage.setItem(viewKey, JSON.stringify({
+    user: state.boot.users.current, key: state.active, fresh: state.composingNew, model: state.newModel,
+    agent: state.newAgent, bottom: chat.scrollHeight - chat.clientHeight - chat.scrollTop,
+  }))
+  location.reload()
+}
+
+function restoreView() {
+  const raw = sessionStorage.getItem(viewKey)
+  if (!raw) return
+  sessionStorage.removeItem(viewKey)
+  try {
+    const saved = JSON.parse(raw)
+    if (saved.user !== state.boot.users.current) return
+    if (saved.fresh) {
+      state.composingNew = true
+      state.newModel = saved.model
+      state.newAgent = saved.agent
+      activate(undefined)
+    } else if (state.boot.tabs.some((item) => item.key === saved.key)) activate(saved.key)
+    else return
+    return saved
+  } catch {}
+}
+
 // The meters move every few seconds while the page is open.
 setInterval(() => {
   if (!state.boot || document.visibilityState !== "visible") return
@@ -536,6 +599,7 @@ setInterval(() => {
     .then((limits) => {
       state.boot.limits = limits
       renderUsage()
+      followBuild(limits.release)
     })
     .catch(() => {})
 }, 3000)
@@ -1505,7 +1569,12 @@ async function main() {
       $("remote-who").textContent = `${info.name} · ${info.folder}`
     }
     await refreshBoot()
+    const view = restoreView()
     await refreshTab()
+    if (view) {
+      const chat = $("chat")
+      chat.scrollTop = chat.scrollHeight - chat.clientHeight - view.bottom
+    }
     await refreshSessions()
     await refreshDialog()
     listen()

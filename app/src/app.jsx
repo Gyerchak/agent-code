@@ -30,6 +30,7 @@ import path from "node:path"
 import { forgetPlan, planRate } from "./context/usage"
 import { effortCost, effortStats, refreshEffortStats } from "./context/effortstats"
 import { APP_NAME, appVersion } from "./context/version"
+import { liveStatus } from "./context/live"
 import { config, configRevision, listSavedSettings, reloadConfig, resetSettings, restoreSettings, saveConfig, saveSettings } from "./context/config"
 import {
   actions,
@@ -1935,7 +1936,7 @@ function DialogMods() {
   )
 }
 
-/** `/update`: fast-forward Agent Code's own repository; the launcher rebuilds it on the next start. */
+/** Publish a new build after a fast-forward. Windows pick it up independently. */
 async function updateAcode() {
   const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
   const git = (...args) =>
@@ -1952,7 +1953,10 @@ async function updateAcode() {
     return toast.show({ variant: "warning", message: "Agent Code has local changes: commit them first, then /update", duration: 8000 })
   const pulled = await git("pull", "--ff-only", "--quiet")
   if (!pulled.ok) return toast.show({ variant: "error", message: `Update failed: ${pulled.err.split("\n").at(-1)}`, duration: 8000 })
-  toast.show({ variant: "success", title: "Agent Code updated", message: `${(await git("describe", "--tags")).out} (${behind} new commit${behind === 1 ? "" : "s"}). Restart Agent Code to use it; it rebuilds on start.`, duration: 10000 })
+  const built = await new Promise((resolve) => execFile(process.execPath, ["scripts/build.mjs"], { cwd: dir, timeout: 120_000 }, (error) => resolve(!error)))
+  if (!built) return toast.show({ variant: "error", message: "Build failed. The current version will keep running.", duration: 8000 })
+  const auto = config.liveUpdates !== false && process.env.ACODE_LIVE_UPDATE !== "0" && typeof process.execve === "function"
+  toast.show({ variant: "success", title: "Agent Code updated", message: auto ? "This window will update when idle." : "Restart to use the new build.", duration: 6000 })
 }
 
 /** After the settings changed under Agent Code (reload, restore, reset): apply what can change while running. */
@@ -2629,6 +2633,7 @@ function DialogSettings() {
     saveConfig()
   }
   const settings            = [
+    { key: "liveUpdates", title: "Live updates", description: "apply completed local builds in this window when idle", get: flag("liveUpdates", true), set: write("liveUpdates") },
     // Only inside an acode-box: tied to Agent Code's settings by default, or its own copy.
     ...(boxDir
       ? [
@@ -3977,6 +3982,7 @@ export function App() {
     { id: "remote.connect", title: "Remote connect (another computer's Agent Code)…", category: "System", slash: "connect", run: () => dialog.replace(() => <DialogRemoteConnect />) },
     { id: "phone.show", title: "Remote server settings", category: "System", palette: false, run: () => dialog.replace(() => <DialogRemote />, undefined, "large") },
     { id: "app.update", title: "Update Agent Code", category: "System", slash: "update", run: () => void updateAcode() },
+    { id: "app.live", title: "Live update status", category: "System", slash: "live", run: () => toast.show({ variant: "info", message: liveStatus(), duration: 6000 }) },
     { id: "mods.list", title: "Mods", category: "System", slash: "mods", run: () => dialog.replace(() => <DialogMods />, undefined, "large") },
     { id: "settings.show", title: "Settings", category: "System", slash: "settings", slashAliases: ["config", "options"], run: () => dialog.replace(() => <DialogSettings />, undefined, "large") },
     { id: "tab.next", title: "Next tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(1) },
