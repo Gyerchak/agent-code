@@ -48,3 +48,24 @@ export function readClipboard()                                             {
   if (typeof text === "string") return { mime: "text/plain", data: text }
   return undefined
 }
+
+export function copyText(renderer                                , text        ) {
+  let copied = false
+  for (const [cmd, args] of [
+    ["wl-copy", []],
+    ["xclip", ["-selection", "clipboard"]],
+    ["xsel", ["--clipboard", "--input"]],
+    ["pbcopy", []],
+    ...(isWindows ? [["clip", []]] : []),
+  ]                        ) {
+    try {
+      const result = spawnSync(cmd, args, { input: text, stdio: ["pipe", "ignore", "ignore"], timeout: 2000 })
+      if (result.status === 0) {
+        copied = true
+        break
+      }
+    } catch {}
+  }
+  if (!copied) copied = renderer.copyToClipboardOSC52(text)
+  return copied
+}

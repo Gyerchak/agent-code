@@ -48,6 +48,7 @@ export const DEFAULT_KEYBINDS                         = {
   "variant.cycle": "ctrl+t",
   "variant.list": "none",
   "permission.mode.list": "none",
+  "prompt.select_all": "ctrl+a",
   "prompt.clear": "ctrl+c",
   "prompt.paste": "ctrl+v",
   "prompt.history.previous": "up",

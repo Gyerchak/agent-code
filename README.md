@@ -186,6 +186,8 @@ acode "fix the tests" # start with a prompt
 | `ctrl+x u` / `ctrl+x r` | undo / redo a message |
 | `ctrl+x g` | timeline |
 | `ctrl+x b` | sidebar |
+| `ctrl+a` / `ctrl+shift+a` | select the entire draft / copy the whole chat |
+| `ctrl+c` | copy selected prompt text, clear an unselected draft, or exit from an empty prompt |
 | `esc esc` | interrupt |
 | `@` / `/` / `!` | mention a file / commands / shell mode |
 

@@ -6,7 +6,7 @@ import { providerKind, providerName, providers, splitModel } from "../context/pr
 import { modelVariants } from "../context/variants"
 import { catalog, modelMeta } from "../context/catalog"
 import { local, pollLocal } from "../context/local"
-import { useTerminalDimensions } from "@opentui/solid"
+import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js"
 import { createStore } from "solid-js/store"
 import { spawn } from "node:child_process"
@@ -18,9 +18,9 @@ import { agentIndex, limits, liveWindow, onModel, onSessionEvent, stripAnsi } fr
 import { active, currentAgent, interrupt, modelLabel, pickModel, store } from "../context/tabs"
 import { agentColor, syntax, theme, tint } from "../context/theme"
 import { listFiles, rankFiles } from "../context/files"
-import { clipboardProblem, readClipboard } from "../context/clipboard"
+import { clipboardProblem, copyText, readClipboard } from "../context/clipboard"
 import { harnessById } from "../context/harnesses"
-import { attachmentToken, clipboardImage, pastedPaths, readAttachment } from "../context/attachments"
+import { attachmentToken, clipboardImage, pastedPaths, readAttachment, textWithPaths } from "../context/attachments"
 import { AttachmentChip } from "./attachment"
 import { EmptyBorder, SplitBorder } from "../ui/border"
 import { dialog } from "../ui/dialog"
@@ -42,6 +42,7 @@ const engineName = () => (store.engine ? (harnessById(store.engine)?.name ?? sto
 export function Prompt(props                                         ) {
   // The tab this prompt belongs to (the prompt remounts when the focused tab changes).
   const session = active()
+  const renderer = useRenderer()
   let input
   let anchor
   const dimensions = useTerminalDimensions()
@@ -114,7 +115,7 @@ export function Prompt(props                                         ) {
     let out = text
     for (const [token, content] of draft.pastes) {
       if (!out.includes(token)) continue
-      out = out.replace(token, content)
+      out = out.replace(token, () => content)
       used.push(content)
     }
     return { text: out, pastes: used }
@@ -401,7 +402,7 @@ export function Prompt(props                                         ) {
       const query = mention[1]
       const start = cursor - query.length - 1
       const files = await listFiles(store.cwd)
-      if (input.isDestroyed || input.plainText.slice(0, input.cursorOffset) !== before) return
+      if (input.isDestroyed || input.hasSelection() || input.plainText.slice(0, input.cursorOffset) !== before) return
       const agents = store.agents
         .filter((item) => item.name.toLowerCase().includes(query.toLowerCase()))
         .map((item) => ({ display: "@" + item.name, value: `@agent-${item.name}`, description: "agent", kind: "agent"          }))
@@ -462,12 +463,30 @@ export function Prompt(props                                         ) {
     enabled: () => !dialog.open && !!input && input.focused && !store.permissions.length && !store.questions.length,
     commands: () => [
       {
+        id: "prompt.select_all",
+        title: "Select all prompt text",
+        category: "Prompt",
+        palette: false,
+        run: () => {
+          setAuto("visible", false)
+          input.selectAll()
+        },
+      },
+      {
         id: "prompt.clear",
         title: "Clear prompt",
         category: "Prompt",
         palette: false,
-        run: () => {
+        run: (event) => {
           if (!input.plainText) return false
+          // Ctrl+C after keyboard selection must leave the unsent draft intact.
+          if (event?.ctrl && event.name === "c" && input.hasSelection()) {
+            const selected = input.getSelectedText()
+            const files = [...draft.attachments].filter(([token]) => selected.includes(token)).map(([token, item]) => ({ token, path: item.path }))
+            const copied = copyText(renderer, textWithPaths(expandPastes(selected).text, files))
+            toast.show({ variant: copied ? "info" : "warning", message: copied ? "Copied to clipboard" : "Couldn't copy to clipboard", duration: 1500 })
+            return
+          }
           setText("")
           clearPastes()
           clearAttachments()

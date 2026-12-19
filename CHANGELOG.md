@@ -1,5 +1,9 @@
 # Changelog
 
+## v5.39.1 — 2026-12-19
+
+- Ctrl+A selects the entire terminal prompt, including multiline drafts. Ctrl+C copies selected text and keeps the draft intact. Ctrl+Shift+A still copies the whole chat.
+
 ## v5.39.0 — 2026-12-19
 
 - Follow Codex weekly and rolling limits between whole percentage readings. Estimates use local token counts from this installation or box, including child threads, and show a ~ prefix. The sidebar shows tokens while the estimate is learning. Meter updates use no model calls.
