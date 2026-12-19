@@ -379,6 +379,22 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: .9; }
 .send { width: 36px; height: 36px; font-size: 21px; }
 .send.stop { font-size: 14px; color: var(--bg); background: var(--text); }
 .hint { color: var(--muted); margin-top: 10px; }
+.session-status, #work-counts, #status-limits {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 0 12px; min-width: 0; max-width: 100%;
+}
+.session-status { max-width: var(--measure); margin-inline: auto; column-gap: 22px; }
+.session-status:has(> :not(.hidden)) { margin-top: 6px; }
+.session-status button {
+  background: transparent; border: 0; padding: 5px 4px; border-radius: 7px;
+  color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.session-status button.active { color: var(--secondary); }
+.session-status button:hover { color: var(--text); background: var(--element); }
+#status-limits span { overflow-wrap: anywhere; }
+#status-limits .warn { color: var(--warning); }
+#status-limits .bad { color: var(--error); }
+.session-status:has(> :not(.hidden)) ~ .hint { margin-top: 1px; }
 .quick { display: none; flex-wrap: wrap; justify-content: center; gap: 8px; margin: 19px auto 0; }
 .fresh .quick { display: flex; }
 .fresh .hint { display: none; }

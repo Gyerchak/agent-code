@@ -1,3 +1,4 @@
+import { workLabels, workLayout } from "../context/footerlayout"
 import { shownContext } from "../context/meter-motion"
 import { amountText, sessionUsage } from "../context/apivalue"
 import { RGBA, TextAttributes } from "@opentui/core"
@@ -9,7 +10,7 @@ import { modelVariants } from "../context/variants"
 import { catalog, modelMeta } from "../context/catalog"
 import { local, pollLocal } from "../context/local"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
-import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, Show, Switch } from "solid-js"
 import { createStore } from "solid-js/store"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
@@ -41,6 +42,20 @@ const placeholders = {
 
 /** The engine the focused tab runs on: Claude Code or another harness (opencode, DeepSeek Harness, Codex). */
 const engineName = () => (store.engine ? (harnessById(store.engine)?.name ?? store.engine) : "Claude Code")
+
+export function WorkSummary(props) {
+  const labels = () => props.labels ?? workLabels(props.counts, props.columns < 28 ? "tiny" : "full")
+  return (
+    <box flexDirection="row" gap={2} flexShrink={0}>
+      <text fg={props.counts.workers.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.workers")}>
+        {labels()[0]}
+      </text>
+      <text fg={props.counts.tasks.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.other")}>
+        {labels()[1]}
+      </text>
+    </box>
+  )
+}
 
 export function Prompt(props                                         ) {
   // The tab this prompt belongs to (the prompt remounts when the focused tab changes).
@@ -750,52 +765,69 @@ export function Prompt(props                                         ) {
     return `⏸ resumes ${day}${new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
   })
 
-  // The footer is one line, so its right side gets a width budget measured from the real row: tokens and cost
-  // always show, then the warning and resume time, then the plan meters (with reset times, then without, and
-  // only then fewer of them), and the key hints only when there is room left. Nothing may push the cost off.
+  const bars = createMemo(() => {
+    if (showGo()) return [["go", catalog.go.rolling], ["wk", catalog.go.weekly], ["mo", catalog.go.monthly]]
+      .filter(([, window]) => window).map(([label, window]) => ({ label, window }))
+    if (!showLimits()) return []
+    const result = meters().filter(Boolean).map(window => ({ label: window.label, window }))
+    if (ownScoped()) result.push({ label: ownScoped().name.slice(0, 2).toLowerCase(), window: ownScoped(), scoped: true })
+    return result
+  })
+
+  // Budget against the actual chat column, after sidebar, padding and docked panes.
   const fit = createMemo(() => {
-    const GAP = 2
-    let left = (rowWidth() || width()) - leftReserve() - GAP - 1
-    const take = (size) => {
-      if (!size) return true
-      if (size + GAP > left) return false
-      left -= size + GAP
+    const gap = 2
+    const columns = rowWidth() || width()
+    const shell = promptMode() === "shell"
+    const usageText = props.home ? "" : [...usage(), cost()].filter(Boolean).join(" · ")
+    const fixed = [usageText, !props.home && warning()?.text, resumeText()].filter(Boolean)
+    let left = columns - leftReserve() - gap - 1 - fixed.reduce((sum, text) => sum + text.length + gap, 0)
+    const take = size => {
+      if (size + gap > left) return false
+      left -= size + gap
       return true
     }
-    const usageText = props.home ? "" : [...usage(), cost()].filter(Boolean).join(" · ")
-    take(usageText.length)
-    if (!props.home && warning()) take(warning().text.length)
-    if (resumeText()) take(resumeText().length)
-    const shown = {}
-    let compact = false
-    let mini = false
-    if (showLimits()) {
-      // The fuller of 5h/week first, then the other, then this model's own weekly limit.
-      const main = meters().map((window, i) => window && { key: i ? "week" : "fiveHour", label: window.label, window }).filter(Boolean).sort((a, b) => barUsed(b.window) - barUsed(a.window))
-      const bars = [...main, ownScoped() && { key: "scoped", label: ownScoped().name.slice(0, 2).toLowerCase(), window: ownScoped() }].filter(Boolean)
-      // Narrower and narrower before any meter goes: with reset times, without, then just "wk 82%" (no bar).
-      const size = (bar, mode) => (mode === "mini" ? bar.label.length + 1 + usedText(bar.window).length : barLength(bar.label, bar.window, mode === "full"))
-      const room = (list, mode) => list.reduce((sum, bar) => sum + size(bar, mode) + GAP, 0)
-      let list = bars
-      let mode = "full"
+    const size = (list, mode) => list.reduce((sum, bar, index) => {
+      const n = mode === "mini" ? bar.label.length + 1 + usedText(bar.window).length : barLength(bar.label, bar.window, mode === "full")
+      return sum + n + (index ? gap : 0)
+    }, 0)
+    let list = bars()
+    let mode
+    let work
+    if (props.work) {
+      work = workLayout(props.work, columns, shell ? 0 : left - gap, {
+        full: size(list, "full"), compact: size(list, "compact"), mini: size(list, "mini"),
+      })
+      mode = work.mode
+      if (!work.stacked) take(work.size)
+    } else {
+      // Preserve the most-used primary window if only one meter fits.
       while (list.length) {
-        mode = ["full", "compact", "mini"].find((each) => room(list, each) <= left)
+        mode = ["full", "compact", "mini"].find(m => size(list, m) + gap <= left)
         if (mode) break
-        list = list.slice(0, -1)
+        if (list.at(-1).scoped || list.length === 1 || showGo()) list = list.slice(0, -1)
+        else list = [barUsed(list[0].window) >= barUsed(list[1].window) ? list[0] : list[1]]
       }
-      mode = mode ?? "mini"
-      compact = mode !== "full"
-      mini = mode === "mini"
-      left -= room(list, mode)
-      for (const bar of list) shown[bar.key] = true
+      if (list.length) take(size(list, mode))
     }
-    const go = showGo() && take(22 * [catalog.go?.rolling, catalog.go?.weekly, catalog.go?.monthly].filter(Boolean).length)
-    // Settings → Shortcut hints off hides them (opencode 2.4.6's prompt.hints).
     const hints = (configRevision(), config.promptHints !== false)
     const commands = hints && take(shortcut("command.palette.show").length + 9)
     const agents = hints && width() >= 44 && take(shortcut("agent.cycle").replace("shift+tab", "tab").length + 7)
-    return { fiveHour: !!shown.fiveHour, week: !!shown.week, scoped: !!shown.scoped, compact, mini, go, commands, agents }
+    return { list, mode, work, commands, agents }
   })
+
+  function ActivityStrip() {
+    return (
+      <box flexDirection="row" columnGap={3} flexWrap="wrap" justifyContent="flex-end" flexShrink={0} width={fit().work?.stacked ? "100%" : undefined}>
+        <Show when={props.work}>{counts => <WorkSummary counts={counts()} labels={fit().work?.labels} />}</Show>
+        <Show when={fit().list.length}>
+          <box flexDirection="row" columnGap={2} flexWrap="wrap" justifyContent="flex-end" maxWidth="100%">
+            <Index each={fit().list}>{bar => <UsageBar label={bar().label} window={bar().window} reset={fit().mode === "full"} mini={fit().mode === "mini"} />}</Index>
+          </box>
+        </Show>
+      </box>
+    )
+  }
 
   const metadata = createMemo(() => {
     const narrow = dimensions().width < 44
@@ -1111,21 +1143,8 @@ export function Prompt(props                                         ) {
                     {shortcut("command.palette.show")} <span style={{ fg: theme.textMuted }}>commands</span>
                   </text>
                 </Show>
-                <Show when={fit().fiveHour || fit().week || fit().scoped}>
-                  <box flexDirection="row" gap={2} flexShrink={0}>
-                    <Show when={fit().fiveHour && meters()[0]}>{(w                       ) => <UsageBar label={w().label} window={w()} reset={!fit().compact} mini={fit().mini} />}</Show>
-                    <Show when={fit().week && meters()[1]}>{(w                       ) => <UsageBar label={w().label} window={w()} reset={!fit().compact} mini={fit().mini} />}</Show>
-                    <Show when={fit().scoped && ownScoped()}>
-                      {(w) => <UsageBar label={w().name.slice(0, 2).toLowerCase()} window={w()} reset={!fit().compact} mini={fit().mini} />}
-                    </Show>
-                  </box>
-                </Show>
-                <Show when={fit().go}>
-                  <box flexDirection="row" gap={2} flexShrink={0}>
-                    <Show when={catalog.go?.rolling}>{(w                       ) => <UsageBar label="go" window={w()} />}</Show>
-                    <Show when={catalog.go?.weekly}>{(w                       ) => <UsageBar label="wk" window={w()} />}</Show>
-                    <Show when={catalog.go?.monthly}>{(w                       ) => <UsageBar label="mo" window={w()} />}</Show>
-                  </box>
+                <Show when={!fit().work?.stacked && (props.work || fit().list.length)}>
+                  <ActivityStrip />
                 </Show>
                 <Show when={resumeText()}>
                   <text fg={theme.warning} wrapMode="none" flexShrink={0}>
@@ -1151,6 +1170,7 @@ export function Prompt(props                                         ) {
             </Match>
           </Switch>
         </box>
+        <Show when={fit().work?.stacked}><ActivityStrip /></Show>
       </box>
     </>
   )

@@ -590,6 +590,8 @@ function renderTasks() {
   $("tasks-title").textContent = workers.total || other.total ? label : "Work"
   $("worker-count").textContent = "Subagents " + workers.running + "/" + workers.total
   $("task-count").textContent = "Tasks " + other.running + "/" + other.total
+  $("worker-count").classList.toggle("active", workers.running > 0)
+  $("task-count").classList.toggle("active", other.running > 0)
   $("work-counts").classList.toggle("hidden", !workers.total && !other.total)
   const html = tasks.map((task) => {
     const tag = task.worker ? "button" : "div"
@@ -649,20 +651,39 @@ function renderPanels() {
 /** Provider readings and local estimates use the same notation as the terminal. */
 function renderUsage() {
   const limits = state.boot?.limits ?? {}
+  const compact = []
+  const box = $("usage")
+  const button = $("status-limits")
+  const quota = state.tab?.quota
+  const claude = state.tab && !state.tab.modelValue?.includes("/")
   const bar = (label, window) => {
     if (!window) return ""
     const expired = window.resetsAt && window.resetsAt <= Date.now()
     const used = expired ? 0 : window.hit ? 100 : (window.utilization ?? 0)
     const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + Math.min(99.99, used).toFixed(2) : (Math.floor(used * 10) / 10).toFixed(1)
+    const color = used >= 90 ? "bad" : used >= 75 ? "warn" : ""
+    if (compact.length < 2 && window.primary !== false) {
+      const short = window.label || (label === "5-hour" ? "5h" : label === "Weekly" ? "wk" : label)
+      compact.push(`<span class="${color}">${escape(short)} ${percent}%</span>`)
+    }
     const learning = !expired && window.intervalTokens ? `~${Number(window.intervalTokens).toLocaleString()} tokens since last % change · ` : !expired && window.learningTokens ? `+${Number(window.learningTokens).toLocaleString()} tokens · calibrating · ` : ""
     const reset = window.resetsAt ? new Date(window.resetsAt).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : ""
-    return `<div>${escape(label)} ${percent}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${learning}${reset && !expired ? `resets ${escape(reset)}` : ""}</div>`
+    return `<div>${escape(label)} ${percent}%</div><div class="bar"><i class="${color}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${learning}${reset && !expired ? `resets ${escape(reset)}` : ""}</div>`
   }
-  const box = $("usage")
-  if (!box) return
-  if (state.tab?.quota) {
-    const html = state.tab.quota.map((meter) => bar(meter.name, meter)).join("") || "<div>—</div>"
-    const key = JSON.stringify([state.active, ...state.tab.quota.map((meter) => [meter.name, meter.resetsAt])])
+  const meters = quota ?? (claude ? [
+    limits.fiveHour && { ...limits.fiveHour, name: "5-hour" },
+    limits.week && { ...limits.week, name: "Weekly" },
+    ...(limits.scoped ?? []),
+  ].filter(Boolean) : [])
+  const html = meters.map((meter) => bar(meter.name, meter)).join("") || (quota || claude ? "<div>—</div>" : "No usage reported")
+  const status = compact.join("")
+  if (button.dataset.value !== status) {
+    button.dataset.value = status
+    button.innerHTML = status
+    button.classList.toggle("hidden", !status)
+  }
+  if (quota) {
+    const key = JSON.stringify([state.active, ...quota.map((meter) => [meter.name, meter.resetsAt])])
     if (box.dataset.meters !== key) {
       box.dataset.meters = key
       box.innerHTML = html
@@ -680,11 +701,7 @@ function renderUsage() {
     return
   }
   delete box.dataset.meters
-  if (!state.tab || state.tab.modelValue?.includes("/")) {
-    box.textContent = "No usage reported"
-    return
-  }
-  if (box) box.innerHTML = bar("5-hour", limits.fiveHour) + bar("Weekly", limits.week) + (limits.scoped ?? []).map((window) => bar(window.name, window)).join("") || "<div>—</div>"
+  box.innerHTML = html
 }
 // The engine can swap under the same port. CSS swaps independently, and
 // the browser only reloads changed code once every local draft is clear.
@@ -1468,6 +1485,10 @@ function layout(part, hidden) {
 }
 
 function wire() {
+  $("status-limits").onclick = () => {
+    layout("right", false)
+    $("usage").scrollIntoView({ block: "center", inline: "nearest" })
+  }
   $("tasks").onclick = (event) => {
     const button = event.target.closest("button.task")
     if (button) void showWorker(button.dataset.key)

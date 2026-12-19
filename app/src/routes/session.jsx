@@ -7,12 +7,12 @@ import { spawn } from "node:child_process"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js"
 import { actions, refs, dockedSidebarWidth, setSidebarOpen, showScrollbar, showThinking, sidebarShown, transcriptDetail } from "../context/app"
-import { runCommand, shortcut } from "../context/keymap"
+import { shortcut } from "../context/keymap"
 import { dialog } from "../ui/dialog"
 import { active, store } from "../context/tabs"
 import { agentIndex, isSubagentTool, prettyModel, agentName } from "../context/session"
 import { agentColor, alpha, mutedSyntax, syntax, theme } from "../context/theme"
-import { Prompt } from "../component/prompt"
+import { Prompt, WorkSummary } from "../component/prompt"
 import { Elapsed, Spinner } from "../component/spinner"
 import { SplitBorder } from "../ui/border"
 import { ShellDisplay, ToolView } from "./tools"
@@ -88,6 +88,7 @@ const TRANSCRIPT_WINDOW = 60
 export function Session() {
   const dimensions = useTerminalDimensions()
   const entries = createMemo(() => taskEntries())
+  const work = createMemo(() => entries().length ? workCounts(entries()) : undefined)
   const selectedWorker = createMemo(() => store.child && entries().find((entry) => entry.part === store.child))
   const dockWidth = createMemo(() => dockedSidebarWidth(dimensions().width))
   const dockMods = createMemo(() => modPanesVisible() && dimensions().width >= 120 &&
@@ -259,7 +260,6 @@ export function Session() {
           </scrollbox>
         </box>
         <box height={1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
-          <TaskSummary entries={entries()} />
           <Show when={awayFromBottom()}>
             <box
               paddingLeft={1}
@@ -286,12 +286,17 @@ export function Session() {
               </Show>
               <ModBand columns={mainColumns()} />
               <Slot name="session_prompt" mode="replace" session_id={store.sessionID ?? ""}>
-                <Prompt right={<Slot name="session_prompt_right" session_id={store.sessionID ?? ""} />} />
+                <Prompt work={work()} right={<Slot name="session_prompt_right" session_id={store.sessionID ?? ""} />} />
               </Slot>
               <ModStatus />
               <GoalStatus />
             </Match>
           </Switch>
+          <Show when={work() && (store.questions[0] || store.elicitations[0] || store.permissions[0] || childPart())}>
+            <box flexDirection="row" justifyContent="flex-end">
+              <WorkSummary counts={work()} columns={mainColumns()} />
+            </box>
+          </Show>
         </box>
       </box>
       </Show>
@@ -320,27 +325,6 @@ export function Session() {
         </box>
       </Show>
     </box>
-  )
-}
-
-// The jump-to-latest line stays visible even when the sidebar is hidden or
-// the footer has room only for context and cost.
-function TaskSummary(props) {
-  const counts = createMemo(() => workCounts(props.entries))
-  const active = () => counts().workers.running + counts().tasks.running
-  return (
-    <Show when={props.entries.length > 0}>
-      <box flexGrow={1} flexShrink={1} minWidth={0} flexDirection="row" gap={1}>
-        <Show when={active()}><Spinner color={theme.secondary} /></Show>
-        <text fg={counts().workers.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.workers")}>
-          Subagents {counts().workers.running}/{counts().workers.total}
-        </text>
-        <text fg={counts().tasks.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.other")}>
-          Tasks {counts().tasks.running}/{counts().tasks.total}
-        </text>
-        <text fg={theme.textMuted} wrapMode="none" truncate flexShrink={1} onMouseUp={() => runCommand("tasks.list")}>· /tasks</text>
-      </box>
-    </Show>
   )
 }
 

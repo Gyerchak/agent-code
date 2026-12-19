@@ -55,7 +55,6 @@
           <div id="messages" class="messages"></div>
         </section>
         <footer class="composer-wrap" id="composer-wrap">
-          <div class="row-buttons hidden" id="work-counts" title="Running / total"><button id="worker-count" data-command="workers"></button> <button id="task-count" data-command="background-tasks"></button></div>
           <div id="permissions"></div>
           <div class="composer">
             <div id="files" class="files"></div>
@@ -72,6 +71,13 @@
                 <button id="send" class="send" title="Send (Enter; Shift+Enter: new line)">↑</button>
               </div>
             </div>
+          </div>
+          <div class="session-status">
+            <div id="work-counts" class="hidden">
+              <button id="worker-count" data-command="workers" title="Subagents running / total"></button>
+              <button id="task-count" data-command="background-tasks" title="Tasks running / total"></button>
+            </div>
+            <button id="status-limits" class="hidden" title="View usage and reset times" aria-controls="usage"></button>
           </div>
           <div class="quick">
             <button data-command="agents"><span data-icon="agents"></span> Agents</button>

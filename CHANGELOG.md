@@ -1,5 +1,9 @@
 # Changelog
 
+## v5.49.1 — 2026-12-19
+
+- Subagents and Tasks now sit beside the usage limits below the prompt, in the terminal and on the web. Click either count to open its list. Narrow windows put the counts and limits on their own line so the cost and context stay visible.
+
 ## v5.49.0 — 2026-12-19
 
 - Click to expand or collapse commands, file changes, other tools, Codex progress updates and thinking in terminal, web and phone chats. Low detail groups successful tools and leaves summaries separately accessible.
