@@ -1,6 +1,10 @@
 #!/bin/sh
 # Agent Code: Claude Code with an opencode-style TUI
 DIR="$(dirname "$(readlink -f "$0")")/.."
+if [ -z "${ACODE_RECOVER_LAUNCH:-}" ] && [ "${ACODE_NATIVE:-1}" != 0 ] && [ -x "$DIR/dist/acode" ]; then
+  exec "$DIR/dist/acode" "acode" "${ACODE_NODE:-$(command -v node 2>/dev/null)}" "$@"
+fi
+unset ACODE_RECOVER_LAUNCH
 
 # acode needs Node >= 26 (--experimental-ffi). Desktop launchers (.desktop, systemd) don't load the shell's
 # nvm PATH and may find an older system node, so pick the first Node 26+ from: $ACODE_NODE, PATH, nvm, system.

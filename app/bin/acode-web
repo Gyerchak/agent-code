@@ -1,6 +1,10 @@
 #!/bin/sh
 # acode-web — Agent Code as a desktop app in a browser window (Chromium-based or Firefox). See web/launch.mjs.
 DIR="$(dirname "$(readlink -f "$0")")/.."
+if [ -z "${ACODE_RECOVER_LAUNCH:-}" ] && [ "${ACODE_NATIVE:-1}" != 0 ] && [ -x "$DIR/dist/acode" ]; then
+  exec "$DIR/dist/acode" "acode-web" "${ACODE_NODE:-$(command -v node 2>/dev/null)}" "$@"
+fi
+unset ACODE_RECOVER_LAUNCH
 major() { "$1" -p 'process.versions.node.split(".")[0]' 2>/dev/null; }
 NODE=""
 for candidate in ${ACODE_NODE:-} "$(command -v node 2>/dev/null)" $(ls -d "${NVM_DIR:-$HOME/.nvm}"/versions/node/v*/bin/node 2>/dev/null | sort -rV) /usr/local/bin/node /usr/bin/node; do

@@ -1,8 +1,8 @@
+import { spendTimeline, transcriptList, transcriptUsage } from "./transcripts"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
-import { open, readdir, stat } from "node:fs/promises"
+import { stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { StringDecoder } from "node:string_decoder"
 import { createSignal } from "solid-js"
 import { modelMeta } from "./catalog"
 import { log } from "./log"
@@ -19,10 +19,11 @@ import { sharedStateDir } from "./usage"
 
 const WEEK = 7 * 86_400_000
 const cacheFile = path.join(sharedStateDir, "plan-spend.json")
-/** Per transcript: how far it was read (bytes) and the unfinished last line. */
+/** Per transcript: the byte after the last complete line. */
 const files = new Map()
 /** Per API request (message id): when it was made and what it cost (US$ at API prices). */
 const spent = new Map()
+const timeline = spendTimeline()
 const [spendTick, setSpendTick] = createSignal(0)
 let ready = false
 let started = false
@@ -56,104 +57,48 @@ function priceOf(model) {
 }
 
 /** One transcript line: an assistant message with its usage counts once (its last, fullest usage wins). */
-function take(line) {
-  if (!line.includes('"usage"') || !line.includes('"assistant"')) return false
-  let entry
-  try {
-    entry = JSON.parse(line)
-  } catch {
-    return false
-  }
-  const message = entry?.message
-  const usage = message?.usage
-  // Only Claude itself counts toward the plan (a provider's model running in Claude Code doesn't).
-  if (entry.type !== "assistant" || !usage || !message.id || !/^claude-/.test(message.model ?? "")) return false
-  const at = Date.parse(entry.timestamp)
+function take([id, model, time, , , input, output, read, write]) {
+  if (!id || !model.startsWith("claude-")) return false
+  const at = Date.parse(time)
   if (!(at > Date.now() - WEEK)) return false
-  const price = priceOf(message.model)
+  const price = priceOf(model)
   if (!price) return false
-  const cost =
-    ((usage.input_tokens ?? 0) * price.input +
-      (usage.output_tokens ?? 0) * price.output +
-      (usage.cache_read_input_tokens ?? 0) * (price.cacheRead ?? price.input * 0.1) +
-      (usage.cache_creation_input_tokens ?? 0) * (price.cacheWrite ?? price.input * 1.25)) /
-    1e6
-  const before = spent.get(message.id)
+  const cost = (input * price.input + output * price.output +
+    read * (price.cacheRead ?? price.input * 0.1) + write * (price.cacheWrite ?? price.input * 1.25)) / 1e6
+  const before = spent.get(id)
   if (before && before.cost >= cost) return false
-  spent.set(message.id, { at: before?.at ?? at, cost })
+  const timestamp = before?.at ?? at
+  timeline?.add(timestamp, cost - (before?.cost ?? 0))
+  spent.set(id, { at: timestamp, cost })
   return true
 }
 
-/** Read what a transcript gained since last time; true when it brought new spend. */
 async function readNew(file, size) {
-  let state = files.get(file)
-  if (!state || size < state.offset) {
-    state = { offset: state && size >= state.offset ? state.offset : 0, rest: "", decoder: new StringDecoder("utf8") }
-    files.set(file, state)
+  const previous = files.get(file) ?? 0
+  const start = previous > size ? 0 : previous
+  if (start === size) {
+    files.set(file, start)
+    return false
   }
-  state.decoder ??= new StringDecoder("utf8")
-  if (size === state.offset) return false
+  const { offset, rows } = await transcriptUsage(file, start, size)
   let changed = false
-  const handle = await open(file, "r")
-  try {
-    const buffer = Buffer.alloc(4 << 20)
-    while (state.offset < size) {
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - state.offset), state.offset)
-      if (!bytesRead) break
-      state.offset += bytesRead
-      const lines = (state.rest + state.decoder.write(buffer.subarray(0, bytesRead))).split("\n")
-      state.rest = lines.pop() ?? ""
-      for (const line of lines) if (take(line)) changed = true
-    }
-  } finally {
-    await handle.close()
-  }
+  for (const row of rows) if (take(row)) changed = true
+  files.set(file, offset)
   return changed
-}
-
-/** Every main and subagent transcript changed in the last week: [{ file, size, mtime }]. */
-async function listTranscripts() {
-  const out = []
-  const since = Date.now() - WEEK
-  const add = async (file) => {
-    try {
-      const info = await stat(file)
-      if (info.mtimeMs >= since) out.push({ file, size: info.size, mtime: info.mtimeMs })
-    } catch {}
-  }
-  let projects = []
-  try {
-    projects = await readdir(projectsDir())
-  } catch {
-    return out
-  }
-  for (const project of projects) {
-    const dir = path.join(projectsDir(), project)
-    let names = []
-    try {
-      names = await readdir(dir)
-    } catch {
-      continue
-    }
-    for (const name of names) {
-      if (name.endsWith(".jsonl")) await add(path.join(dir, name))
-      else if (!name.includes(".")) {
-        try {
-          for (const sub of await readdir(path.join(dir, name, "subagents"))) if (sub.endsWith(".jsonl")) await add(path.join(dir, name, "subagents", sub))
-        } catch {}
-      }
-    }
-  }
-  return out
 }
 
 function loadCache() {
   try {
     const data = JSON.parse(readFileSync(cacheFile, "utf8"))
     const since = Date.now() - WEEK
-    for (const [id, at, cost] of data.spent ?? []) if (at > since) spent.set(id, { at, cost })
-    for (const [file, offset] of Object.entries(data.files ?? {})) files.set(file, { offset, rest: "" })
+    for (const [id, at, cost] of data.spent ?? []) {
+      if (Number.isFinite(at) && at > since && Number.isFinite(cost)) spent.set(id, { at, cost })
+    }
+    for (const [file, offset] of Object.entries(data.files ?? {})) {
+      if (Number.isSafeInteger(offset) && offset >= 0) files.set(file, offset)
+    }
   } catch {}
+  if (timeline) for (const { at, cost } of spent.values()) timeline.add(at, cost)
 }
 
 /** The reading positions (at line starts) and the week's requests, for the next start and the other windows. */
@@ -161,8 +106,8 @@ function saveCache() {
   savedAt = Date.now()
   const since = Date.now() - WEEK
   for (const [id, item] of spent) if (item.at <= since) spent.delete(id)
-  const positions = {}
-  for (const [file, state] of files) positions[file] = state.offset - Buffer.byteLength(state.rest)
+  timeline?.discard(since)
+  const positions = Object.fromEntries(files)
   try {
     mkdirSync(path.dirname(cacheFile), { recursive: true })
     const temp = `${cacheFile}.${process.pid}`
@@ -182,8 +127,10 @@ async function pass() {
     // The whole list now and then (new transcripts); in between only the ones written in the last 15 minutes.
     if (Date.now() - listedAt > 30_000) {
       listedAt = Date.now()
-      const list = await listTranscripts()
-      for (const item of list) if (await readNew(item.file, item.size)) changed = true
+      const list = await transcriptList(projectsDir(), Date.now() - WEEK)
+      for (const item of list) {
+        try { if (await readNew(item.file, item.size)) changed = true } catch {}
+      }
       active = list.filter((item) => item.mtime > Date.now() - 15 * 60_000).map((item) => item.file)
     } else {
       for (const file of active) {
@@ -219,6 +166,7 @@ export function startSpendLedger() {
 
 /** API-price dollars Claude requests cost from `from` (ms) until `to` (now), every session on this computer. */
 export function spendBetween(from, to = Infinity) {
+  if (timeline) return timeline.sum(Number(from), Number(to))
   let sum = 0
   for (const item of spent.values()) if (item.at >= from && item.at <= to) sum += item.cost
   return sum

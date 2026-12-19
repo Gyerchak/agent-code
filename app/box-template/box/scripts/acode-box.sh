@@ -6,6 +6,7 @@ set -euo pipefail
 #   acode-box.sh run continue  take over from a running instance of this box
 #   acode-box.sh run [continue] -- <acode args>   pass arguments to acode (e.g. -- -r <session> -p "prompt")
 #   acode-box.sh doctor       check the setup
+#   acode-box.sh app          open this box in the native desktop client
 #
 # Everything the box needs lives in this folder; every path is recomputed on start, so the folder can
 # be moved or renamed. Created by `acode-box` (see ~/agent-code/bin/acode-box).
@@ -107,13 +108,18 @@ done
 
 case "$MODE" in
   doctor) doctor; exit 0 ;;
-  run|launch|web) ;;
-  *) echo "usage: acode-box.sh [run [continue] | web | doctor]" >&2; exit 2 ;;
+  run|launch|web|app) ;;
+  *) echo "usage: acode-box.sh [run [continue] | app | web | doctor]" >&2; exit 2 ;;
 esac
 
 if [ -z "$ACODE_BIN" ]; then
   echo "acode not found — expected ~/agent-code/bin/acode (or box/bin/acode)." >&2
   exit 1
+fi
+
+# Let the PTY child run this script in regular mode and own the lock and restart loop.
+if [ "$MODE" = app ]; then
+  exec "$(dirname "$ACODE_BIN")/acode-app" --box "$BOX_DIR" "${ACODE_ARGS[@]}"
 fi
 
 # Several windows per box work like a browser's: a second start opens a new window with a new tab (Agent Code

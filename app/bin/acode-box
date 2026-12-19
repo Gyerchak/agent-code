@@ -71,6 +71,15 @@ Path=$box
 Icon=utilities-terminal
 Terminal=false
 Categories=Development;
+Actions=Desktop;Web;
+
+[Desktop Action Desktop]
+Name=Open in Agent Code Desktop
+Exec=$script app
+
+[Desktop Action Web]
+Name=Open in browser
+Exec=$script web
 DESKTOP
   chmod +x "$file"
   command -v gio >/dev/null 2>&1 && gio set "$file" metadata::trusted true 2>/dev/null || true

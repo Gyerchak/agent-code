@@ -1,0 +1,11 @@
+#!/bin/sh
+# Keep the caller's working directory when building the Linux desktop client.
+set -eu
+root="$(dirname "$(readlink -f "$0")")/.."
+if [ ! -x "$root/dist/acode-app" ] || [ "$root/native/desktop.cpp" -nt "$root/dist/acode-app" ] || [ "$root/native/Makefile" -nt "$root/dist/acode-app" ]; then
+  make -C "$root" -f native/Makefile desktop || {
+    echo 'acode-app needs a C++23 compiler, make, pkg-config, GTK 3 and VTE 2.91 development files.' >&2
+    exit 1
+  }
+fi
+exec "$root/dist/acode-app" "$@"

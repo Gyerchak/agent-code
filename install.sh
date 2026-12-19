@@ -80,6 +80,9 @@ case ":$PATH:" in *":$BIN_DIR:"*) ;; *) warn "Add $BIN_DIR to your PATH (e.g. in
 # 5. The web app (acode-web): a desktop app in a browser window, Chromium-based or Firefox.
 #    ACODE_BROWSER=chromium|firefox|none picks (default: ask when a terminal is attached, else what is installed).
 ln -sf "$HOME_DIR/app/bin/acode-web" "$BIN_DIR/acode-web"
+if [ "$(uname -s)" = Linux ]; then
+  ln -sf "$HOME_DIR/app/bin/acode-app" "$BIN_DIR/acode-app"
+fi
 have_chromium() { for b in chromium chromium-browser google-chrome-stable google-chrome brave brave-browser microsoft-edge-stable vivaldi-stable; do command -v "$b" >/dev/null 2>&1 && return 0; done; [ -d "/Applications/Google Chrome.app" ] || [ -d "/Applications/Chromium.app" ] || [ -d "/Applications/Brave Browser.app" ]; }
 have_firefox() { command -v firefox >/dev/null 2>&1 || command -v librewolf >/dev/null 2>&1 || [ -d "/Applications/Firefox.app" ]; }
 ENGINE="${ACODE_BROWSER:-}"

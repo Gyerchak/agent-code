@@ -244,10 +244,15 @@ const dayOf = (ms) => {
 
 function renderTabs() {
   const box = $("tabs")
+  const signature = JSON.stringify([state.active, state.boot?.tabs?.map(({ key, title, agent, permissions, status }) => [key, title, agent, permissions, status])])
+  if (box.signature === signature) return
+  box.signature = signature
   box.innerHTML = ""
   for (const tab of state.boot?.tabs ?? []) {
     const item = document.createElement("div")
     item.className = `item${tab.key === state.active ? " active" : ""}`
+    item.tabIndex = 0
+    item.onkeydown = (event) => { if (event.key === "Enter" && event.target === item) item.click() }
     const status = tab.permissions ? "attention" : tab.status === "running" ? "running" : ""
     item.innerHTML = `<span class="dot ${status}"></span><span class="label">${escape(tab.title)}</span><span class="meta">${escape(tab.agent ?? "")}</span><button class="x" title="Close tab">✕</button>`
     item.onclick = (event) => {
@@ -261,10 +266,15 @@ function renderTabs() {
 function renderSessions() {
   const box = $("sessions")
   const filter = $("search").value.trim().toLowerCase()
+  const signature = JSON.stringify([state.active, filter, Math.floor(Date.now() / 60000)])
+  if (box.signature === signature && box.sessions === state.sessions) return
+  box.signature = signature
+  box.sessions = state.sessions
   box.innerHTML = ""
   let day
   for (const item of state.sessions) {
-    if (filter && !item.title.toLowerCase().includes(filter)) continue
+    const source = ({ claude: "Claude", codex: "Codex", dsh: "DeepSeek", opencode: "opencode" })[item.engine] ?? item.engine ?? ""
+    if (filter && !`${item.title} ${source} ${item.id}`.toLowerCase().includes(filter)) continue
     const label = dayOf(item.time)
     if (label !== day) {
       day = label
@@ -274,8 +284,10 @@ function renderSessions() {
       box.append(title)
     }
     const row = document.createElement("div")
-    row.className = `item${item.open && item.open === state.active ? " active" : ""}`
-    row.innerHTML = `<span class="label">${escape(item.title)}</span><span class="meta">${item.cost ? `$${item.cost.toFixed(2)} · ` : ""}${ago(item.time)}</span>`
+    row.className = `item history-row${item.open && item.open === state.active ? " active" : ""}`
+    row.tabIndex = 0
+    row.onkeydown = (event) => { if (event.key === "Enter") row.click() }
+    row.innerHTML = `<span class="label">${escape(item.title)}</span><span class="source">${escape(source)}</span><span class="meta">${item.cost ? `$${item.cost.toFixed(2)} · ` : ""}${ago(item.time)}</span>`
     row.title = item.title
     row.onclick = async () => {
       if (item.open) return void selectTab(item.open)
@@ -285,6 +297,7 @@ function renderSessions() {
     }
     box.append(row)
   }
+  if (!box.childElementCount) box.textContent = filter ? "No matching chats" : "No saved chats"
 }
 
 // ---------------------------------------------------------------------------------------------------- the chat
@@ -337,16 +350,31 @@ function renderMessages() {
   const tab = state.tab
   const box = $("messages")
   const chat = $("chat")
-  const atBottom = chat.scrollTop + chat.clientHeight >= chat.scrollHeight - 40
-  box.innerHTML = ""
-  const messages = tab?.messages ?? []
-  document.querySelector(".app").classList.toggle("fresh", !messages.some((m) => m.type === "user"))
-  $("empty").classList.toggle("hidden", messages.some((m) => m.type === "user"))
-  for (const message of messages) {
+  const switched = box.tabKey !== state.active
+  const atBottom = switched || chat.scrollTop + chat.clientHeight >= chat.scrollHeight - 40
+  box.tabKey = state.active
+  const messages = (tab?.messages ?? []).filter((m) => m.type === "assistant" || m.type === "user" || m.text?.trim())
+  const empty = !messages.length
+  $("app").classList.toggle("fresh", empty)
+  $("empty").classList.toggle("hidden", !empty)
+  // Keep the unchanged prefix in the DOM while the final answer streams.
+  const keys = messages.map((message) => JSON.stringify([message, state.openSteps.has(message.id)]))
+  let first = 0
+  if (!switched) while (first < keys.length && keys[first] === box.keys?.[first]) first++
+  if (!switched && first === keys.length && first === box.keys?.length) return
+  box.keys = keys
+  while (box.childElementCount > first) box.lastElementChild.remove()
+  for (const message of messages.slice(first)) {
     if (message.type === "user") {
       const div = document.createElement("div")
       div.className = `msg-user${message.unsent ? " unsent" : ""}`
       div.textContent = message.text
+      for (const file of message.attachments ?? []) {
+        const label = document.createElement("span")
+        label.className = "msg-file"
+        label.textContent = file.name
+        div.append(label)
+      }
       if (message.time) {
         const when = document.createElement("span")
         when.className = "time"
@@ -367,7 +395,7 @@ function renderMessages() {
       const open = state.openSteps.has(message.id)
       // Like the terminal's "low" detail: a run of tool calls folds into one line until clicked.
       let folded = false
-      for (const part of message.parts) {
+      for (const [partIndex, part] of message.parts.entries()) {
         if (part.type === "tool" && steps.length > 2 && !open) {
           if (!folded) {
             folded = true
@@ -383,7 +411,7 @@ function renderMessages() {
           continue
         }
         if (part.type === "text" && !part.text.trim()) continue
-        div.append(renderPart(part, `${message.id}:${message.parts.indexOf(part)}`))
+        div.append(renderPart(part, `${message.id}:${partIndex}`))
       }
       if (message.error) {
         const error = document.createElement("div")
@@ -395,6 +423,15 @@ function renderMessages() {
         const foot = document.createElement("div")
         foot.className = "foot"
         foot.innerHTML = `<b>${escape(agentName(message.agent))}</b> · ${escape(prettyModel(message.model))}${message.ms ? ` · ${(message.ms / 1000).toFixed(1)}s` : ""}${message.time ? ` · ${messageTime(message.time)}` : ""}`
+        const copy = document.createElement("button")
+        copy.className = "copy-answer"
+        copy.textContent = "Copy reply"
+        copy.onclick = async () => {
+          const text = message.parts.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+          try { await navigator.clipboard.writeText(text); toast("Reply copied") }
+          catch { toast("Clipboard unavailable") }
+        }
+        foot.append(copy)
         div.append(foot)
       } else if (!message.parts.length) {
         const wait = document.createElement("div")
@@ -402,11 +439,13 @@ function renderMessages() {
         wait.textContent = "…"
         div.append(wait)
       }
-      if (div.childNodes.length) box.append(div)
-    } else if (message.text?.trim()) {
+      div.hidden = !div.childNodes.length
+      box.append(div)
+    } else {
       const div = document.createElement("div")
       div.className = `msg-notice ${message.variant ?? ""}`
-      div.textContent = message.text
+      div.hidden = !message.text?.trim()
+      div.textContent = message.text ?? ""
       box.append(div)
     }
   }
@@ -482,6 +521,10 @@ function renderUsage() {
   const box = $("usage")
   if (box && state.tab?.quota) {
     box.innerHTML = state.tab.quota.map((meter) => bar(meter.name, meter)).join("") || "<div>—</div>"
+    return
+  }
+  if (!state.tab || state.tab.modelValue?.includes("/")) {
+    box.textContent = "No usage reported"
     return
   }
   if (box) box.innerHTML = bar("5-hour", limits.fiveHour) + bar("Weekly", limits.week) + (limits.scoped ?? []).map((window) => bar(window.name, window)).join("") || "<div>—</div>"
@@ -669,11 +712,12 @@ function renderCommands() {
 
 function renderComposer() {
   const tab = state.tab
-  const running = tab?.status === "running"
+  const running = tab?.status === "running" && !$("input").value.trim() && !state.files.length
   const send = $("send")
   send.textContent = running ? "■" : "↑"
   send.classList.toggle("stop", running)
-  send.title = running ? "Stop" : "Send (Enter; Shift+Enter: new line)"
+  send.title = running ? "Stop" : "Send (Enter to send, Shift+Enter for a new line)"
+  send.setAttribute("aria-label", running ? "Stop" : "Send")
   const mode = $("mode")
   // Lists are rebuilt only when they change (a rebuild closes a list that is open, while a reply streams).
   const modes = (state.boot?.agents ?? []).map((agent) => `<option value="${escape(agent.id)}">${escape(agent.name)}</option>`).join("")
@@ -719,25 +763,34 @@ function render() {
 }
 
 // ---------------------------------------------------------------------------------------------------- actions
+let bootRequest = 0
 async function refreshBoot() {
   // The access settings in it are for this page's tab.
-  state.boot = await get(`web/boot${state.active ? `?tab=${encodeURIComponent(state.active)}` : ""}`)
+  const request = ++bootRequest
+  const boot = await get(`web/boot${state.active ? `?tab=${encodeURIComponent(state.active)}` : ""}`)
+  if (request !== bootRequest && state.boot) return
+  state.boot = boot
   if (state.composingNew) return finishBoot()
-  if (!state.active || !state.boot.tabs.some((tab) => tab.key === state.active)) state.active = state.boot.active ?? state.boot.tabs[0]?.key
+  if (!state.active || !state.boot.tabs.some((tab) => tab.key === state.active)) activate(state.boot.active ?? state.boot.tabs[0]?.key)
   finishBoot()
 }
 function finishBoot() {
+  const folder = state.boot.cwd?.split(/[\\/]/).filter(Boolean).pop() || state.boot.host
+  $("workspace-name").textContent = `${state.boot.box ? "Box · " : ""}${folder}`
+  $("workspace-name").title = state.boot.cwd
   $("user-name").textContent = state.boot.users.current
   $("avatar").textContent = state.boot.users.current.slice(0, 1).toUpperCase()
   document.title = `Agent Code${state.boot.box ? " · box" : ""}`
 }
+let tabRequest = 0
 async function refreshTab() {
   const key = state.active
-  if (!key) return
+  if (!key) return render()
+  const request = ++tabRequest
   try {
     const tab = await get(`web/tab/${key}`)
     // Another tab was picked while this one loaded: its answer is stale.
-    if (state.active !== key) return
+    if (state.active !== key || request !== tabRequest) return
     state.tab = tab
   } catch {
     // A failed load keeps what is shown (a reconnect brings it up to date).
@@ -755,7 +808,8 @@ async function selectTab(key) {
   // On a phone the chat list closes over the chat it opened.
   if (narrow()) document.querySelector(".app").classList.add("left-hidden")
   state.composingNew = false
-  state.active = key
+  activate(key)
+  render()
   await post("web/focus", { key })
   // Access settings are the focused tab's harness's: the settings come again with the tab.
   await Promise.all([refreshTab(), refreshBoot().catch(() => {})])
@@ -765,6 +819,7 @@ async function selectTab(key) {
 async function closeTab(key) {
   await post("web/close", { key })
   await refreshBoot()
+  drafts.delete(key)
   await refreshTab()
   await refreshSessions()
 }
@@ -780,33 +835,52 @@ async function slashCommandId(text) {
 }
 
 async function sendMessage() {
+  if (state.sending) return
+  if (state.uploads) return toast("Wait for the attachments to finish loading")
   const input = $("input")
   const text = input.value.trim()
-  if (state.tab?.status === "running" && !text) return void post(`tabs/${state.active}/interrupt`)
+  if (state.tab?.status === "running" && !text && !state.files.length) return void post(`tabs/${state.active}/interrupt`)
   if (!text && !state.files.length) return
+  state.sending = true
+  let destination = state.active
+  const options = { model: state.newModel, agent: state.newAgent }
+  const original = input.value
   const attachments = state.files.map((file) => ({ name: file.name, data: file.data }))
   input.value = ""
   state.files = []
   renderFiles()
   autosize()
   try {
-    const slash = !state.active && !attachments.length ? await slashCommandId(text) : undefined
+    const slash = !destination && !attachments.length ? await slashCommandId(text) : undefined
     if (slash) {
       // A terminal command typed in a new chat runs without making an empty tab first.
       await runCommandId(slash)
-    } else if (!state.active) {
+    } else if (!destination) {
       // A new chat: its tab first (with the model and mode picked here), then the message.
-      const made = await post("web/new", { model: state.newModel, agent: state.newAgent })
-      state.newModel = state.newAgent = undefined
-      state.composingNew = false
-      await refreshBoot()
-      state.active = made.key
-      await post(`tabs/${state.active}/send`, { text, attachments })
-    } else await post(`tabs/${state.active}/send`, { text, attachments })
+      const made = await post("web/new", options)
+      destination = made.key
+      if (state.active === undefined) {
+        state.newModel = state.newAgent = undefined
+        state.composingNew = false
+        activate(destination)
+      }
+      await post(`tabs/${destination}/send`, { text, attachments })
+    } else await post(`tabs/${destination}/send`, { text, attachments })
   } catch (error) {
     toast(error.message)
-    input.value = text
+    const current = state.active === destination
+    const next = current ? { text: input.value, files: state.files } : drafts.get(destination)
+    const saved = { text: [original, next?.text].filter(Boolean).join("\n"), files: [...attachments, ...(next?.files ?? [])] }
+    if (current) {
+      input.value = saved.text
+      state.files = saved.files
+      renderFiles()
+      autosize()
+    } else drafts.set(destination, saved)
+  } finally {
+    state.sending = false
   }
+  await refreshBoot().catch(() => {})
   await refreshTab()
   // A slash command may have opened one of the terminal's dialogs: it is drawn here.
   if (text.startsWith("/")) void refreshDialog()
@@ -828,13 +902,30 @@ function renderFiles() {
   })
 }
 async function addFiles(list) {
-  for (const file of list) {
-    const buffer = new Uint8Array(await file.arrayBuffer())
-    let binary = ""
-    for (let i = 0; i < buffer.length; i += 0x8000) binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000))
-    state.files.push({ name: file.name, data: btoa(binary) })
+  const key = state.active
+  const user = state.boot?.users.current
+  state.uploads = (state.uploads ?? 0) + 1
+  try {
+    for (const file of list) {
+      const buffer = new Uint8Array(await file.arrayBuffer())
+      if (user !== state.boot?.users.current) return
+      let binary = ""
+      for (let i = 0; i < buffer.length; i += 0x8000) binary += String.fromCharCode(...buffer.subarray(i, i + 0x8000))
+      const attachment = { name: file.name, data: btoa(binary) }
+      if (key === state.active) state.files.push(attachment)
+      else {
+        const draft = drafts.get(key) ?? { text: "", files: [] }
+        draft.files.push(attachment)
+        drafts.set(key, draft)
+      }
+    }
+  } catch (error) {
+    toast(error.message)
+  } finally {
+    state.uploads--
+    renderFiles()
+    renderComposer()
   }
-  renderFiles()
 }
 
 function autosize() {
@@ -894,7 +985,7 @@ function closeTerminal() {
   void refreshBoot()
     .then(() => {
       if (state.composingNew || !state.boot.active || state.boot.active === state.active) return
-      state.active = state.boot.active
+      activate(state.boot.active)
       return refreshBoot()
     })
     .then(refreshTab)
@@ -965,8 +1056,7 @@ function renderSettings() {
   theme.className = "setting"
   theme.innerHTML = `<span>Light theme (this window)</span><button class="switch${light ? " on" : ""}" aria-label="Light theme"></button>`
   theme.querySelector("button").onclick = () => {
-    document.documentElement.classList.toggle("light")
-    localStorage.setItem("acode.web.theme", document.documentElement.classList.contains("light") ? "light" : "dark")
+    toggleTheme()
     renderSettings()
   }
   list.append(theme)
@@ -1000,7 +1090,12 @@ async function waitForRestart() {
   for (let i = 0; i < 60; i++) {
     try {
       await refreshBoot()
-      state.active = undefined
+      activate(undefined)
+      drafts.clear()
+      $("input").value = ""
+      state.files = []
+      state.composingNew = false
+      renderFiles()
       await refreshBoot()
       await refreshTab()
       await refreshSessions()
@@ -1014,19 +1109,105 @@ async function waitForRestart() {
 
 // ---------------------------------------------------------------------------------------------------- wiring
 const narrow = () => window.matchMedia("(max-width: 900px)").matches
+const icons = {
+  left: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16",
+  right: "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm10 0v16",
+  new: "M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M17 3l4 4-10 10-5 1 1-5Z",
+  clip: "m21 11-9 9a6 6 0 0 1-8-9l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-3-3l8-8",
+  theme: "M21 13A9 9 0 1 1 11 3a7.8 7.8 0 0 0 10 10Z",
+  command: "M9 9V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V9",
+  terminal: "M4 5h16v14H4zM7 9l3 3-3 3m6 0h4",
+  settings: "M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Zm7 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z",
+  agents: "M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM2 20c0-7 14-7 14 0m0-16c5 0 5 8 0 8m2 3q4 1 4 5",
+  lock: "M5 10h14v11H5ZM8 10V7a4 4 0 1 1 8 0v3m-4 5v2",
+  plug: "m9 6 9 9m-8-8-4 4c-4 4 3 11 7 7l4-4M7 17l-5 5M14 7l4-4m-1 7 4-4",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
+}
+
+function wireWorkspace() {
+  for (const el of document.querySelectorAll("[data-icon]")) {
+    if (el.title) el.setAttribute("aria-label", el.title)
+    el.innerHTML = `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${icons[el.dataset.icon]}"/></svg>`
+  }
+  $("choose-files").onclick = () => $("attach").click()
+  $("theme-toggle").onclick = toggleTheme
+  $("close-right").onclick = () => layout("right", true)
+  $("scrim").onclick = () => { layout("left", true); layout("right", true) }
+  $("all-options").onclick = () => {
+    $("settings").classList.add("hidden")
+    void openCommands()
+  }
+  for (const button of document.querySelectorAll("[data-command]")) {
+    button.onclick = async () => {
+      $("settings").classList.add("hidden")
+      if (narrow()) $("scrim").click()
+      try {
+        const { commands } = await get("web/commands")
+        const command = commands.find((item) => item.slash === button.dataset.command)
+        if (!command) return void openCommands()
+        await runCommandId(command.id)
+      } catch (error) { toast(error.message) }
+    }
+  }
+  const fit = () => {
+    for (const part of ["left", "right"]) {
+      const preference = localStorage.getItem(`acode.web.${part}`)
+      const hidden = narrow() || (preference ? preference === "hidden" : part === "right")
+      $("app").classList.toggle(`${part}-hidden`, hidden)
+    }
+  }
+  window.matchMedia("(max-width: 900px)").addEventListener("change", fit)
+  fit()
+}
+
+function toggleTheme() {
+  const light = document.documentElement.classList.toggle("light")
+  localStorage.setItem("acode.web.theme", light ? "light" : "dark")
+}
+
+// Drafts and pending uploads are local to this page and tab, never browser storage.
+const drafts = new Map()
+function activate(key) {
+  if (state.active === key) return
+  const input = $("input")
+  if (input.value || state.files.length) drafts.set(state.active, { text: input.value, files: state.files })
+  else drafts.delete(state.active)
+  const next = drafts.get(key)
+  state.active = key
+  state.tab = undefined
+  state.commands = undefined
+  state.files = next?.files ?? []
+  input.value = next?.text ?? ""
+  renderFiles()
+  autosize()
+  document.querySelector(".slash-box")?.classList.add("hidden")
+}
+
 function layout(part, hidden) {
   const app = document.querySelector(".app")
+  if (narrow() && !hidden) app.classList.add(part === "left" ? "right-hidden" : "left-hidden")
   app.classList.toggle(`${part}-hidden`, hidden)
   // What a phone does is not what the computer's window should remember.
   if (!narrow()) localStorage.setItem(`acode.web.${part}`, hidden ? "hidden" : "shown")
 }
 
 function wire() {
+  wireWorkspace()
   $("open-commands").onclick = () => void openCommands()
   $("cmds-close").onclick = () => $("cmds").classList.add("hidden")
   $("cmds-filter").oninput = renderCommands
   $("cmds-filter").onkeydown = (event) => {
-    if (event.key === "Enter") $("cmds-list").querySelector(".dlg-row")?.click()
+    const rows = [...$("cmds-list").querySelectorAll(".dlg-row")]
+    const selected = rows.findIndex((row) => row.classList.contains("sel"))
+    if (event.key === "Enter") rows[Math.max(0, selected)]?.click()
+    if (rows.length && ["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault()
+      const direction = event.key === "ArrowDown" ? 1 : -1
+      const index = selected < 0 ? (direction > 0 ? 0 : rows.length - 1) : (selected + direction + rows.length) % rows.length
+      rows[selected]?.classList.remove("sel")
+      rows[index].classList.add("sel")
+      rows[index].scrollIntoView({ block: "nearest" })
+    }
     if (event.key === "Escape") {
       // Handled here: it must not also close the dialog under the palette, or stop a running chat.
       event.preventDefault()
@@ -1054,8 +1235,10 @@ function wire() {
     if (options?.length) void dialogAct("select", { value: pending ? options[0].value : (state.dialog.selected ?? options[0].value) })
   }
   document.addEventListener("keydown", (event) => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    if (term.open) return
+    if ((event.ctrlKey || event.metaKey) && ["k", "p"].includes(event.key.toLowerCase())) {
       event.preventDefault()
+      $("settings").classList.add("hidden")
       void openCommands()
     }
     // Esc closes the palette, else the dialog drawn here (in the terminal view the keys go to the program itself). What
@@ -1064,22 +1247,26 @@ function wire() {
       if (!$("cmds").classList.contains("hidden")) {
         event.preventDefault()
         $("cmds").classList.add("hidden")
+      } else if (!$("settings").classList.contains("hidden")) {
+        event.preventDefault()
+        $("settings").classList.add("hidden")
+      } else if (narrow() && (!$("app").classList.contains("left-hidden") || !$("app").classList.contains("right-hidden"))) {
+        event.preventDefault()
+        $("scrim").click()
       } else if (state.dialog && $("terminal").classList.contains("hidden")) {
         event.preventDefault()
         void dialogAct("close")
       }
     }
   })
-  if (localStorage.getItem("acode.web.theme") === "light") document.documentElement.classList.add("light")
-  // On a phone the panels cover the chat: they start closed there.
-  for (const part of ["left", "right"]) if (narrow() || localStorage.getItem(`acode.web.${part}`) === "hidden") document.querySelector(".app").classList.add(`${part}-hidden`)
+  document.documentElement.classList.toggle("light", localStorage.getItem("acode.web.theme") !== "dark")
   $("collapse-left").onclick = () => layout("left", true)
   $("expand-left").onclick = () => layout("left", false)
   $("toggle-right").onclick = () => layout("right", !document.querySelector(".app").classList.contains("right-hidden"))
-  $("expand-right").onclick = () => layout("right", false)
   $("new-chat").onclick = async () => {
+    if (narrow()) layout("left", true)
     state.composingNew = true
-    state.active = undefined
+    activate(undefined)
     state.tab = undefined
     render()
     $("input").focus()
@@ -1108,6 +1295,7 @@ function wire() {
   }
   input.oninput = () => {
     autosize()
+    if (state.tab?.status === "running") renderComposer()
     void showSlash()
   }
   input.onkeydown = (event) => {
@@ -1266,9 +1454,21 @@ function eventStream(path, on) {
 
 function listen() {
   const timers = {}
+  // Keep updating during continuous streams, with at most one fetch per kind
+  // in flight and one more scheduled if events arrived while waiting.
   const later = (name, fn) => {
-    clearTimeout(timers[name])
-    timers[name] = setTimeout(fn, 120)
+    if (timers[name]) {
+      timers[name].again = true
+      return
+    }
+    const task = timers[name] = {}
+    setTimeout(async () => {
+      task.again = false
+      try { await fn() } catch {} finally {
+        delete timers[name]
+        if (task.again) later(name, fn)
+      }
+    }, 120)
   }
   eventStream("api/events", {
     tab: (data) => data.key === state.active && later("tab", refreshTab),

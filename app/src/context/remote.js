@@ -17,6 +17,7 @@ import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
 import { controlRows } from "./controls"
+import { catalog } from "./catalog"
 import { allCommands, runCommand } from "./keymap"
 import { dialog as dialogStack, dialogMirror, mirrorAct } from "../ui/dialog"
 import { createEffect, createRoot, createSignal } from "solid-js"
@@ -828,9 +829,13 @@ async function handle(request, response, mode) {
     }
     // The web app (or the phone app): static files, no secrets in them.
     const phone = url.pathname.startsWith("/phone/")
-    const root = phone ? appDir : webDir
+    let root = phone ? appDir : webDir
     const rest = phone ? url.pathname.slice("/phone".length) : url.pathname
     const name = rest === "/" ? "index.html" : path.normalize(decodeURIComponent(rest)).replace(/^[/\\]+/, "")
+    if (!phone && (name === "app.js" || name === "style.css")) {
+      const built = statSync(path.join(builtWebDir, name), { throwIfNoEntry: false })
+      if (built && built.mtimeMs >= statSync(path.join(webDir, name)).mtimeMs) root = builtWebDir
+    }
     const file = path.join(root, name)
     if (!file.startsWith(root + path.sep) || !existsSync(file) || !statSync(file).isFile() || name === "launch.mjs") {
       response.writeHead(404)
@@ -1569,6 +1574,7 @@ async function desktopApi(request, response, url, parts) {
 // ---------------------------------------------------------------------------
 
 const webDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web")
+const builtWebDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "web")
 let webToken
 let webCode
 let webEnvSaved = {}
@@ -1652,11 +1658,15 @@ function webDialog() {
 
 function webTab(session, full) {
   const s = session.store
+  const go = s.model?.startsWith("opencode-go/") && !s.engine
+  const quota = go
+    ? ["rolling", "weekly", "monthly"].filter((key) => catalog.go?.[key]).map((key) => ({ name: key, ...catalog.go[key] }))
+    : s.engine ? (s.quota ?? []) : undefined
   return {
     ...tabSummary(session),
     sessionId: s.sessionID,
     modelValue: s.model,
-    quota: s.engine ? (s.quota ?? []) : undefined,
+    quota,
     effort: s.effort,
     agent: session.currentAgent().id,
     ready: s.ready,
@@ -1754,10 +1764,11 @@ async function webApi(request, response, url, parts, who) {
       return json(
         response,
         200,
-        app.sessions.slice(0, 300).map((item) => {
-          const spent = knownSessionSpend(app.cwd, item.sessionId)
+        app.sessions.map((item) => {
+          const spent = item.engine ? undefined : knownSessionSpend(app.cwd, item.sessionId)
           return {
             id: item.sessionId,
+            engine: item.engine ?? "claude",
             title: (item.customTitle ?? item.summary ?? item.firstPrompt ?? item.sessionId).replace(/\s+/g, " ").slice(0, 120),
             time: item.lastModified,
             open: tabs().find((session) => session.store.sessionID === item.sessionId)?.key,

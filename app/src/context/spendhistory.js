@@ -1,8 +1,9 @@
+import { transcriptList, transcriptUsage } from "./transcripts"
 // What every Claude Code session has cost so far, its subagents included, read from the transcripts Claude Code keeps
 // (<project>/<session>.jsonl and <project>/<session>/subagents/*.jsonl): each API reply once (by message id), priced
 // for its own model from the catalog. Transcripts only grow, so each file is read once and then only from where it
 // was left. The totals live in one file shared by every Agent Code window, acode-boxes included.
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { catalog, modelMeta, refreshCatalog } from "./catalog"
@@ -49,7 +50,6 @@ export function replyCost(model, usage) {
   )
 }
 
-const CHUNK = 4 * 1024 * 1024
 
 /** Read a transcript from where it was left up to `limit` bytes (default: its end); returns its total so far. */
 async function scanFile(file, limit) {
@@ -62,49 +62,23 @@ async function scanFile(file, limit) {
   }
   const end = Math.min(size, limit ?? size)
   const prev = files[file]
-  if (prev && prev.offset >= end) return prev.total
+  if (prev && prev.offset === end) return prev.total
   // A file that shrank was rewritten: start over.
-  const state = prev && prev.offset <= size ? { ...prev } : { offset: 0, total: 0, lastId: undefined, lastCost: 0 }
-  const fd = openSync(file, "r")
-  try {
-    let rest = ""
-    let at = state.offset
-    while (at < end) {
-      const length = Math.min(CHUNK, end - at)
-      const buffer = Buffer.alloc(length)
-      readSync(fd, buffer, 0, length, at)
-      at += length
-      const text = rest + buffer.toString("utf8")
-      const cut = text.lastIndexOf("\n")
-      if (cut < 0) {
-        rest = text
-        continue
-      }
-      rest = text.slice(cut + 1)
-      for (const line of text.slice(0, cut).split("\n")) {
-        if (!line.includes('"usage"')) continue
-        let entry
-        try {
-          entry = JSON.parse(line)
-        } catch {
-          continue
-        }
-        const message = entry.message
-        if (entry.type !== "assistant" || !message?.id || !message.usage || message.model === "<synthetic>") continue
-        const cost = replyCost(message.model, message.usage)
-        // One reply is written once per content block, each with the reply's usage: count it once (the last one).
-        if (message.id === state.lastId) state.total += cost - state.lastCost
-        else state.total += cost
-        state.lastId = message.id
-        state.lastCost = cost
-      }
-      // Yield between chunks so a big transcript doesn't hold up the screen.
-      await new Promise((resolve) => setImmediate(resolve))
-    }
-    state.offset = end - Buffer.byteLength(rest)
-  } finally {
-    closeSync(fd)
+  const state = prev && prev.offset <= end ? { ...prev } : { offset: 0, total: 0, lastId: undefined, lastCost: 0 }
+  const { rows, offset } = await transcriptUsage(file, state.offset, end)
+  for (const [id, model, , , , input, output, read, write] of rows) {
+    if (!id) continue
+    const cost = replyCost(model, {
+      input_tokens: input, output_tokens: output, cache_read_input_tokens: read, cache_creation_input_tokens: write,
+    })
+    state.total += id === state.lastId ? cost - state.lastCost : cost
+    state.lastId = id
+    state.lastCost = cost
   }
+  state.offset = offset
+  // A shorter snapshot must not overwrite progress made by a concurrent scan.
+  if (end < size && prev?.offset > end) return state.total
+  if (files[file] !== prev && files[file]?.offset >= offset) return state.total
   files[file] = state
   saveSoon()
   return state.total
@@ -169,29 +143,11 @@ export async function scanAllSpend({ force = false } = {}) {
   let count = 0
   const started = Date.now()
   try {
-    for (const project of readdirSync(projectsDir())) {
-      const dir = path.join(projectsDir(), project)
-      let names
+    for (const { file } of await transcriptList(projectsDir())) {
       try {
-        names = readdirSync(dir)
-      } catch {
-        continue
-      }
-      for (const name of names) {
-        if (name.endsWith(".jsonl")) {
-          await scanFile(path.join(dir, name))
-          count++
-        } else if (/^[0-9a-f-]{36}$/.test(name)) {
-          let subs = []
-          try {
-            subs = readdirSync(path.join(dir, name, "subagents")).filter((file) => file.endsWith(".jsonl"))
-          } catch {}
-          for (const file of subs) {
-            await scanFile(path.join(dir, name, "subagents", file))
-            count++
-          }
-        }
-      }
+        await scanFile(file)
+        count++
+      } catch (error) { log("session spend read", String(error)) }
     }
   } catch (error) {
     log("session spend scan", error)

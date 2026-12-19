@@ -13,26 +13,27 @@
       <!-- Chats sidebar (collapsible, like chat.deepseek.com's) -->
       <aside id="left" class="left">
         <div class="left-head">
-          <div class="brand"><span class="brand-mark">&gt;_</span> Agent Code</div>
-          <button class="icon" id="collapse-left" title="Hide the chats (Ctrl+B)">⟨</button>
+          <div class="brand"><img src="icon.svg" width="30" height="30" alt=""> Agent Code</div>
+          <button class="icon" id="collapse-left" data-icon="left" title="Hide chats (Ctrl+B)"></button>
         </div>
-        <button class="new-chat" id="new-chat"><span>＋</span> New chat</button>
+        <button class="new-chat" id="new-chat"><span data-icon="new"></span> New chat</button>
+        <button id="open-commands" class="command-link" title="All terminal commands"><span data-icon="command"></span> Commands <kbd>Ctrl K</kbd></button>
         <div class="section-title">Open tabs</div>
         <div id="tabs" class="list"></div>
-        <div class="section-title">Chats</div>
-        <input id="search" class="search" placeholder="Search chats" />
+        <div class="section-title">History</div>
+        <label class="find"><span data-icon="search"></span><input id="search" type="search" placeholder="Search chats or harnesses" /></label>
         <div id="sessions" class="list grow"></div>
         <div class="left-foot">
           <button class="user" id="user-button" title="Users">
             <span class="avatar" id="avatar">M</span>
             <span class="user-name" id="user-name">main</span>
           </button>
-          <button class="icon" id="open-commands" title="Commands: everything the terminal app can do (Ctrl+K)">⌘</button>
-          <button class="icon" id="open-terminal" title="Terminal view: everything the terminal app has (Ctrl+`)">⌨</button>
-          <button class="icon" id="open-settings" title="Settings">⚙</button>
+          <button class="icon" data-icon="terminal" id="open-terminal" title="Full terminal (Ctrl+`)"></button>
+          <button class="icon" data-icon="settings" id="open-settings" title="Settings"></button>
         </div>
       </aside>
-      <button id="expand-left" class="expand expand-left" title="Show the chats (Ctrl+B)">⟩</button>
+      <button id="expand-left" class="expand expand-left" data-icon="left" title="Show chats (Ctrl+B)"></button>
+      <button id="scrim" aria-label="Close side panels"></button>
 
       <!-- Chat -->
       <main class="main">
@@ -42,12 +43,14 @@
           <div class="title" id="title">New chat</div>
           <div class="top-right">
             <span class="engine" id="engine"></span>
-            <button class="icon" id="toggle-right" title="Show or hide the side panel (Ctrl+.)">▤</button>
+            <button class="icon" id="theme-toggle" data-icon="theme" title="Switch light and dark themes"></button>
+            <button class="icon" id="toggle-right" data-icon="right" title="Session controls and usage (Ctrl+.)"></button>
           </div>
         </header>
         <section id="chat" class="chat">
           <div id="empty" class="empty">
-            <div class="hello"><span class="brand-mark big">&gt;_</span><h1>How can I help you today?</h1></div>
+            <div class="hello"><img src="icon.svg" width="52" height="52" alt=""><h1>What are we building?</h1>
+              <div id="workspace-name" class="muted"></div></div>
           </div>
           <div id="messages" class="messages"></div>
         </section>
@@ -55,7 +58,7 @@
           <div id="permissions"></div>
           <div class="composer">
             <div id="files" class="files"></div>
-            <textarea id="input" rows="1" placeholder="Message Agent Code"></textarea>
+            <textarea id="input" rows="1" aria-label="Message Agent Code" placeholder="Ask anything, drop files or type / for commands"></textarea>
             <div class="composer-row">
               <div class="chips">
                 <select id="mode" class="chip" title="Mode (Tab in the terminal app)"></select>
@@ -63,17 +66,28 @@
                 <select id="effort" class="chip" title="Variant (reasoning)"></select>
               </div>
               <div class="actions">
-                <label class="icon attach" title="Attach files"><input type="file" id="attach" multiple hidden />📎</label>
+                <button class="icon attach" id="choose-files" title="Attach files" data-icon="clip"></button>
+                <input type="file" id="attach" multiple hidden />
                 <button id="send" class="send" title="Send (Enter; Shift+Enter: new line)">↑</button>
               </div>
             </div>
           </div>
-          <div class="hint" id="hint">Agent Code runs on this computer · Enter sends · Shift+Enter new line</div>
+          <div class="quick">
+            <button data-command="agents"><span data-icon="agents"></span> Agents</button>
+            <button data-command="connect"><span data-icon="plug"></span> Providers</button>
+            <button data-command="harness"><span data-icon="terminal"></span> Harness</button>
+            <button data-command="access"><span data-icon="lock"></span> Access</button>
+          </div>
+          <div class="hint" id="hint">Enter to send · Shift+Enter for a new line</div>
         </footer>
       </main>
 
       <!-- Agent Code's panels -->
       <aside id="right" class="right">
+        <div class="inspector-head"><strong>Session</strong><button class="icon" data-icon="right" id="close-right" title="Hide session panel"></button></div>
+        <div class="panel">
+          <div class="row-buttons"><button data-command="tasks">Tasks</button><button data-command="agents">Agents</button><button data-command="memories">Memory</button><button data-command="settings">All settings</button></div>
+        </div>
         <div class="panel">
           <div class="panel-title">Controls</div>
           <div id="controls" class="controls"></div>
@@ -99,7 +113,6 @@
           </div>
         </div>
       </aside>
-      <button id="expand-right" class="expand expand-right" title="Show the side panel">⟨</button>
     </div>
 
     <!-- Terminal view: the program's own screen, live -->
@@ -164,7 +177,21 @@
           </div>
         </div>
         <div class="sheet-section">
-          <p class="muted">Everything else (models, providers, MCP, mods, phone, agents…) is in the terminal view: ⌨ → /settings, /models, /connect…</p>
+          <div class="panel-title">Terminal options</div>
+          <div class="row-buttons">
+            <button data-command="settings">All settings</button>
+            <button data-command="models">Models</button>
+            <button data-command="connect">Providers</button>
+            <button data-command="agents">Agents</button>
+            <button data-command="access">Access</button>
+            <button data-command="memories">Memory</button>
+            <button data-command="mcps">MCP servers</button>
+            <button data-command="mods">Mods</button>
+            <button data-command="schedules">Schedules</button>
+            <button id="all-options">All commands</button>
+          </div>
+        </div>
+        <div class="sheet-section">
           <div class="row-buttons"><button id="quit" class="danger">Quit Agent Code</button></div>
         </div>
       </div>
@@ -195,7 +222,7 @@
       </form>
     </div>
 
-    <div id="toast" class="toast hidden"></div>
+    <div id="toast" class="toast hidden" role="status"></div>
     <script type="module" src="app.js"></script>
   </body>
 </html>

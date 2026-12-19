@@ -9,11 +9,7 @@ built on the same renderer (OpenTUI + Solid). The agents underneath are the real
 Agent Code drives Claude Code through the Claude Agent SDK and the other harnesses through the
 [Agent Client Protocol](https://agentclientprotocol.com).
 
-Agent Code comes in two forms that share everything (sessions, settings, keys, memory): the **terminal app**
-(`acode`) and the **web app** (`acode-web`), a desktop app in a browser window whose look mixes Agent Code's
-terminal theme with the layout of [chat.deepseek.com](https://chat.deepseek.com) (a chats sidebar you fold away, a
-centred chat, a rounded message box), without any sign-in: it runs on your computer and talks to nothing but the
-agents you use. It is not affiliated with DeepSeek; the likeness is only the layout.
+Use `acode` in your terminal, `acode-web` in a browser, or `acode-app` in a native Linux window. The JavaScript web client has a centered chat and collapsible panels inspired by DeepSeek. All three interfaces use the same local harness.
 
 ## Highlights
 
@@ -63,6 +59,21 @@ Or download this repository and run `install.sh` (Linux/macOS) or double-click `
 The installer copies Agent Code to `~/.local/share/acode` (Windows: `%LOCALAPPDATA%\acode`), builds it and adds the
 `acode` command to your PATH.
 
+### Linux desktop and native processing
+
+Run `acode-app [folder]` for a native C++23 window. Use **Appearance** to customize the Standard, Compact and Reading profiles. Each profile saves font, zoom, cell spacing, padding, colors, cursor and bell settings. Press **F11** for full screen. **Ctrl+Shift+C/V** copies a terminal selection or pastes from the clipboard.
+
+For a trusted box, launch `acode-app --box /path/to/box` or run `box/scripts/acode-box.sh app` inside the box. The app runs the box launcher in its own terminal, keeping the box's settings, session storage and memory. Each box has its own appearance file. The desktop client uses GTK 3 and VTE and needs no browser or network listener.
+
+Build from the directory containing `package.json` (`app/` in the public repository). Run `npm run build` for the shared runtime and web assets. Run `npm run build:native` for the C++23 components, or select a target below. The Linux desktop launcher can build the desktop target on first use.
+
+| Build command | Components | Required development files |
+| --- | --- | --- |
+| `make -f native/Makefile core` | Linux launcher, asynchronous transcript reader and rolling usage index | Node 26+ headers, yyjson |
+| `make -f native/Makefile desktop` | Linux desktop window | GTK 3 and VTE 2.91 |
+
+Both targets use Make, pkg-config and a C++23 compiler. Set `NODE_INCLUDE` if the Node headers are outside the runtime prefix. Build products stay in `dist/`. The terminal and web commands automatically use the native components when built. Set `ACODE_NATIVE=0` to use the portable launcher and reader. Node still runs the OpenTUI and Solid interface, provider integrations, session logic and plugins.
+
 ### Web app (`acode-web`)
 
 The installers set it up too: they ask for the browser engine (**Chromium-based**: Chromium, Chrome, Brave, Edge,
@@ -75,10 +86,7 @@ acode-web ~/project --engine firefox
 acode-web --user work         # another user: a setup of its own (settings, keys, tabs, chats)
 ```
 
-The window has the chats on the left (fold them with ⟨ or Ctrl+B), the chat in the middle, Agent Code's panels on
-the right (context, usage, tasks; Ctrl+.), and a **terminal view** (⌨ or Ctrl+`) that shows Agent Code's own screen
-live, so every option of the terminal app is there too. Settings has the switches, the **users** (switch, create,
-factory reset) and **New acode-box**. Closing the window ends Agent Code.
+Use **Ctrl+B** for chat history and **Ctrl+.** for session controls, tasks and usage. Search by title, harness or session ID. **Ctrl+K** or **Ctrl+P** opens the command palette. Use the arrow keys and Enter to run a command. Settings links to the terminal settings, agents, providers, memory, MCP servers, mods and schedules. The live terminal view (**Ctrl + backtick**) handles custom dialogs. Drafts and attachments stay in memory per tab until you close the page. Closing a local web window ends that instance.
 
 ### Everything it needs, by system
 

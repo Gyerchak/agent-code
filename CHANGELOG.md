@@ -1,5 +1,13 @@
 # Changelog
 
+## v5.37.0 — 2026-12-19
+
+- Add a native C++23 Linux desktop window with three appearance profiles, independent box preferences and full terminal access. Open it with `acode-app` or the box launcher's `app` action.
+- Add a C++23 startup path, a background transcript reader for plan meters, cost history and effort statistics, and an index for rolling spend. The existing JavaScript UI, SDKs and portable fallback remain available.
+- Redesign the JavaScript web client with a centered composer, light and dark themes, harness search, quick commands and keyboard navigation. Keep the terminal view for custom dialogs.
+- Keep web drafts and attachments separate by tab, recover failed sends and refresh during continuous streaming. Display Go usage on Go tabs.
+- Handle truncated transcripts, partial writes and older session cost snapshots.
+
 ## v5.36.1 — 2026-12-19
 
 - Use the current OpenCode endpoints for models, Go meters, chat and subagents. Existing Zen and Go URLs and cached model lists keep working without editing settings.

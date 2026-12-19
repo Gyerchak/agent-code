@@ -24,6 +24,18 @@ const solidPlugin = {
 }
 
 const watch = process.argv.includes("--watch")
+// Serve the original JavaScript and CSS during editing. Production builds can
+// serve compact versions of those same assets without a browser-side runtime.
+if (!watch) {
+  await esbuild.build({
+    entryPoints: ["web/app.js", "web/style.css"],
+    outdir: "dist/web",
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    minify: true,
+  })
+}
 const ctx = await esbuild.context({
   entryPoints: ["src/index.jsx"],
   bundle: true,

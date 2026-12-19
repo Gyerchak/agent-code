@@ -1,7 +1,7 @@
-import { createReadStream, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs"
+import { transcriptList, transcriptUsage } from "./transcripts"
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import readline from "node:readline"
 import { createSignal } from "solid-js"
 import { log } from "./log"
 import { stateDir } from "./paths"
@@ -32,70 +32,21 @@ function readCache() {
   }
 }
 
-/** The newest transcripts (main and subagent ones), newest first. */
-function transcripts() {
-  const out = []
-  let projects = []
-  try {
-    projects = readdirSync(projectsDir())
-  } catch {
-    return out
-  }
-  const add = (file) => {
-    try {
-      const info = statSync(file)
-      out.push({ file, size: info.size, mtime: info.mtimeMs })
-    } catch {}
-  }
-  for (const project of projects) {
-    const dir = path.join(projectsDir(), project)
-    let names = []
-    try {
-      names = readdirSync(dir)
-    } catch {
-      continue
-    }
-    for (const name of names) {
-      if (name.endsWith(".jsonl")) add(path.join(dir, name))
-      else if (!name.includes(".")) {
-        try {
-          for (const sub of readdirSync(path.join(dir, name, "subagents"))) if (sub.endsWith(".jsonl")) add(path.join(dir, name, "subagents", sub))
-        } catch {}
-      }
-    }
-  }
-  return out.sort((a, b) => b.mtime - a.mtime).slice(0, MAX_FILES)
-}
-
-/** Per "model|effort": requests and their token counts, from one transcript. Streamed, so big files are fine. */
-async function scanFile(file) {
+async function scanFile(file, size) {
   const totals = {}
   const seen = new Set()
-  const lines = readline.createInterface({ input: createReadStream(file, { encoding: "utf8" }), crlfDelay: Infinity })
-  for await (const line of lines) {
-    if (!line.includes('"type":"assistant"') || !line.includes('"usage"')) continue
-    let entry
-    try {
-      entry = JSON.parse(line)
-    } catch {
-      continue
-    }
-    const message = entry.message
-    const usage = message?.usage
-    if (entry.type !== "assistant" || !usage || !message.model || message.model === "<synthetic>") continue
-    // One request is saved as several entries (one per content block) with the same id and usage.
-    const id = message.id ?? entry.requestId
-    if (id) {
-      if (seen.has(id)) continue
-      seen.add(id)
-    }
-    const key = `${message.model}|${entry.effort ?? "default"}`
+  const { rows } = await transcriptUsage(file, 0, size, true)
+  for (const [messageId, model, , effort, requestId, input, output, read, write] of rows) {
+    const id = messageId ?? requestId
+    if (id && seen.has(id)) continue
+    if (id) seen.add(id)
+    const key = `${model}|${effort ?? "default"}`
     const sum = (totals[key] ??= { n: 0, in: 0, out: 0, cr: 0, cw: 0 })
     sum.n++
-    sum.in += usage.input_tokens ?? 0
-    sum.out += usage.output_tokens ?? 0
-    sum.cr += usage.cache_read_input_tokens ?? 0
-    sum.cw += usage.cache_creation_input_tokens ?? 0
+    sum.in += input
+    sum.out += output
+    sum.cr += read
+    sum.cw += write
   }
   return totals
 }
@@ -106,12 +57,13 @@ export function refreshEffortStats() {
   scanning = (async () => {
     const cached = readCache()
     const files = {}
-    for (const item of transcripts()) {
+    const newest = (await transcriptList(projectsDir())).sort((a, b) => b.mtime - a.mtime).slice(0, MAX_FILES)
+    for (const item of newest) {
       const old = cached[item.file]
       if (old && old.size === item.size && old.mtime === item.mtime) files[item.file] = old
       else {
         try {
-          files[item.file] = { size: item.size, mtime: item.mtime, totals: await scanFile(item.file) }
+          files[item.file] = { size: item.size, mtime: item.mtime, totals: await scanFile(item.file, item.size) }
         } catch (error) {
           log("effort stats scan failed", item.file, String(error))
         }
