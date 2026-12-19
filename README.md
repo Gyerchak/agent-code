@@ -152,6 +152,13 @@ manual memory edits send no prompt. Model inference and content sent with a futu
 - `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
   routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
   tools determine what they can enforce.
+- **Codex models** in `/models` and Orchestrator come from the same catalogue. Agent Code offers
+  the newest listed version of each family. It requests the model's maximum context when starting
+  Codex in Agent Code or a box. The token meter shows usable capacity. A **~** marks estimates
+  until Codex supplies a reading. The standalone Codex configuration stays unchanged.
+- **DeepSeek Harness** can briefly refuse a new prompt while the previous turn finishes. Agent Code
+  waits and retries that refusal for up to a minute, keeping the files and message order. If it
+  stays busy, messages marked **NOT SENT** go out before your next message.
 - **Orchestrator mode** opens its settings on right-click. In a Codex tab, open **Choose models…**,
   click the OpenAI models to select them, then choose **Use only selected models**. Right-click a
   model to exclude it. From another tab, **Codex (OpenAI) models…** configures the Codex pool.

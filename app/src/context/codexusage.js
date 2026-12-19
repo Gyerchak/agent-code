@@ -22,6 +22,28 @@ export function indexedChildren(store) {
   if (store.engine !== "codex" || !store.sessionID) return []
   return indexed().filter((child) => child.parent === store.sessionID && child.cwd === store.cwd)
 }
+
+// session/load may omit usage. Use only the most recent request's size
+// as a provisional count. The thread index's tokens_used is cumulative.
+export async function savedCodexTokens(id, cwd) {
+  if (!id || !cwd) return
+  let db
+  try {
+    db = new DatabaseSync(path.join(root, "state_5.sqlite"), { readOnly: true })
+    const row = db.prepare("SELECT rollout_path FROM threads WHERE id = ? AND cwd = ?").get(id, cwd)
+    if (!row?.rollout_path || !path.isAbsolute(row.rollout_path)) return
+    const file = path.resolve(row.rollout_path)
+    if (!file.startsWith(sessions) || !file.endsWith(".jsonl")) return
+    db.close()
+    db = undefined
+    const { size } = await stat(file)
+    const { rows } = await codexUsage(file, Math.max(0, size - 2 * 1024 * 1024), size)
+    return rows.findLast((row) => row[2]?.total_tokens > 0 && Number.isSafeInteger(row[2].total_tokens))?.[2].total_tokens
+  } catch {
+    // Older indexes and API-key sessions may have no local usage samples.
+  } finally { db?.close() }
+}
+
 let listed = 0
 let started = false
 let active = []

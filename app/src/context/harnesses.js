@@ -1,4 +1,5 @@
 import { mkdirSync, statSync, readFileSync, writeFileSync } from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { createSignal } from "solid-js"
 import { AcpClient } from "./acp"
@@ -52,7 +53,7 @@ export const harnessById = (id) => HARNESSES.find((harness) => harness.id === id
  * How to start a harness, or undefined while it isn't installed. Its sessions go to Agent Code's own store for it
  * (harnesshome.js: the main window's, or the box's).
  */
-export function harnessLaunch(harness, keyFor) {
+export function harnessLaunch(harness, keyFor, model) {
   const command = findBinary(harness.bin)
   if (!command) return undefined
   const home = prepareHarnessHome(harness.id)
@@ -61,7 +62,29 @@ export function harnessLaunch(harness, keyFor) {
     const key = keyFor?.(provider)
     if (key) env[name] = key
   }
-  return { command, args: [...harness.args, ...home.args], env }
+  let contextWindow
+  if (harness.id === "codex" && model) {
+    const catalogue = codexModels()
+    const limits = model === "@current"
+      ? [...(catalogue?.values() ?? [])].filter((m) => !m.hidden).map((m) => m.maxContext)
+      : [catalogue?.get(model)?.maxContext]
+    // Resuming an unknown model is safe only when the catalogue agrees on one limit.
+    const max = limits[0]
+    if (Number.isSafeInteger(max) && max > 0 && limits.every((limit) => limit === max)) {
+      let config
+      try {
+        config = JSON.parse(process.env.CODEX_CONFIG || "{}")
+      } catch {
+        throw new Error("Cannot read CODEX_CONFIG. Expected a JSON object.")
+      }
+      if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("CODEX_CONFIG must be a JSON object.")
+      // codex-acp forwards these overrides to the thread. Leave the CLI's
+      // shared config.toml and native compaction policy untouched.
+      contextWindow = max
+      env.CODEX_CONFIG = JSON.stringify({ ...config, model_context_window: contextWindow })
+    }
+  }
+  return { command, args: [...harness.args, ...home.args], env, contextWindow }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +177,7 @@ export function rememberHarnessModels(id, models) {
   if (JSON.stringify(previous?.models) === JSON.stringify(models.list)) return
   cache[id] = { ...previous, models: models.list, error: undefined, time: Date.now() }
   save()
+  return true
 }
 
 const inflight = new Map()
@@ -229,27 +253,46 @@ export function discoverHarness(harness, keyFor, force = false) {
 // Keep just these fields in memory, never the prompt templates from models_cache.json.
 let codexStamp
 let codexCatalog
+let codexChecked = 0
 export function codexModels() {
+  // One render can ask for metadata dozens of times.
+  if (Date.now() - codexChecked < 500) return codexCatalog
+  codexChecked = Date.now()
   try {
-    // Boxes share the Codex login. Use its main model catalogue until
-    // the box has one of its own. Session and worker files remain local.
-    let file = path.join(harnessHome("codex"), "models_cache.json")
-    if (process.env.ACODE_BOX_DIR && !statSync(file, { throwIfNoEntry: false }))
-      file = path.join(dataDir, "harnesses", "codex", "models_cache.json")
-    const stamp = file + ":" + statSync(file).mtimeMs
+    // The CLI, acode and its boxes share a Codex login. Compare the embedded
+    // fetch dates so copying an older cache cannot roll the picker back.
+    const homes = new Set([harnessHome("codex"), path.join(dataDir, "harnesses", "codex"),
+      process.env.CODEX_HOME || path.join(os.homedir(), ".codex")])
+    const files = [...homes].map((dir) => path.join(dir, "models_cache.json"))
+    const stamp = files.map((file) => file + ":" + statSync(file, { throwIfNoEntry: false })?.mtimeMs).join("|")
     if (stamp === codexStamp) return codexCatalog
-    const { models: entries, fetched_at } = JSON.parse(readFileSync(file, "utf8"))
+    let entries
+    let fetchedAt = -1
+    for (const file of files) {
+      try {
+        const data = JSON.parse(readFileSync(file, "utf8"))
+        const at = Date.parse(data.fetched_at) || 0
+        if (at <= fetchedAt || !Array.isArray(data.models) || !data.models.some((m) => m?.slug)) continue
+        entries = data.models
+        fetchedAt = at
+      } catch {}
+    }
+    if (!entries) return codexCatalog
     const models = new Map()
     for (const m of entries) {
-      if (!m.slug) continue
+      if (!m?.slug) continue
       models.set(m.slug, {
-        hidden: m.visibility === "hide" || m.visibility === "hidden",
+        hidden: !!m.visibility && m.visibility !== "list",
+        name: m.display_name || m.slug,
+        priority: m.priority,
         context: m.context_window,
+        maxContext: m.max_context_window ?? m.context_window,
+        effectiveContextPercent: m.effective_context_window_percent,
         efforts: m.supported_reasoning_levels?.map((e) => e.effort).filter(Boolean),
         defaultEffort: m.default_reasoning_level,
       })
     }
-    models.fetchedAt = Date.parse(fetched_at) || 0
+    models.fetchedAt = fetchedAt
     codexStamp = stamp
     codexCatalog = models
     return models

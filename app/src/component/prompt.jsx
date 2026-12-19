@@ -674,7 +674,8 @@ export function Prompt(props                                         ) {
       if (tokens > limit) return { text: times > 1 ? `!!! ${times}×` : "!!!", color: theme.error }
       if (tokens >= limit * 0.8) return { text: "!!!", color: theme.warning }
     }
-    const max = meta.context ?? store.context?.max
+    // Codex reports an effective limit after its native context reserve.
+    const max = store.engine === "codex" ? store.context?.max ?? meta.effectiveContext : meta.context ?? store.context?.max
     if (!max) return undefined
     if (tokens >= max * 0.9) return { text: "!! ctx", color: theme.error }
     return tokens >= max * 0.7 ? { text: "!! ctx", color: theme.warning } : undefined

@@ -1,4 +1,4 @@
-import { providerOrder, selectableModels } from "./modelpicker"
+import { currentCodexModels, providerOrder, selectableModels } from "./modelpicker"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -417,8 +417,9 @@ export function opencodeModel(value                    )                     {
 
 /** Rebuild the provider list (called when the model picker opens). */
 export async function refreshProviders() {
+  // Show local catalogue changes immediately, even while network providers load.
+  if (findBinary("codex-acp")) refreshHarnessModels("codex")
   await modelsDev()
-  const harnessList = harnessProviders()
   const list = await Promise.all(
     resolveAll().map(async (provider)                        => ({
       id: provider.id,
@@ -429,7 +430,7 @@ export async function refreshProviders() {
       ...(await listModels(provider)),
     })),
   )
-  const usable = [...list, ...harnessList].filter((provider) => provider.models.length).sort(providerOrder)
+  const usable = [...list, ...harnessProviders()].filter((provider) => provider.models.length).sort(providerOrder)
   setProviders("statuses", reconcile(Object.fromEntries(list.map(({ id, status }) => [id, status]))))
   setProviders("list", usable)
   // Harnesses answer slowly (they start up): ask them in the background and list their models once known.
@@ -444,37 +445,39 @@ export async function refreshProviders() {
 export function refreshHarnessModels(id) {
   const harness = harnessById(id)
   const entry = harnessInfo(id)
-  if (!harness || !entry?.models?.length) return
+  if (!harness || (!entry?.models?.length && id !== "codex")) return
   const next = harnessProvider(harness, entry)
+  const current = providers.list.find((provider) => provider.id === id)
+  if (current && JSON.stringify(current.models) === JSON.stringify(next.models)) return
   setProviders("list", (items) => [...items.filter((provider) => provider.id !== id), ...(next.models.length ? [next] : [])].sort(providerOrder))
 }
 
 function harnessProvider(harness, entry) {
   const codex = harness.id === "codex" ? codexModels() : undefined
-  const list = (entry?.models ?? []).filter((m) => {
-    if (!codex?.size) return true
-    const metadata = codex.get(m.id)
-    if (metadata) return !metadata.hidden
-    // A newer Codex catalogue supersedes stale first-party discovery rows, never custom gateway ids.
-    return !(codex.fetchedAt > entry.time && /^gpt-\d/.test(m.id))
-  })
+  let list = (entry?.models ?? []).filter((m) => typeof m?.id === "string" && m.id && m.id !== "@current")
+  if (codex?.size) {
+    // A fresh cache can add a model before daily ACP discovery, or withdraw one
+    // while a resumed conversation still advertises it. Preserve custom gateways.
+    const custom = list.filter((m) => !codex.has(m.id) && !/^(?:gpt-|codex-|o\d)/i.test(m.id))
+    list = [...codex].filter(([, m]) => !m.hidden)
+      .sort(([, a], [, b]) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
+      .map(([id, m]) => ({ id, name: m.name, maxContext: m.maxContext }))
+      .concat(custom)
+  }
   const visible = new Set(selectableModels(list.map((m) => m.id), harness.id, loadCache().modelsDev?.data ?? {}))
-  const models = list.filter((m) => visible.has(m.id) && !(m.id.startsWith("ollama/") && VARIANT.test(m.id)))
-    .map((model) => ({ id: model.id, label: model.name }))
+  let models = list.filter((m) => visible.delete(m.id) && !(m.id.startsWith("ollama/") && VARIANT.test(m.id)))
+    .map((model) => ({ id: model.id, label: model.name, maxContext: model.maxContext }))
+  if (harness.id === "codex") models = currentCodexModels(models)
   return { id: harness.id, name: harness.name, baseURL: "", harness: true, models }
 }
 
-// Use the same visibility rules in the main picker and worker settings.
-// Sessions may be starting, or the adapter may only report a current model.
-export function workerModelOptions(engine, live) {
+// Read the actual /models rows. Before the picker loads, use its exact builder.
+export function workerModelOptions(engine) {
+  const listed = providers.list.find((provider) => provider.id === engine)
+  if (listed) return listed.models
   const harness = harnessById(engine)
   if (!harness) return []
-  const cached = harnessInfo(engine)
-  const entry = live?.length ? { models: live, time: Date.now() } : cached
-  const available = harnessProvider(harness, entry).models
-  if (available.length || engine !== "codex") return available
-  const models = [...(codexModels() ?? [])].filter(([, info]) => !info.hidden).map(([id]) => ({ id }))
-  return harnessProvider(harness, { models, time: Date.now() }).models
+  return harnessProvider(harness, harnessInfo(engine)).models
 }
 
 /** The installed harnesses with the models they listed last time. */

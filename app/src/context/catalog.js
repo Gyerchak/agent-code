@@ -138,6 +138,21 @@ export const CLAUDE_IDS                         = { opus: "claude-opus-5-5", son
 
 
 
+// Codex publishes the default, the largest selectable window, and the
+// fraction available to a conversation. Native usage events already deduct
+// the reserve, so only apply it to a predicted window.
+export function codexContext(model, requested) {
+  const entry = codexModels()?.get(model)
+  const valid = (value) => Number.isSafeInteger(value) && value > 0
+  const defaultContext = valid(entry?.context) ? entry.context : undefined
+  const context = valid(entry?.maxContext) ? entry.maxContext : defaultContext
+  const raw = valid(requested) ? Math.min(requested, context ?? requested) : context
+  const percent = entry?.effectiveContextPercent
+  const effectiveContext = raw && Number.isFinite(percent) && percent > 0 && percent <= 100
+    ? Math.floor(raw * percent / 100) : raw
+  return { context, defaultContext, effectiveContext }
+}
+
 /** Facts about a model value as stored in a session ("haiku", "opencode-go/kimi-k3", "ollama-local/qwen3:14b"). */
 export function modelMeta(value                    , resolvedId         )            {
   const kind = providerKind(value)
@@ -166,7 +181,7 @@ export function modelMeta(value                    , resolvedId         )       
     return { kind, billing: /free/.test(name) || listed?.free ? "free" : "api", price: /pro/.test(name) ? undefined : dev?.cost, context: dev?.context }
   }
   // Another harness: it bills through its own login or keys.
-  if (kind === "harness") return { kind, billing: "harness", context: split.provider.id === "codex" ? codexModels()?.get(model)?.context : undefined }
+  if (kind === "harness") return { kind, billing: "harness", ...(split.provider.id === "codex" ? codexContext(model) : {}) }
   return { kind, billing: listed?.free ? "free" : "api" }
 }
 

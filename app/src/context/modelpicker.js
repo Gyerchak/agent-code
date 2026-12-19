@@ -37,6 +37,28 @@ export function currentClaudeModels(list) {
     })
 }
 
+// Compare the numeric version, keeping distinct model families and variants.
+// For example, 6.10 and 6.2 in one family have no bearing on another family.
+export function currentCodexModels(models) {
+  const winners = new Map()
+  const keep = new Set()
+  for (const model of models) {
+    const match = /^gpt-(\d+)(?:\.(\d+))?(-[a-z][\w-]*)?$/i.exec(model.id)
+    if (!match) {
+      keep.add(model)
+      continue
+    }
+    const family = match[3]?.toLowerCase() ?? ""
+    const major = Number(match[1])
+    const minor = Number(match[2] ?? 0)
+    const best = winners.get(family)
+    if (!best || major > best.major || (major === best.major && minor > best.minor))
+      winners.set(family, { model, major, minor })
+  }
+  for (const { model } of winners.values()) keep.add(model)
+  return models.filter((model) => keep.has(model))
+}
+
 // A dated snapshot adds no useful choice when its rolling alias is available.
 export function selectableModels(ids, provider, catalogues) {
   const offered = new Set(ids)

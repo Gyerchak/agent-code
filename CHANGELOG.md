@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.45.0 — 2026-12-19
+
+- Show the latest listed version of each Codex model family in /models, the web picker and Orchestrator. Keep saved conversations and their original model IDs. Count only available models in the worker selection.
+- Request the largest context window advertised for the chosen Codex model. Show the maximum and estimated usable capacity separately. Live readings replace estimates, including after a session resumes.
+- Keep DeepSeek prompts in order when the previous turn is still finishing. Retry only an explicit busy refusal for up to one minute. Preserve queued messages through reconnects and respect pause and stop.
+
 ## v5.44.1 — 2026-12-19
 
 - Dock the session sidebar automatically from 80 columns, including a 100×30 terminal. The sidebar grows with the window and reaches full width at 120 columns.

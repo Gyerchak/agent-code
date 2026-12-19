@@ -7,7 +7,7 @@ import { findBinary, isWindows, openCommand, spawnOptions } from "./context/plat
 import { dataDir } from "./context/paths"
 import { ACCESS, accessEngine, accessEngineName, accessEngines, accessFor, setAccess, syncAccess } from "./context/access"
 import { TextAttributes } from "@opentui/core"
-import { authFile, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshProviders, saveKey, splitModel } from "./context/providers"
+import { authFile, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, saveKey, splitModel } from "./context/providers"
 import { harnessById } from "./context/harnesses"
 import { sessionStore, listMemories, openMemories } from "./feature-plugins/memorytools"
 import { codexStats, deleteHarnessSession, renameHarnessSession } from "./context/harnesssessions"
@@ -1148,7 +1148,11 @@ function DialogModels() {
     // Description: context and the API price; footer: who pays and, on a plan, the estimated price there.
     const option = (model                                                                          , category        ) => {
       const price = priceFacts(model.value, model.resolvedModel, model.provider, [model.displayName])
-      const facts = [price.meta.context ? `${contextText(price.meta.context)} ctx` : "", ...(price.meta.kind === "anthropic" ? price.facts : [])].filter(Boolean).join(" · ")
+      const { context, effectiveContext } = price.meta
+      const window = context && model.value.startsWith("codex/")
+        ? contextText(context) + " max" + (effectiveContext && effectiveContext < context ? " · ~" + effectiveContext.toLocaleString() + " usable" : "")
+        : context ? contextText(context) + " ctx" : ""
+      const facts = [window, ...(price.meta.kind === "anthropic" ? price.facts : [])].filter(Boolean).join(" · ")
       return {
         title: model.displayName,
         value: model.value,
@@ -1295,7 +1299,9 @@ function DialogHarness() {
     add("Model", store.model)
     add("Reasoning", store.effort ?? "default")
     add("Speed", store.speedOption?.options.find((o) => o.value === store.speedOption.currentValue)?.name)
-    add("Context", store.context?.tokens != null ? store.context.tokens.toLocaleString() + " / " + (store.context.max?.toLocaleString() ?? "unknown") : undefined)
+    const ctx = store.context
+    add("Context", ctx?.tokens != null ? (ctx.estimated ? "~" : "") + ctx.tokens.toLocaleString() + " / " + (ctx.maxEstimated ? "~" : "") + (ctx.max?.toLocaleString() ?? "unknown") : undefined)
+    if (store.engine === "codex") add("Maximum context", (ctx?.fullMax ?? modelMeta(store.model).context)?.toLocaleString())
     if (stats) {
       add("Thread tokens", stats.tokens_used?.toLocaleString(), "Codex index")
       const tokens = stats.children.reduce((sum, child) => sum + (child.tokens_used ?? 0), 0)
@@ -3165,6 +3171,15 @@ function DialogOrchestrator(props) {
   const dot = (on) => <text fg={on ? theme.primary : theme.textMuted}>{on ? "(•)" : "( )"}</text>
   const codexTab = () => tabs().find((tab) => tab.store.engine === "codex")?.store
   const codexAvailable = () => store.engine !== "codex" && (codexTab() || harnessStatus().some((item) => item.id === "codex" && item.installed))
+  onMount(() => {
+    if (store.engine) refreshHarnessModels(store.engine)
+    if (codexAvailable()) refreshHarnessModels("codex")
+  })
+  const countListed = (ids, engine) => {
+    if (!engine) return ids.length
+    const listed = new Set(nativeWorkerModels({ engine }).map((model) => model.value))
+    return ids.filter((id) => listed.has(id)).length
+  }
   const pools = () => store.engine ? [
     { key: "same", title: "Available in " + accessEngineName(store) },
     { key: "selected", title: "Only selected" },
@@ -3174,7 +3189,7 @@ function DialogOrchestrator(props) {
     const own = store.effort ? `yours: ${store.effort}` : "yours: default"
     const usesLevels = rule.strategy !== "model"
     const usesModels = !!store.engine || rule.strategy !== "effort"
-    const counts = `${rule.selected.length} selected · ${rule.excluded.length} excluded`
+    const counts = `${countListed(rule.selected, store.engine)} selected · ${countListed(rule.excluded, store.engine)} excluded`
     return [
       { title: "Orchestrator mode", value: "enabled", description: store.engine ? "native agents · delegation and limits are guidance" : "the main chat plans and delegates to subagents", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
       ...ORCH_STRATEGIES.map((item) => ({ title: item.title, value: `strategy:${item.key}`, category: "Subagents use", gutter: dot(rule.strategy === item.key) })),
@@ -3190,7 +3205,7 @@ function DialogOrchestrator(props) {
         : []),
       ...(codexAvailable() ? [{
         title: "Codex (OpenAI) models…", value: "codexModels", category: "Models",
-        description: "configure workers for Codex tabs", footer: orchestrator("codex").selected.length + " selected",
+        description: "configure workers for Codex tabs", footer: countListed(orchestrator("codex").selected, "codex") + " selected",
         gutter: <text fg={theme.textMuted}>{" › "}</text>,
       }] : []),
       { title: "Delegation", value: "delegation", category: "Way of working", description: "enter: next", footer: ORCH_DELEGATION.find((item) => item.key === rule.delegation).title, gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> },
@@ -3311,7 +3326,10 @@ function DialogOrchestrator(props) {
 function DialogOrchestratorModels(props) {
   const target = props.target ?? store
   const [tick, setTick] = createSignal(0)
-  onMount(() => { if (!target.engine) void refreshProviders().then(() => setTick((value) => value + 1)) })
+  onMount(() => {
+    if (target.engine) refreshHarnessModels(target.engine)
+    else void refreshProviders().then(() => setTick((value) => value + 1))
+  })
   const groups = createMemo(() => {
     tick()
     if (target.engine) return [{ id: target.engine, name: accessEngineName(target), models: nativeWorkerModels(target) }]
@@ -3333,8 +3351,9 @@ function DialogOrchestratorModels(props) {
   const options = createMemo(() => {
     tick()
     const rule = orchestrator(target.engine)
-    const selected = new Set(rule.selected)
-    const excluded = new Set(rule.excluded)
+    const listed = new Set(groups().flatMap((group) => group.models.map((model) => model.value)))
+    const selected = new Set(rule.selected.filter((id) => listed.has(id)))
+    const excluded = new Set(rule.excluded.filter((id) => listed.has(id)))
     const mark = (value) =>
       excluded.has(value) ? <text fg={theme.error}>[-]</text> : <text fg={selected.has(value) ? theme.success : theme.textMuted}>{selected.has(value) ? "[x]" : "[ ]"}</text>
     const rows = [
@@ -3356,6 +3375,7 @@ function DialogOrchestratorModels(props) {
           title: model.title,
           value: `model:${model.value}`,
           category: group.name,
+          footer: model.maxContext ? contextText(model.maxContext) + " max" : undefined,
           description: model.value === target.model ? "session model" : stronger ? "above model limit" : target.engine === "codex" && model.title !== model.id ? model.id : undefined,
           gutter: mark(model.value),
         })
@@ -3448,7 +3468,10 @@ function openRouting(back) {
 /** One task type or complexity level, using the active engine’s dispatch options. */
 function DialogRouteModel(props) {
   const [tick, setTick] = createSignal(0)
-  onMount(() => { if (!store.engine) void refreshProviders().then(() => setTick((value) => value + 1)) })
+  onMount(() => {
+    if (store.engine) refreshHarnessModels(store.engine)
+    else void refreshProviders().then(() => setTick((value) => value + 1))
+  })
   const [group, key] = props.slot.split(":")
   const current = () => subagentRouting(store.engine)[group === "kind" ? "kinds" : "levels"][key]
   const title = [...ROUTE_KINDS, ...ROUTE_LEVELS].find((item) => item.key === key)?.title ?? key
@@ -3458,7 +3481,7 @@ function DialogRouteModel(props) {
       const pool = nativeWorkerPool(store)
       return [
         { title: "Session's model", value: "same", category: "Session", description: "follow the tab's model" },
-        ...pool.map(({ value, title }) => ({ value, title, category: accessEngineName(store) })),
+        ...pool.map(({ value, title, maxContext }) => ({ value, title, category: accessEngineName(store), footer: maxContext ? contextText(maxContext) + " max" : undefined })),
       ]
     }
     const favs = favorites()

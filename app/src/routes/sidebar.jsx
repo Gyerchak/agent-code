@@ -107,8 +107,11 @@ export function ContextSection() {
         <Show when={shownContext(store)}>
           {(context                                                        ) => (
             <>
-              <text fg={theme.textMuted}>{context().estimated ? "~" : ""}{context().tokens.toLocaleString()} tokens</text>
-              <Show when={context().percent}>
+              <text fg={theme.textMuted}>
+                {context().estimated ? "~" : ""}{context().tokens.toLocaleString()}
+                {store.engine === "codex" && context().max ? " / " + (context().maxEstimated ? "~" : "") + context().max.toLocaleString() : ""} tokens
+              </text>
+              <Show when={context().tokens && context().percent}>
                 <text fg={theme.textMuted}>{context().estimated ? "~" : ""}{context().percent}% used</text>
               </Show>
             </>

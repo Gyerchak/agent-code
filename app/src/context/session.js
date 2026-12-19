@@ -22,7 +22,7 @@ import path from "node:path"
 import { quotaWindows, AcpClient, acpToolProgress, acpToolInput, acpToolName, opencodeApi } from "./acp"
 import { attachmentMeta } from "./attachments"
 import { modPlugins, modsShows } from "./mods"
-import { billingLabel, catalog, modelMeta, setCatalog, SUBAGENT_TIERS, tierModels } from "./catalog"
+import { billingLabel, catalog, codexContext, modelMeta, setCatalog, SUBAGENT_TIERS, tierModels } from "./catalog"
 import { COMPACT_AT, config, saveConfig } from "./config"
 import { VARIANT } from "./local"
 import { log } from "./log"
@@ -38,7 +38,7 @@ import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
 import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
 import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
-import { indexedChildren, startCodexLedger } from "./codexusage"
+import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
 // renames every Claude alias to that provider's model (and drops some), so those tabs use this list.
@@ -1919,24 +1919,15 @@ export function orchestrator(engine) {
   }
 }
 
-// Only the active connection knows which native models it can dispatch.
-// Preserve opaque model ids, including provider/model and DeepSeek JSON tuples.
+// The same selectable catalogue as /models, including opaque DeepSeek ids.
+// A historical session can still run without reintroducing a retired model.
 export function nativeWorkerModels(s) {
   if (!s.engine) return []
-  const models = new Map()
   const active = harnessModel(s.model)
   const current = active?.harness.id === s.engine ? active.model : undefined
-  for (const { id, label } of workerModelOptions(s.engine, s.nativeModels)) {
-    if (typeof id !== "string" || !id || id === "@current") continue
-    const value = s.engine + "/" + id
-    models.set(value, { value, title: label || id, id, current: current === id })
-  }
-  const key = s.engine + "/" + current
-  if (current && current !== "@current" && !models.has(key) &&
-      !(s.engine === "codex" && codexModels()?.get(current)?.hidden)) {
-    models.set(key, { value: key, title: current, id: current, current: true })
-  }
-  return [...models.values()]
+  return workerModelOptions(s.engine).map(({ id, label, maxContext }) => ({
+    value: s.engine + "/" + id, title: label || id, id, current: current === id, maxContext,
+  }))
 }
 
 export function nativeWorkerPool(s, rule = orchestrator(s.engine)) {
@@ -2818,7 +2809,6 @@ export function createSession(seed             ) {
       setStore("dormant", false)
       setStore("booting", true)
       setStore("localTools", [])
-      setStore("nativeModels", [])
       setStore("nativeEfforts", [])
       setStore("nativeEffort", undefined)
       setStore("quota", [])
@@ -3081,13 +3071,13 @@ export function createSession(seed             ) {
         } catch {}
       }
       disconnectChildren(oc)
+      holdWaitingAcp(oc)
       saveHistory()
       oc.bridge?.close()
       oc.client.close()
       oc = undefined
       ocPrompting = false
       setStore("compacting", false)
-      ocQueue.length = 0
       return
     }
     if (!current) return
@@ -3185,7 +3175,7 @@ export function createSession(seed             ) {
     setStore("engineVersion", undefined)
     let launch
     try {
-      launch = harnessLaunch(harness, apiKeyFor)
+      launch = harnessLaunch(harness, apiKeyFor, model)
     } catch (error) {
       setStore("booting", false)
       setStore("fatal", error.message)
@@ -3268,7 +3258,7 @@ export function createSession(seed             ) {
         if (gen !== generation) return
         const was = oc
         disconnectChildren(was)
-        if (ocQueue.length) holdRefused(ocQueue.splice(0), false)
+        holdWaitingAcp(was)
         ocPrompting = false
         oc = undefined
         setStore("compacting", false)
@@ -3285,6 +3275,7 @@ export function createSession(seed             ) {
     }, launch, harness.name)
     client.proc.once("close", () => bridge?.close())
     oc = { client, agents: new Map(), id: resume ?? "", harness: harness.id, caps: {}, tools, bridge, baseline, contextQueue: [], finishedCompactions: new Set() }
+    if (harness.id === "codex") oc.contextWindow = launch.contextWindow
     setStore("localTools", bridge ? tools.map((t) => t.name) : [])
     const learn = (result     ) => {
       if (!result || gen !== generation || oc?.client !== client) return
@@ -3406,10 +3397,7 @@ export function createSession(seed             ) {
       }
       if (gen !== generation) return
       oc.id = id
-      if (harness.id === "dsh" || harness.id === "codex") {
-        rememberHarnessModels(harness.id, oc.caps.models)
-        refreshHarnessModels(harness.id)
-      }
+      refreshHarnessModels(harness.id)
       if (model === "@current") {
         model = oc.caps.models?.current ?? oc.caps.models?.list?.[0]?.id
         if (!model) throw new Error("No saved model. Choose one with /models.")
@@ -3423,9 +3411,16 @@ export function createSession(seed             ) {
       if (gen !== generation) return
       if (store.mode === "plan") await acpSetMode("plan")
       if (gen !== generation) return
+      // Some adapters omit usage on load. Recover an approximate count from
+      // this thread only. A newer usage event always wins the race.
+      const restored = harness.id === "codex" && resume === id && !store.context?.tokens && !oc.contextReported
+        ? await savedCodexTokens(id, store.cwd) : undefined
+      if (gen !== generation || oc?.client !== client) return
       batch(() => {
         setStore("sessionID", id)
         setStore("modelId", model.slice(model.lastIndexOf("/") + 1))
+        if (harness.id === "codex" && !oc.contextReported)
+          predictCodexContext(model, resume === id ? restored ?? store.context?.tokens ?? 0 : 0)
         setStore("ready", true)
         setStore("booting", false)
         setStore("authRequired", undefined)
@@ -3483,7 +3478,7 @@ export function createSession(seed             ) {
     const models = acpModels(result)
     const effort = acpEffort(result)
     oc.caps = { ...oc.caps, models: models ?? oc.caps.models, effort: effort ?? oc.caps.effort, modes: acpModes(result, oc.harness) ?? oc.caps.modes }
-    if (models) setStore("nativeModels", reconcile(models.list))
+    if (models && rememberHarnessModels(oc.harness, models)) refreshHarnessModels(oc.harness)
     if (effort) {
       setStore("nativeEfforts", reconcile(effort.values))
       setStore("nativeEffort", effort.current)
@@ -3913,15 +3908,23 @@ export function createSession(seed             ) {
         return
       }
       case "usage_update":
-        // Exact numbers from opencode: the live estimate starts again from here.
+        // Native ACP readings reset the estimate between tool calls.
         if (typeof update.used === "number") {
           liveBase = update.used
           liveInput = liveOutput = 0
           setStore("codexStream", undefined)
         }
         batch(() => {
-          if (typeof update.used === "number" && update.size)
-            setStore("context", { estimated: false, tokens: update.used, percent: Math.round((update.used / update.size) * 100), max: update.size })
+          if (Number.isFinite(update.used) && update.used >= 0 && Number.isFinite(update.size) && update.size > 0) {
+            const reading = { estimated: false, tokens: update.used, percent: Math.round((update.used / update.size) * 100), max: update.size }
+            if (oc?.harness === "codex") {
+              // ACP reports the usable window. Don't deduct the reserve twice.
+              const model = harnessModel(store.model)?.model
+              reading.fullMax = codexContext(model).context
+              oc.contextReported = !replaying
+            }
+            setStore("context", reconcile(reading))
+          }
           if (typeof update.cost?.amount === "number") setStore("cost", update.cost.amount)
         })
         return
@@ -4023,7 +4026,7 @@ export function createSession(seed             ) {
     }
     if (store.resumeAt !== undefined) cancelAutoResume(api)
     const id = randomUUID()
-    const running = store.status === "running"
+    const running = ocPrompting || store.status === "running"
     const files = [...text.matchAll(/(?:^|\s)@([^\s]+)/g)].map((match) => match[1])
     batch(() => {
       setStore("messages", (list) => [
@@ -4135,6 +4138,52 @@ export function createSession(seed             ) {
     return { parts, note }
   }
 
+  function holdWaitingAcp(session) {
+    clearTimeout(wakeTimer)
+    // Keep only prompts known not to have been admitted. A request that was
+    // in progress when the transport died may already have run tools.
+    const wait = session?.busyWait
+    wait?.cancel()
+    const waiting = [...(wait?.items ?? []), ...ocQueue.splice(0)]
+    if (waiting.length) holdRefused(waiting, false)
+  }
+
+  async function requestAcpPrompt(session, items, prompt, turnId) {
+    const delays = [1000, 2000, 4000, 8000, 15000, 30000]
+    const stopped = () => oc !== session || lastTurn()?.id !== turnId || lastTurn()?.interrupted
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await session.client.request("session/prompt", { sessionId: session.id, prompt })
+      } catch (failure) {
+        // dsh rejects this specific request before admission while a previous
+        // turn drains. Keep the queue locked and reuse the exact same prompt.
+        const busy = /^(?:invalid params:\s*)?a prompt is already in flight for this session\.?$/i
+        if (session.harness !== "dsh" || failure?.code !== -32602 ||
+            ![failure.message, failure.data].some((text) => typeof text === "string" && busy.test(text.trim()))) throw failure
+        if (stopped()) return { stopReason: "cancelled", notAdmitted: true }
+        const delay = delays[attempt]
+        if (!delay) throw Object.assign(new Error("DeepSeek is still busy. The unsent prompts will go out with your next message."), { code: -32602 })
+        const controller = new AbortController()
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delay)
+          timer.unref?.()
+          session.busyWait = { items, cancel() {
+            clearTimeout(timer)
+            controller.abort()
+            resolve()
+          } }
+          setStore("messages", (m) => m.id === turnId, "retry", {
+            error: "DeepSeek is finishing the previous prompt", attempt: attempt + 1, max: delays.length, delay,
+          })
+        })
+        if (store.pause && !controller.signal.aborted) await waitWhilePaused(controller.signal)
+        session.busyWait = undefined
+        if (stopped() || controller.signal.aborted) return { stopReason: "cancelled", notAdmitted: true }
+        setStore("messages", (m) => m.id === turnId, "retry", undefined)
+      }
+    }
+  }
+
   async function promptOpencode() {
     const session = oc
     if (!session || ocPrompting || !ocQueue.length) return
@@ -4176,14 +4225,14 @@ export function createSession(seed             ) {
     const previousContext = store.context && { ...store.context }
     liveInput = liveOutput = 0
     liveBase = store.context?.tokens ?? 0
-    ensureTurn(new Set(items.map((item) => item.id)))
+    const turn = ensureTurn(new Set(items.map((item) => item.id)))
     let result
     let error
     let refused
     try {
       ocPrompting = true
-      if (!native && liveBase) liveTokens(prompt.reduce((n, item) => n + (item.type === "text" ? item.text?.length ?? 0 : 0), 0), true)
-      result = await session.client.request("session/prompt", { sessionId: session.id, prompt })
+      if (!native && (liveBase || session.harness === "codex")) liveTokens(prompt.reduce((n, item) => n + (item.type === "text" ? item.text?.length ?? 0 : 0), 0), true)
+      result = await requestAcpPrompt(session, items, prompt, turn.id)
       if (gen !== generation || session !== oc) return
       const accepted = result?.stopReason !== "refusal" && result?.stopReason !== "cancelled"
       if (memory && accepted) memory.accept()
@@ -4201,12 +4250,12 @@ export function createSession(seed             ) {
       session.manualCompact = false
       if (gen === generation) ocPrompting = false
     }
-    if (gen !== generation) return
-    if (refused) {
+    if (gen !== generation || session !== oc) return
+    if (refused || result?.notAdmitted) {
       setStore("context", reconcile(previousContext))
       modeNote ??= pendingMode
       carryNote ??= carry
-      holdRefused([...items, ...ocQueue.splice(0)], refused === "auth")
+      if (refused) holdRefused([...items, ...ocQueue.splice(0)], refused === "auth")
     }
     if (result?.stopReason === "refusal") error = "The model refused to answer"
     if (result?.stopReason === "max_tokens") error = "Response hit the maximum output tokens"
@@ -4216,6 +4265,7 @@ export function createSession(seed             ) {
     }
     const interrupted = lastTurn()?.interrupted
     if (compact || interrupted || error) setStore("compacting", false)
+    if (store.pause && ocQueue.length) holdRefused(ocQueue.splice(0), false)
     finishTurn({ error: error && !interrupted ? error : undefined })
     // A retry prompt such as "continue" cannot reproduce a native command.
     if (!native && isLimitError(error) && !interrupted) armAutoResume(api, limitResetTime(error))
@@ -4304,12 +4354,7 @@ export function createSession(seed             ) {
     if (reviving || disposed) return
     reviving = true
     try {
-      if (oc) {
-        try {
-          oc.client.close()
-        } catch {}
-        oc = undefined
-      }
+      if (oc) stop()
       const started = store.messages.some((m) => m.type === "user" && !m.unsent && !m.fromChain)
       await start(store.sessionID && started ? { resume: store.sessionID } : {})
     } finally {
@@ -4355,6 +4400,7 @@ export function createSession(seed             ) {
 
   /** Send what waited, in order, now that the process runs. */
   function flushUnsent() {
+    if (oc && store.pause) return
     if ((!current && !(oc && store.ready)) || store.fatal || store.authRequired || !unsent.length) return
     const items = unsent.splice(0)
     saveUnsent()
@@ -4396,7 +4442,9 @@ export function createSession(seed             ) {
   /** Pause until `until` (ms; undefined = until resumed by hand). */
   function pause(until, reason = "user", windows, group) {
     clearTimeout(pauseTimer)
-    const stopped = !!oc && store.status === "running"
+    // A prompt waiting for admission can pause in place. It needs no
+    // session/cancel or synthetic "continue" on resume.
+    const stopped = !!oc && !oc.busyWait && store.status === "running"
     log("pause", store.sessionID, reason, until ? new Date(until).toISOString() : "until resumed")
     setStore("pause", { until, reason, windows, group, since: Date.now(), holding: false, interrupted: stopped || store.pause?.interrupted })
     if (until) armPause(until)
@@ -4432,7 +4480,8 @@ export function createSession(seed             ) {
     }
     for (const release of pauseWaiters.splice(0)) release()
     emit("pause", { resumed: true })
-    if (was.interrupted && oc) send("Continue where you stopped.")
+    if (oc && unsent.length) flushUnsent()
+    else if (was.interrupted && oc) send("Continue where you stopped.")
   }
 
   // A pause outlives Agent Code: kept per session in the config, put back when the session opens again.
@@ -4638,7 +4687,8 @@ export function createSession(seed             ) {
     setStore("questions", [])
     try {
       if (oc) {
-        oc.client.notify("session/cancel", { sessionId: oc.id })
+        if (oc.busyWait) oc.busyWait.cancel()
+        else oc.client.notify("session/cancel", { sessionId: oc.id })
         const session = oc
         const turnGen = generation
         const stopped = lastTurn()?.id
@@ -4655,7 +4705,7 @@ export function createSession(seed             ) {
           ocPrompting = false
           setStore("compacting", false)
           // Prompts that were waiting go out once the harness runs again (shown as not sent yet).
-          if (ocQueue.length) holdRefused(ocQueue.splice(0), false)
+          holdWaitingAcp(session)
           batch(() => {
             finishTurn({})
             saveHistory(session)
@@ -4722,11 +4772,12 @@ export function createSession(seed             ) {
         pushNotice("Wait for startup to finish before switching models.", "warning")
         return false
       }
+      const changed = store.model !== value
       if (!(await acpSetModel(via.model))) return false
       setStore("model", value)
       rememberSessionModel(store.sessionID, value)
       setStore("modelId", via.model.slice(via.model.lastIndexOf("/") + 1))
-      adoptModelLimits(value)
+      if (changed) adoptModelLimits(value)
       if ((effort || effort !== store.effort) && (await setEffort(effort)) === false) {
         setStore("effort", undefined)
         rememberSessionEffort(store.sessionID, undefined)
@@ -4768,6 +4819,18 @@ export function createSession(seed             ) {
     if (!splitModel(value)) void refreshContext()
   }
 
+  function predictCodexContext(model, tokens) {
+    // If the catalogue arrived after launch, the thread started without
+    // a large-window override. Predict the default until ACP reports it.
+    const requested = oc?.harness === "codex" ? oc.contextWindow ?? codexModels()?.get(model)?.context : undefined
+    const { context: fullMax, effectiveContext: max } = codexContext(model, requested)
+    if (!max && !tokens) return setStore("context", undefined)
+    setStore("context", reconcile({
+      tokens, estimated: true, max, fullMax, maxEstimated: true,
+      percent: max ? Math.round(tokens / max * 100) : undefined,
+    }))
+  }
+
   /**
    * Point the session's model facts at `value`: the resolved id (until the new model's first reply carries
    * its own) and the context gauge's window, so nothing shows the previous model's limits.
@@ -4780,6 +4843,11 @@ export function createSession(seed             ) {
     const meta = modelMeta(value, id)
     batch(() => {
       setStore("modelId", id)
+      if (split?.provider.id === "codex") {
+        predictCodexContext(id, store.engine === "codex" ? store.context?.tokens ?? 0 : 0)
+        return
+      }
+      if (store.engine === "codex") return setStore("context", undefined)
       if (store.context && meta.context) {
         const tokens = store.context.tokens
         setStore("context", { tokens, max: meta.context, percent: Math.round((tokens / meta.context) * 100) })
@@ -4969,6 +5037,8 @@ export function createSession(seed             ) {
 
   function resetTranscript() {
     resetMemoryContext(api)
+    // saveUnsent/restoreUnsent own each session's backlog across navigation.
+    unsent.length = 0
     carryNote = undefined
     handedFrom = undefined
     streamParts.clear()
@@ -5021,6 +5091,9 @@ export function createSession(seed             ) {
         setStore("effort", config.sessionEffort?.[id] === undefined && indexed?.reasoning_effort ? indexed.reasoning_effort : sessionEffort(id, store.model))
       })
       restorePause()
+      // DeepSeek resumes without replaying the transcript. Restore the backlog
+      // before a prompt typed during startup can overwrite it in sessionUnsent.
+      if (engine === "dsh" && (!withModel || target === engine)) restoreUnsent(id)
       // A tab restored in the background starts its harness (and replays its history) when it is opened.
       if (!boot) {
         setStore("dormant", true)
@@ -5451,7 +5524,7 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   function lastTurn()                               {
-    const last = store.messages.findLast((m) => m.type === "assistant" || (m.type === "user" && !(store.engine && m.queued)))
+    const last = store.messages.findLast((m) => m.type === "assistant" || (m.type === "user" && !(store.engine && (m.queued || m.unsent))))
     return last?.type === "assistant" ? last : undefined
   }
 
@@ -5473,8 +5546,8 @@ export function createSession(seed             ) {
       start: user?.time && !user.queued ? Math.min(user.time, Date.now()) : Date.now(),
     }
     batch(() => {
-      // Queued prompts are delivered once a new turn starts.
-      setStore("messages", (m) => m.type === "user" && !!m.queued && (!delivered || delivered.has(m.id)), produce((m     ) => {
+      // Unsolicited ACP updates cannot acknowledge queued user messages.
+      setStore("messages", (m) => m.type === "user" && !!m.queued && (delivered ? delivered.has(m.id) : !store.engine), produce((m     ) => {
         m.queued = false
         m.time = Date.now()
       }))
@@ -6150,9 +6223,9 @@ export function createSession(seed             ) {
     if (store.engine === "codex" && !replaying && ocPrompting) {
       setStore("codexStream", { since: store.codexStream?.since ?? liveShown, tokens: Math.round(liveInput + liveOutput), units: liveInput + liveOutput * 5 })
     }
-    if (!liveBase) return
+    if (!liveBase && !(store.engine === "codex" && ocPrompting)) return
     const tokens = Math.round(liveBase + liveInput + liveOutput)
-    setStore("context", (prev) => ({ tokens, estimated: true, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
+    setStore("context", (prev) => ({ ...prev, tokens, estimated: true, percent: prev?.max ? Math.round((tokens / prev.max) * 100) : 0, max: prev?.max ?? 0 }))
   }
 
   let streamFirst = 0

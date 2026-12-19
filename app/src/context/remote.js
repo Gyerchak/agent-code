@@ -1745,11 +1745,17 @@ function webTab(session, full) {
 
 async function webModels() {
   const { claudeModelList } = await import("./session")
-  const { providers, providerKind } = await import("./providers")
+  const { providers, providerKind, refreshHarnessModels } = await import("./providers")
+  if (findBinary("codex-acp")) refreshHarnessModels("codex")
   const claude = currentClaudeModels(claudeModelList())
     .filter((model) => model.value !== "default")
     .map((model) => ({ value: model.value, label: model.displayName.replace(/\s*\(.*\)$/, ""), group: "Anthropic" }))
-  const others = providers.list.flatMap((provider) => provider.models.filter((model) => !model.appOnly || providerKind(`${provider.id}/${model.id}`) === "zen").map((model) => ({ value: `${provider.id}/${model.id}`, label: model.label ?? model.id, group: provider.id === "opencode" && model.id.startsWith("ollama/") ? "Ollama (via opencode)" : provider.name })))
+  const others = providers.list.flatMap((provider) => provider.models
+    .filter((model) => !model.appOnly || providerKind(`${provider.id}/${model.id}`) === "zen")
+    .map((model) => ({
+      value: `${provider.id}/${model.id}`, label: model.label ?? model.id, maxContext: model.maxContext,
+      group: provider.id === "opencode" && model.id.startsWith("ollama/") ? "Ollama (via opencode)" : provider.name,
+    })))
   return [...claude, ...others].sort(modelOrder)
 }
 

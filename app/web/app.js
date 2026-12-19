@@ -509,10 +509,13 @@ const money = (value) => (value < 0.01 ? "<$0.01" : `$${value.toFixed(2)}`)
 function renderContext() {
   const tab = state.tab
   const context = []
-  if (tab?.context?.tokens) {
-    const { tokens, max, percent, estimated } = tab.context
+  const codex = tab?.modelValue?.startsWith("codex/")
+  if (tab?.context?.tokens || (codex && tab?.context?.max)) {
+    const { tokens, max, percent, estimated, maxEstimated } = tab.context
     const mark = estimated ? "~" : ""
-    context.push(mark + tokens.toLocaleString() + " tokens", mark + (max ? (100 * tokens / max).toFixed(2) : percent ?? 0) + "% used")
+    const limit = codex && max ? " / " + (maxEstimated ? "~" : "") + max.toLocaleString() : ""
+    context.push(mark + tokens.toLocaleString() + limit + " tokens")
+    if (tokens && (max || percent != null)) context.push(mark + (max ? (100 * tokens / max).toFixed(2) : percent) + "% used")
   }
   if (tab?.cost) context.push(`${money(tab.cost)} spent${tab.subCost ? ` · subagents ${money(tab.subCost)}` : ""}`)
   // Thinking, all agents together (two subagents thinking a minute each are two minutes).
@@ -870,13 +873,28 @@ function renderComposer() {
     const groups = Object.create(null)
     for (const item of state.boot?.models ?? []) (groups[item.group] ??= []).push(item)
     model.innerHTML = Object.entries(groups)
-      .map(([group, items]) => `<optgroup label="${escape(group)}">${items.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}</option>`).join("")}</optgroup>`)
+      .map(([group, items]) => `<optgroup label="${escape(group)}">${items.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}${Number.isSafeInteger(item.maxContext) ? " · " + item.maxContext.toLocaleString() + " max" : ""}</option>`).join("")}</optgroup>`)
       .join("")
+    // Keep an old conversation identifiable without offering its retired model.
+    if (tab?.modelValue && ![...model.options].some((option) => option.value === tab.modelValue)) {
+      const historical = new Option(tab.model ?? tab.modelValue, tab.modelValue)
+      historical.disabled = true
+      model.add(historical)
+    }
     model.dataset.list = choices
   }
-  if (tab?.modelValue && ![...model.options].some((option) => option.value === tab.modelValue)) model.add(new Option(tab.model ?? tab.modelValue, tab.modelValue))
-  // A new chat (no tab yet) opens on the default model.
-  model.value = tab?.modelValue ?? state.newModel ?? state.boot?.defaultModel ?? model.options[0]?.value ?? ""
+  if (document.activeElement !== model) {
+    model.value = tab?.modelValue ?? state.newModel ?? state.boot?.defaultModel ?? ""
+    // Never switch providers silently if a saved selection has been retired.
+    if (!tab && !model.value && model.options.length) {
+      if (!model.querySelector("option[value='']")) {
+        const choose = new Option("Choose a model", "")
+        choose.disabled = true
+        model.prepend(choose)
+      }
+      model.value = ""
+    }
+  }
   const effort = $("effort")
   const levels = tab?.efforts ?? []
   const efforts = `<option value="">default</option>${levels.map((level) => `<option>${escape(level)}</option>`).join("")}`
@@ -980,7 +998,7 @@ async function sendMessage() {
   if (!text && !state.files.length) return
   state.sending = true
   let destination = state.active
-  const options = { model: state.newModel, agent: state.newAgent }
+  const options = { model: $("model").value, agent: state.newAgent }
   const original = input.value
   const attachments = state.files.map((file) => ({ name: file.name, data: file.data }))
   input.value = ""
@@ -994,6 +1012,7 @@ async function sendMessage() {
       await runCommandId(slash)
     } else if (!destination) {
       // A new chat: its tab first (with the model and mode picked here), then the message.
+      if (!options.model) throw new Error("Choose a model for this chat")
       const made = await post("web/new", options)
       destination = made.key
       if (state.active === undefined) {
