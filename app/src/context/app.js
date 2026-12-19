@@ -47,9 +47,8 @@ export function toggleThinking() {
 }
 
 /**
- * How much of a reply's work the chat shows (opencode 2.3's session verbosity): "low" folds each run of tool calls
- * and thoughts into one activity row (click to open it), "medium" shows every step on its own line, "high" also opens
- * every thought.
+ * Low groups completed tools. Medium lists each step. High also opens details.
+ * Thinking rows remain individually accessible unless explicitly hidden.
  */
 export const [transcriptDetail, setTranscriptDetail] = createSignal(["low", "medium", "high"].includes(config.transcriptDetail) ? config.transcriptDetail : "low")
 export function cycleTranscriptDetail() {

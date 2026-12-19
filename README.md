@@ -143,8 +143,13 @@ direct child threads when available. Reopen the dialog to refresh the snapshot. 
 manual memory edits send no prompt. Model inference and content sent with a future turn still consume tokens.
 
 - `/models` keeps Favorites and Recent above the providers. OpenAI and Codex come first among providers,
-  then Anthropic and opencode. Local Ollama comes last. Older Claude releases, hidden Codex models and
-  deprecated catalog entries are filtered from selection. Saved history keeps its original identifiers.
+  then Anthropic and opencode. Local Ollama comes last. Only the newest available version of each
+  recognized series appears, including through gateways. Local Ollama installs, distinct variants
+  and saved conversation IDs are preserved.
+- Click the arrow beside a tool, progress update or thinking summary to open or close it. In Settings,
+  **Transcript detail** cycles between low (group successful tools), medium (list steps) and high
+  (open details). Use `/thinking` to hide or show thinking rows. When Codex supplies reasoning usage
+  without a summary, the row shows the reported count where it can be matched to the turn.
 - `/fast` shows the speed tiers offered by the active adapter. Faster tiers can change usage.
   `/fork` opens a separate copy of the whole Codex conversation when the adapter supports fork, close and load.
   Message-specific forks still require a harness that supports them in Agent Code.

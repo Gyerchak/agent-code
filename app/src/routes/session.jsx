@@ -1,5 +1,6 @@
 import { workCounts, subagentTitle, taskEntries as collectTasks } from "../context/tasklist"
 import { followupNotes } from "../context/followups"
+import { transcriptParts } from "../context/transcriptparts"
 export { TASK_KINDS, subagentTitle, titlecase } from "../context/tasklist"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { spawn } from "node:child_process"
@@ -675,17 +676,23 @@ const PART_WINDOW = 80
 
 function AssistantView(props                               ) {
   const allParts = createMemo(() =>
-    props.message.parts.filter((part) => {
-      if (part.type === "reasoning") return showThinking() && (part.text.trim() || !part.end)
+    transcriptParts(props.message).filter((part) => {
+      if (part.type === "reasoning") return showThinking() && (part.end === undefined || part.text?.replaceAll("[REDACTED]", "").trim())
       if (part.type === "text") return !!part.text.trim()
       return true
     }),
   )
   const [expanded, setExpanded] = createSignal(false)
-  const hiddenParts = createMemo(() => (expanded() ? 0 : Math.max(0, allParts().length - PART_WINDOW)))
-  const visibleParts = createMemo(() => (hiddenParts() ? allParts().slice(hiddenParts()) : allParts()))
-  // Low detail: each run of two or more steps (tool calls and thoughts) becomes one activity row. The parts keep
-  // their own components (so nothing is redrawn from scratch); a part inside a closed run just draws nothing.
+  // The optional usage row summarizes the whole turn, including older steps.
+  const pinned = () => allParts()[0]?.reasoningTokens ? 1 : 0
+  const hiddenParts = createMemo(() => (expanded() ? 0 : Math.max(0, allParts().length - pinned() - PART_WINDOW)))
+  const visibleParts = createMemo(() => {
+    const parts = allParts()
+    if (!hiddenParts()) return parts
+    const tail = parts.slice(-PART_WINDOW)
+    return pinned() ? [parts[0], ...tail] : tail
+  })
+  // Only fold adjacent tools. A provider's thinking summary always has its own disclosure.
   const [openRuns, setOpenRuns] = createSignal(new Set())
   const runs = createMemo(() => {
     const info = new Map()
@@ -696,8 +703,8 @@ function AssistantView(props                               ) {
       run = []
     }
     for (const part of visibleParts()) {
-      const step = (part.type === "tool" && part.status === "completed" && !part.result?.exitCode && !part.background && !isSubagentTool(part.name)) ||
-        (part.type === "reasoning" && part.end !== undefined)
+      const step = part.type === "tool" && part.status === "completed" && !part.result?.exitCode &&
+        !part.background && !part.input?.run_in_background && !isSubagentTool(part.name)
       if (step) run.push(part)
       else flush()
     }
@@ -768,7 +775,6 @@ function AssistantView(props                               ) {
 }
 
 const stepName = (part) => {
-  if (part.type === "reasoning") return "thought"
   const mcp = part.name.match(/^mcp__(.+?)__(.+)$/)
   if (mcp?.[1] === "acode" && mcp[2].startsWith("memory_")) return "Memory"
   return mcp ? mcp[2] : part.name
@@ -776,16 +782,19 @@ const stepName = (part) => {
 
 /** Only completed steps fold. Keep active work and errors visible. */
 function ActivityRow(props) {
+  const renderer = useRenderer()
   const summary = createMemo(() => {
     const counts = new Map()
     for (const part of props.parts) counts.set(stepName(part), (counts.get(stepName(part)) ?? 0) + 1)
     return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(" · ")
   })
   return (
-    <box paddingLeft={3} flexDirection="row" gap={1} onMouseUp={() => props.onToggle()}>
+    <box paddingLeft={3} flexDirection="row" gap={1} onMouseUp={(event) => {
+      if (event.button === 0 && !renderer.getSelection()?.getSelectedText()) props.onToggle()
+    }}>
       <text fg={theme.textMuted}>{props.open ? "▾" : "▸"}</text>
       <text fg={theme.textMuted} wrapMode="none" truncate>
-        {props.parts.length} steps · {summary()}
+        {props.parts.length} tools · {summary()}
       </text>
     </box>
   )
@@ -799,7 +808,7 @@ export function stepsAsCode(parts) {
     return text && text.length > 400 ? text.slice(0, 397) + "…" : text
   }
   for (const part of parts) {
-    if (part.type === "reasoning") {
+    if (part.type === "reasoning" && showThinking()) {
       const first = part.text.trim().split("\n")[0]
       if (first) lines.push(`// thinking: ${first.slice(0, 110)}`)
     } else if (part.type === "tool") {
@@ -880,6 +889,9 @@ function AssistantFooter(props                               ) {
 function PartView(props                                           ) {
   return (
     <Switch>
+      <Match when={props.part.type === "text" && props.part.progress && !props.part.plan}>
+        <ProgressView part={props.part} />
+      </Match>
       <Match when={props.part.type === "text"}>
         <TextPartView part={props.part            } />
       </Match>
@@ -890,6 +902,24 @@ function PartView(props                                           ) {
         <ToolView part={props.part       } />
       </Match>
     </Switch>
+  )
+}
+
+function ProgressView(props) {
+  const renderer = useRenderer()
+  const [toggle, setToggle] = createSignal()
+  const open = () => toggle() ?? transcriptDetail() !== "low"
+  return (
+    <box flexShrink={0}>
+      <box paddingLeft={3} onMouseUp={(event) => {
+        if (event.button === 0 && !renderer.getSelection()?.getSelectedText()) setToggle(!open())
+      }}>
+        <text fg={theme.textMuted} wrapMode="none" truncate>
+          {open() ? "▾ Progress" : "▸ Progress · " + reasoningTitle(props.part.text)}
+        </text>
+      </box>
+      <Show when={open()}><TextPartView part={props.part} /></Show>
+    </box>
   )
 }
 
@@ -921,59 +951,34 @@ function reasoningTitle(text        ) {
 }
 
 function ReasoningView(props                         ) {
+  const renderer = useRenderer()
   // Open by default at "high" detail (also for thoughts already on screen when it changes); a click decides after that.
   const [toggled, setToggled] = createSignal()
   const expanded = () => toggled() ?? transcriptDetail() === "high"
-  const setExpanded = (value) => setToggled(typeof value === "function" ? value(expanded()) : value)
   const done = () => props.part.end !== undefined
-  const content = createMemo(() => props.part.text.replace("[REDACTED]", "").trim())
+  const content = createMemo(() => (props.part.text ?? "").replaceAll("[REDACTED]", "").trim())
   const fg = () => (expanded() ? alpha(theme.warning, 0.6) : theme.warning)
   // No length when it isn't known: reopened conversations (and whole thinking blocks) get start = end, not "0ms".
   const elapsed = () => (props.part.end && props.part.start && props.part.end > props.part.start ? duration(props.part.end - props.part.start) : undefined)
-  const header = () => (
-        <Show
-      when={done()}
-      fallback={
-        <box flexDirection="row" gap={1} overflow="hidden">
-          <Spinner color={fg()}>{content() ? "Thinking: " + reasoningTitle(content()) : "Thinking"}</Spinner>
-          <Elapsed start={props.part.start} />
-        </box>
-      }
-    >
-      <text fg={fg()} wrapMode="none" truncate>
-        <span>{expanded() ? "- " : "+ "}</span>
-        <span>Thought</span>
-        <Show when={props.part.start || props.part.end}>
-          <span style={{ fg: theme.textMuted }}> {messageTime(props.part.start || props.part.end)}</span>
-        </Show>
-        <Show when={!expanded() && content()}>
-          <span>: {reasoningTitle(content())}</span>
-        </Show>
-        <Show when={elapsed()}>
-          <span>
-            {!expanded() && content() ? " · " : ": "}
-            {elapsed()}
-          </span>
-        </Show>
-      </text>
-    </Show>
-  )
   return (
     <box paddingLeft={3} paddingRight={1} flexDirection="column" flexShrink={0} overflow="hidden">
-      <Show
-        when={expanded()}
-        fallback={<box onMouseUp={() => setExpanded(true)}>{header()}</box>}
-      >
-        <box
-          border={["left"]}
-          customBorderChars={SplitBorder.customBorderChars}
-          borderColor={theme.backgroundElement}
-          paddingLeft={1}
-          onMouseUp={() => setExpanded(false)}
-        >
-          {header()}
-        </box>
-      </Show>
+      <box flexDirection="row" gap={1} onMouseUp={(event) => {
+        if (event.button === 0 && content() && !renderer.getSelection()?.getSelectedText()) setToggled(!expanded())
+      }}>
+        <Show when={content()}><text fg={fg()} flexShrink={0}>{expanded() ? "▾" : "▸"}</text></Show>
+        <Show when={!done()}><Spinner color={fg()} /></Show>
+        <text fg={fg()} wrapMode="none" truncate flexShrink={1}>
+          <span>{props.part.reasoningTokens ? `Thinking · ${props.part.reasoningTokens.toLocaleString()} tokens` : done() ? "Thought" : "Thinking"}</span>
+          <Show when={done() && (props.part.start || props.part.end)}>
+            <span style={{ fg: theme.textMuted }}> {messageTime(props.part.start || props.part.end)}</span>
+          </Show>
+          <Show when={!expanded() && content() && !props.part.reasoningTokens}>
+            <span> · {reasoningTitle(content())}</span>
+          </Show>
+        </text>
+        <Show when={!done()}><Elapsed start={props.part.start} /></Show>
+        <Show when={elapsed()}><text fg={theme.textMuted} flexShrink={0}>{elapsed()}</text></Show>
+      </box>
       <Show when={expanded() && content()}>
         <box marginTop={1}>
           <box border={["left"]} customBorderChars={SplitBorder.customBorderChars} borderColor={theme.backgroundElement} paddingLeft={1}>

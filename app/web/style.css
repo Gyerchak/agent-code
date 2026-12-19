@@ -91,11 +91,10 @@ button { cursor: pointer; }
 
 .thought { border-left: 2px solid #3a3a3a; padding-left: 12px; color: var(--muted); font-size: 14px; }
 .thought summary { cursor: pointer; list-style: none; color: #a0a0a0; }
-.thought summary::before { content: "◇ "; color: var(--warning); }
-.thought pre { white-space: pre-wrap; font-family: var(--sans); margin: 6px 0 0; }
+.thought pre { white-space: pre-wrap; font-family: var(--sans); margin: 6px 0 0; max-height: 45dvh; overflow: auto; }
 .tool { font-family: var(--mono); font-size: 12.5px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
 .tool summary { cursor: pointer; padding: 6px 10px; list-style: none; display: flex; gap: 8px; align-items: center; overflow: hidden; }
-.tool summary .name { color: var(--secondary); flex: none; }
+.tool summary .name { color: var(--secondary); flex: none; max-width: 55%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .tool summary .what { color: #bbb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool summary .state { margin-left: auto; color: var(--muted); flex: none; }
 .tool summary:has(.progress) { flex-wrap: wrap; }
@@ -103,7 +102,12 @@ button { cursor: pointer; }
 .tool[open] .progress { display: none; }
 .tool.error summary .state { color: var(--error); }
 .tool pre { margin: 0; padding: 8px 10px; border-top: 1px solid var(--border); max-height: 360px; overflow: auto; white-space: pre-wrap; color: #cfcfcf; }
-.steps { color: var(--muted); font-size: 12px; font-family: var(--mono); cursor: pointer; user-select: none; }
+.steps > summary { color: var(--muted); font-size: 12px; font-family: var(--mono); cursor: pointer; user-select: none; list-style: none; }
+.steps > .tool { margin-top: 6px; }
+:is(.steps, .thought, .tool) > summary::-webkit-details-marker { display: none; }
+:is(.steps, .thought, .tool) > summary::before { content: "▸"; display: inline-block; margin-right: .4em; color: var(--muted); }
+:is(.steps, .thought, .tool)[open] > summary::before { content: "▾"; color: var(--primary); }
+:is(.steps, .thought, .tool) > summary:hover { color: var(--primary); }
 
 /* markdown */
 .md { word-wrap: break-word; }

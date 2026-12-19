@@ -1,4 +1,5 @@
 import { breakEnd, nextWeekly, weeklyLabel } from "./weekly"
+import { currentClaudeModels } from "./modelpicker"
 import { pathToFileURL } from "node:url"
 import { acpTools } from "./acptools"
 import { linkConversation, memoryEnabled, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
@@ -46,6 +47,7 @@ import { isSubagentTool } from "./tasklist"
 import { followupMode, steerText, supportsSteering } from "./followups"
 export { isSubagentTool } from "./tasklist"
 import { codexDollars } from "./codexcost"
+import { reasoningActivity, reasoningForTurn } from "./transcriptparts"
 import { cumulativeSpend, providerKey } from "./cumulative"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
@@ -2071,7 +2073,7 @@ const poolLabel = (value) => (splitModel(value) ? `${splitModel(value).model} ($
 
 /** Every model the pool may draw from: Claude aliases (and any Claude version the user selected), provider models. */
 export function orchestratorCandidates(main, rule = orchestrator()) {
-  const claude = claudeModels
+  const claude = currentClaudeModels(claudeModels)
     .filter((model) => model.value !== "default" && (CLAUDE_ALIASES.includes(model.value) || rule.selected.includes(model.value)))
     .map((model) => ({ value: model.value, provider: "anthropic" }))
   const external = providers.list.flatMap((provider) =>
@@ -3676,10 +3678,19 @@ export function createSession(seed             ) {
   }
 
   /** A new part starts: the reasoning or text before it is complete. */
-  function settleLastPart(turn                  ) {
+  function settleLastPart(turn, beforeTool = false) {
     const last = turn.parts.at(-1)
     if (last?.type === "reasoning" && last.end === undefined) last.end = replaying ? 0 : Date.now()
     if (last?.type === "text") last.done = true
+    // ACP v1 omits the Codex commentary phase. Only fold text once a
+    // subsequent tool in this same response identifies it as progress.
+    if (beforeTool && oc?.harness === "codex") {
+      for (let i = turn.parts.length - 1; i >= 0; i--) {
+        const part = turn.parts[i]
+        if (part.type === "tool" || part.plan) break
+        if (part.type === "text") part.progress = true
+      }
+    }
   }
 
   /** The harness's own plan mode went on or off: the tab follows (other modes, like accepting edits, stay). */
@@ -3734,7 +3745,7 @@ export function createSession(seed             ) {
     if (!findToolPart(key)) {
       if (!replaying) thinkingEnds()
       updateTurn((turn) => {
-        settleLastPart(turn)
+        settleLastPart(turn, true)
         const historic = replaying && oc.harness === "codex"
         turn.parts.push({ type: "tool", name: "Agent", id: key, input: {}, raw: "", start: replaying ? 0 : Date.now(),
           status: historic ? "completed" : "running", background: !historic, workerUnknown: historic })
@@ -3854,7 +3865,7 @@ export function createSession(seed             ) {
         const fresh = !part
         if (fresh) {
           endWorkerThinking(key)
-          settleLastPart(turn)
+          settleLastPart(turn, true)
           const name = acpToolName(update.name ?? update.title, update.kind)
           part = { type: "tool", name, id: toolId, raw: "", input: {}, status: "running", start: replaying ? 0 : Date.now() }
           turn.parts.push(part)
@@ -3926,7 +3937,7 @@ export function createSession(seed             ) {
           if (!replaying) thinkingEnds()
           const name = acpToolName(update.name ?? update.title, update.kind)
           updateTurn((turn) => {
-            settleLastPart(turn)
+            settleLastPart(turn, true)
             turn.parts.push({ type: "tool", id, name, raw: "", input: {}, status: "pending", start: replaying ? 0 : Date.now() })
           })
         }
@@ -6435,14 +6446,43 @@ export function createSession(seed             ) {
     nextCostRead = Date.now() + 1000
     try {
       const { engine, model } = store
-      const sample = await cumulativeSpend(id, store.cwd, engine, model, harnessSession, [...spend.keys()])
-      if (sample && !disposed && gen === generation && store.sessionID === id && store.engine === engine && store.model === model)
+      const activity = new Map()
+      const sample = await cumulativeSpend(id, store.cwd, engine, model, harnessSession, [...spend.keys()], (state, worker) => {
+        const key = worker && codexChildKey(worker)
+        if (!key || (store.children[key]?.length && !indexedViews.has(key))) activity.set(key, state)
+      })
+      if (sample && !disposed && gen === generation && store.sessionID === id && store.engine === engine && store.model === model) {
         setStore("ledger", reconcile(sample, { key: null }))
+        if (engine === "codex" && !replaying)
+          for (const [worker, state] of activity) updateReasoningActivity(state, worker)
+      }
     } catch (error) {
       log("Session usage", errorMessage(error))
     } finally {
       readingCost = false
     }
+  }
+  const activityStamps = new WeakMap()
+  function updateReasoningActivity(state, worker) {
+    const messages = worker ? store.children[worker] : store.messages
+    if (!messages?.length || (worker && indexedViews.has(worker))) return
+    const stamp = [generation, state.ino, state.offset, messages.length, messages.at(-1)?.parts?.length].join("/")
+    if (stamp === activityStamps.get(messages)) return
+    activityStamps.set(messages, stamp)
+    const path = worker ? ["children", worker] : ["messages"]
+    let changed = false
+    batch(() => {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const turn = messages[i]
+        if (turn.type !== "assistant" || turn.fromChain) continue
+        const counts = reasoningForTurn(state, turn)
+        const previous = turn.reasoningActivity
+        if (!counts?.reasoning || (previous?.reasoningTokens === counts.reasoning && previous.output === counts.output)) continue
+        setStore(...path, i, "reasoningActivity", reasoningActivity(turn.id, counts))
+        changed = true
+      }
+      if (changed) setStore("activityRevision", value => (value ?? 0) + 1)
+    })
   }
   const sessionSpendPoll = setInterval(() => {
     if (!store.ready || readingCost || disposed) return

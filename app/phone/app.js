@@ -15,6 +15,7 @@ const state = { token: "", tabs: [], current: localStorage.getItem("acode.tab") 
 const prefs = {
   showFiles: localStorage.getItem("acode.showFiles") !== "0",
   showTools: localStorage.getItem("acode.showTools") !== "0",
+  showThinking: (localStorage.getItem("acode.showThinking") ?? localStorage.getItem("acode.showTools")) !== "0",
 }
 
 // The pairing token comes in the link's #t=…, is kept on the phone and removed from the address bar.
@@ -72,6 +73,65 @@ function renderTabs() {
   }
 }
 
+// A phone refresh replaces the transcript. Keep each explicitly changed
+// disclosure attached to the same part, including while its output grows.
+const openParts = new Map()
+$("chat").addEventListener("toggle", (event) => {
+  const { dataset, open } = event.target
+  if (!dataset.part) return
+  if (open === (dataset.expanded === "true")) openParts.delete(dataset.part)
+  else openParts.set(dataset.part, open)
+}, true)
+
+function disclosure(key, classes, title, body, expanded = false) {
+  const open = openParts.get(key) ?? expanded
+  return `<details class="tool ${classes}" data-part="${escape(key)}" data-expanded="${expanded}"${open ? " open" : ""}><summary>${escape(title)}</summary>${body}</details>`
+}
+
+function renderParts(message, level = "low") {
+  const rows = []
+  let run = []
+  function flush() {
+    if (!run.length) return
+    const tools = run.map((item) => item.row).join("")
+    const title = `${run.length} steps · ${[...new Set(run.map((item) => item.name))].join(" · ")}`
+    rows.push(run.length === 1 ? tools : disclosure("steps:" + run[0].key, "steps", title, tools))
+    rows.push(...run.map((item) => item.file))
+    run = []
+  }
+  for (const [index, part] of message.parts.entries()) {
+    if (part.type === "text" && !part.text.trim()) continue
+    const group = level === "low" && part.type === "tool" && part.status === "completed" && !part.worker && !part.exit
+    if (!group) flush()
+    const key = JSON.stringify([state.current, message.id, level, part.type, part.id ?? index])
+    if (part.type === "text") rows.push(part.progress === true
+      ? disclosure(key, "update", "Progress", markdown(part.text), level !== "low") : markdown(part.text))
+    else if (part.type === "reasoning") {
+      if (!prefs.showThinking) continue
+      const label = part.done ? "Thought" + (part.ms ? " · " + Math.ceil(part.ms / 1000) + "s" : "") : "Thinking…"
+      const title = part.reasoningTokens ? label + " · " + Number(part.reasoningTokens).toLocaleString() + " tokens" : label
+      const classes = part.done ? "thought" : "thought running"
+      rows.push(part.text.trim()
+        ? disclosure(key, classes, title, `<pre>${escape(part.text)}</pre>`, level === "high")
+        : `<div class="tool ${classes}">${title}${part.done ? " · No summary provided" : ""}</div>`)
+    } else if (!prefs.showTools) rows.push(fileLink(part.file))
+    else {
+      const live = part.status === "running" || part.status === "pending"
+      const failed = part.status === "error" || !!part.exit
+      const exit = Number.isInteger(part.exit) ? " · exit " + part.exit : ""
+      const preview = level === "high" && live && (part.progress || (part.name === "Bash" && part.output?.trim().split("\n").at(-1)))
+      const title = `${live ? "…" : failed ? "✗" : "✓"} ${part.name}${exit} ${preview || part.title || ""}`
+      const output = [part.title, part.progress, part.truncated ? "… output shortened" : "", part.output].filter(Boolean).join("\n")
+      const row = disclosure(key, live ? "running" : failed ? "error" : "", title, `<pre>${escape(output || (live ? "Waiting for output…" : "No output"))}</pre>`)
+      const file = /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(part.name) ? fileLink(part.file) : ""
+      if (group) run.push({ key, row, file, name: part.name })
+      else rows.push(row, file)
+    }
+  }
+  flush()
+  return rows.join("")
+}
+
 function renderChat() {
   const chat = $("chat")
   const detail = state.detail
@@ -85,16 +145,7 @@ function renderChat() {
       if (message.type === "user")
         return `<div class="msg user">${escape(message.text)}${(message.attachments ?? []).map((item) => fileLink(item.path, item.name)).join("")}</div>`
       if (message.type === "assistant") {
-        const parts = message.parts
-          .map((part) => {
-            if (part.type === "text") return markdown(part.text)
-            if (!prefs.showTools) return part.file ? fileLink(part.file) : ""
-            if (part.type === "reasoning") return `<div class="tool ${part.done ? "" : "running"}">${part.done ? "Thought" : "Thinking…"} · ${escape(part.text)}</div>`
-            const exit = Number.isInteger(part.exit) ? " · exit " + part.exit : ""
-            const preview = part.progress || (part.status === "error" ? part.output : part.status === "running" && part.name === "Bash" ? part.output?.trim().split("\n").at(-1) : "")
-            return `<div class="tool ${part.status}">${escape(part.name)} ${escape(part.title)}${exit}${preview ? `<br>${escape(preview)}` : ""}</div>${part.file && /^(Write|Edit|MultiEdit|NotebookEdit)$/.test(part.name) ? fileLink(part.file) : ""}`
-          })
-          .join("")
+        const parts = renderParts(message, detail.transcriptDetail)
         return `<div class="msg assistant">${parts}${message.error ? `<div class="notice error">${escape(message.error)}</div>` : ""}${message.done ? `<div class="meta">${escape(message.model ?? "")}</div>` : ""}</div>`
       }
       return message.text ? `<div class="msg notice ${message.variant === "error" ? "error" : ""}">${escape(message.text)}</div>` : ""
@@ -238,6 +289,7 @@ $("new").onclick = () => {
 $("settings-button").onclick = () => {
   $("show-files").checked = prefs.showFiles
   $("show-tools").checked = prefs.showTools
+  $("show-thinking").checked = prefs.showThinking
   $("settings").showModal()
   if ("Notification" in window && Notification.permission === "default") void Notification.requestPermission()
 }
@@ -249,6 +301,11 @@ $("show-files").onchange = (event) => {
 $("show-tools").onchange = (event) => {
   prefs.showTools = event.target.checked
   localStorage.setItem("acode.showTools", prefs.showTools ? "1" : "0")
+  renderChat()
+}
+$("show-thinking").onchange = (event) => {
+  prefs.showThinking = event.target.checked
+  localStorage.setItem("acode.showThinking", prefs.showThinking ? "1" : "0")
   renderChat()
 }
 $("close-settings").onclick = () => $("settings").close()

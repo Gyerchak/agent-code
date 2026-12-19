@@ -10,7 +10,7 @@ export const modelOrder = (a, b) => rank(a.value.includes("/") ? a.value : "anth
 
 const families = ["opus", "fable", "sonnet", "haiku"]
 const family = (model) => (model.resolvedModel ?? model.value).match(/opus|fable|sonnet|haiku/i)?.[0]?.toLowerCase()
-const versionOf = (model) => (model.resolvedModel ?? model.value).match(/-(\d+)(?:-(\d{1,2}))?(?=$|\[|-\d{8})/)
+const versionOf = (model) => (model.resolvedModel ?? model.value).match(/-(\d{1,2})(?:[.-](\d{1,2}))?(?=$|\[|-\d{8}|-(?:opus|fable|sonnet|haiku))/)
 const versionNumber = (model) => {
   const match = versionOf(model)
   return match ? Number(match[1]) + Number(match[2] ?? 0) / 100 : 0
@@ -37,26 +37,66 @@ export function currentClaudeModels(list) {
     })
 }
 
-// Compare the numeric version, keeping distinct model families and variants.
-// For example, 6.10 and 6.2 in one family have no bearing on another family.
-export function currentCodexModels(models) {
-  const winners = new Map()
-  const keep = new Set()
-  for (const model of models) {
-    const match = /^gpt-(\d+)(?:\.(\d+))?(-[a-z][\w-]*)?$/i.exec(model.id)
-    if (!match) {
-      keep.add(model)
-      continue
-    }
-    const family = match[3]?.toLowerCase() ?? ""
-    const major = Number(match[1])
-    const minor = Number(match[2] ?? 0)
-    const best = winners.get(family)
-    if (!best || major > best.major || (major === best.major && minor > best.minor))
-      winners.set(family, { model, major, minor })
+// Compare the actual model, including when a gateway prefixes its own provider.
+// Only known version schemes participate. A custom id, local install or size
+// tag can carry digits without being an upgrade of anything else.
+const versioned = new Set([
+  "gpt-", "o", "claude-opus-", "claude-sonnet-", "claude-haiku-", "claude-fable-",
+  "deepseek-v", "gemini-", "glm-", "grok-", "kimi-k", "minimax-m", "mimo-v", "qwen",
+  "muse-ember-", "muse-spark-", "muse-wonder-", "mistral-large-", "flint-v", "hy",
+  "jev-", "longcat-", "nemotron-", "step-", "subq-savant-", "amazon-ergo-",
+])
+function release(provider, model) {
+  const parts = model.id.toLowerCase().split("/")
+  if (/^ollama(?:-local)?$/.test(provider) || parts.some((p) => /^ollama(?:-local)?$/.test(p))) return
+  let id = parts.at(-1)
+  // DeepSeek's model value is a JSON tuple and its rolling alias has no version.
+  if (provider === "dsh") id = model.label?.split("·").at(-1).trim().toLowerCase() ?? id
+  const snapshot = id.match(/-(\d{4}-\d\d-\d\d|\d{8})$/)?.[1]
+  if (snapshot) id = id.slice(0, -snapshot.length - 1)
+  id = id.replace(/^claude-(\d+(?:[.-]\d+)?)-(opus|sonnet|haiku|fable)\b/, "claude-$2-$1")
+    .replace(/^(claude-(?:opus|sonnet|haiku|fable)-\d+)-(\d+)\b/, "$1.$2")
+  const m = /^([a-z-]+)(\d+)(?:\.(\d+))?(-[a-z][\w-]*)?$/.exec(id)
+  if (!m || !versioned.has(m[1])) return
+  return {
+    family: m[1] + (m[4] ?? ""),
+    major: Number(m[2]), minor: Number(m[3] ?? 0),
+    date: snapshot ? Number(snapshot.replaceAll("-", "")) : Infinity,
   }
-  for (const { model } of winners.values()) keep.add(model)
-  return models.filter((model) => keep.has(model))
+}
+
+function newer(a, b) {
+  return !b || (a.major - b.major || a.minor - b.minor || a.date - b.date) > 0
+}
+
+// Keep every route to the latest version. A cached list from an inaccessible
+// API must never displace a usable native model. Do not edit the raw catalogs
+// used to resume a conversation or price a historical turn.
+export function currentProviderModels(providers, hosted = true) {
+  const newest = new Map()
+  const rows = providers.map((provider) => {
+    const own = new Map()
+    const available = provider.harness || (hosted && !["access denied", "key rejected", "list unavailable"].includes(provider.status))
+    const releases = provider.models.map((model) => {
+      const version = release(provider.id, model)
+      if (version) {
+        const key = version.family
+        if (newer(version, own.get(key))) own.set(key, version)
+        if (available && newer(version, newest.get(key))) newest.set(key, version)
+      }
+      return version
+    })
+    return { provider, releases, own }
+  })
+  return rows.map(({ provider, releases, own }) => ({
+    ...provider,
+    models: provider.models.filter((model, i) => {
+      const v = releases[i]
+      if (!v) return true
+      const global = newest.get(v.family)
+      return !newer(own.get(v.family), v) && (!global || !newer(global, v))
+    }),
+  }))
 }
 
 // A dated snapshot adds no useful choice when its rolling alias is available.

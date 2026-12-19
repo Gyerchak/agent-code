@@ -3,7 +3,7 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, For, Match, Show, Switch,          } from "solid-js"
 import { createTwoFilesPatch } from "diff"
 import path from "node:path"
-import { dockedSidebarWidth } from "../context/app"
+import { dockedSidebarWidth, transcriptDetail } from "../context/app"
 import { isTodoTool, stripAnsi,               } from "../context/session"
 import { active, relative, store } from "../context/tabs"
 import { indexedChildren } from "../context/codexusage"
@@ -61,7 +61,7 @@ export function filetype(file         ) {
 }
 
 // ---------------------------------------------------------------------------
-// Primitives (opencode InlineTool / BlockTool)
+// Primitives (opencode inline tools and expandable details)
 // ---------------------------------------------------------------------------
 
 function InlineTool(props
@@ -76,7 +76,8 @@ function InlineTool(props
  ) {
   const renderer = useRenderer()
   const [hover, setHover] = createSignal(false)
-  const [errorExpanded, setErrorExpanded] = createSignal(false)
+  const [toggle, setToggle] = createSignal()
+  const expanded = () => toggle() ?? transcriptDetail() === "high"
   const permission = usePermission(() => props.part)
   const error = createMemo(() => (props.part.status === "error" ? props.part.error : undefined))
   const denied = createMemo(
@@ -85,30 +86,32 @@ function InlineTool(props
       !!error()?.match(/rejected|doesn't want to proceed|denied|Interrupted|dismissed/i),
   )
   const failed = createMemo(() => !!error() && !denied())
+  const details = () => failed() || (!props.onClick && !denied() && !!props.part.output)
   const fg = createMemo(() => {
     if (permission()) return theme.warning
     if (failed()) return theme.error
-    if (hover() && (props.onClick || failed())) return theme.text
+    if (hover() && (props.onClick || details())) return theme.text
     return theme.textMuted
   })
   const complete = () => props.complete && props.part.status !== "pending"
   return (
     <box
       paddingLeft={3}
-      onMouseOver={() => (props.onClick || failed()) && setHover(true)}
+      onMouseOver={() => (props.onClick || details()) && setHover(true)}
       onMouseOut={() => setHover(false)}
-      onMouseUp={() => {
-        if (renderer.getSelection()?.getSelectedText()) return
-        if (failed()) return setErrorExpanded((value) => !value)
+      onMouseUp={(event) => {
+        if (event.button !== 0 || renderer.getSelection()?.getSelectedText()) return
+        if (details()) return setToggle(!expanded())
         props.onClick?.()
       }}
     >
       <Switch>
         <Match when={props.spinner || props.part.status === "running" && props.complete}>
           <box flexDirection="row" gap={1}>
+            <Show when={details()}><text fg={fg()}>{expanded() ? "▾" : "▸"}</text></Show>
             <Spinner color={fg()} />
             <box flexDirection="row" flexWrap="wrap" columnGap={1} flexGrow={1}>
-              <text fg={fg()}>{props.children}</text>
+              <text fg={fg()} wrapMode="none" truncate>{props.children}</text>
               {props.status}
               <Elapsed start={props.part.start} />
             </box>
@@ -122,10 +125,10 @@ function InlineTool(props
               fg={failed() ? theme.error : fg()}
               attributes={denied() ? TextAttributes.STRIKETHROUGH : undefined}
             >
-              {props.icon}
+              {failed() ? "✗" : details() ? expanded() ? "▾" : "▸" : props.icon}
             </text>
             <box flexDirection="row" flexWrap="wrap" columnGap={1} flexGrow={1}>
-              <text fg={fg()} attributes={denied() ? TextAttributes.STRIKETHROUGH : undefined}>
+              <text fg={fg()} wrapMode="none" truncate attributes={denied() ? TextAttributes.STRIKETHROUGH : undefined}>
                 {props.children}
               </text>
               {props.status}
@@ -136,9 +139,11 @@ function InlineTool(props
           <Spinner color={fg()}>{props.pending}</Spinner>
         </Match>
       </Switch>
-      <Show when={failed() && errorExpanded()}>
+      <Show when={details() && expanded()}>
         <box paddingLeft={INLINE_TOOL_ICON_WIDTH}>
-          <text fg={theme.error}>{error()}</text>
+          <Show when={failed()} fallback={<ToolOutput part={props.part} />}>
+            <text fg={theme.error}>{error()}</text>
+          </Show>
         </box>
       </Show>
     </box>
@@ -154,62 +159,44 @@ function StatusBadge(props                                        ) {
   )
 }
 
-function BlockTool(props
-
-
-
-
-
-
-
- ) {
+/** One compact status row for tools with a larger body. Only mount that body on demand. */
+function ToolDisclosure(props) {
   const renderer = useRenderer()
+  const [toggle, setToggle] = createSignal()
   const [hover, setHover] = createSignal(false)
-  const permission = createMemo(() => (props.part ? store.permissions[0]?.id === props.part.id : false))
-  const error = createMemo(() => props.error ?? (props.part?.status === "error" ? props.part.error : undefined))
-  const headerColor = () => (permission() ? theme.warning : theme.textMuted)
+  const permission = usePermission(() => props.part)
+  const running = () => ["running", "pending"].includes(props.part.status)
+  const failed = () => props.part.status === "error" || !!props.part.result?.exitCode
+  const canOpen = () => !!props.part.error || props.hasDetails !== false
+  const open = () => canOpen() && (toggle() ?? transcriptDetail() === "high")
+  const color = () => failed() ? theme.error : permission() ? theme.warning : hover() && canOpen() ? theme.text : theme.textMuted
+  const label = () => String(props.label || props.part.name).replace(/\s+/g, " ").trim()
   return (
-    <box
-      border={["left"]}
-      flexShrink={0}
-      paddingTop={1}
-      paddingBottom={1}
-      paddingLeft={2}
-      gap={1}
-      backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-      customBorderChars={SplitBorder.customBorderChars}
-      borderColor={theme.background}
-      onMouseOver={() => props.onClick && setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={() => {
-        if (renderer.getSelection()?.getSelectedText()) return
-        props.onClick?.()
-      }}
-    >
-      <Show
-        when={props.path}
-        fallback={
-          <Show when={props.title}>
-            <Show when={props.spinner} fallback={<text fg={headerColor()}>{props.title}</text>}>
-              <Spinner color={headerColor()}>{props.title .replace(/^# /, "")}</Spinner>
-            </Show>
-          </Show>
-        }
+    <box flexShrink={0}>
+      <box
+        paddingLeft={3}
+        flexDirection="row"
+        gap={1}
+        onMouseOver={() => setHover(true)}
+        onMouseOut={() => setHover(false)}
+        onMouseUp={(event) => {
+          if (event.button !== 0 || !canOpen() || renderer.getSelection()?.getSelectedText()) return
+          setToggle(!open())
+        }}
       >
-        {(item                                        ) => (
-          <box flexDirection="row" gap={1} minWidth={0}>
-            <Show when={props.spinner} fallback={<text flexShrink={0} fg={headerColor()}>{item().label}</text>}>
-              <Spinner color={headerColor()}>{item().label.replace(/^# /, "")}</Spinner>
-            </Show>
-            <text fg={headerColor()} wrapMode="none" truncate>
-              {item().value}
-            </text>
-          </box>
-        )}
-      </Show>
-      {props.children}
-      <Show when={error()}>
-        <text fg={theme.error}>{error()}</text>
+        <text fg={color()} flexShrink={0}>{canOpen() ? open() ? "▾" : "▸" : "·"}</text>
+        <Show when={running()}><Spinner color={color()} /></Show>
+        <Show when={failed()}><text fg={theme.error} flexShrink={0}>{props.part.result?.exitCode ? "exit " + props.part.result.exitCode : "✗"}</text></Show>
+        <text fg={color()} wrapMode="none" truncate flexShrink={1}>{label()}</text>
+        <Show when={running()}><Elapsed start={props.part.start} /></Show>
+        <Show when={props.part.background || props.part.input?.run_in_background}><StatusBadge>Background</StatusBadge></Show>
+      </box>
+      <Show when={open()}>
+        <box border={["left"]} customBorderChars={SplitBorder.customBorderChars} borderColor={theme.background}
+          paddingLeft={2} paddingTop={1} paddingBottom={1} gap={1} backgroundColor={theme.backgroundPanel} flexShrink={0}>
+          {props.children}
+          <Show when={props.part.error}><text fg={theme.error}>{props.part.error}</text></Show>
+        </box>
       </Show>
     </box>
   )
@@ -339,83 +326,48 @@ function memorySummary(name, input) {
 
 /** Code Mode's step: the JavaScript Claude wrote (its tool calls inside), folded to one line until clicked. */
 function CodeStep(props) {
-  const [open, setOpen] = createSignal(false)
   const code = () => (typeof props.part.input?.code === "string" ? props.part.input.code : Object.values(props.part.input ?? {}).find((value) => typeof value === "string") ?? "")
   const lines = () => code().split("\n").length
   return (
-    <>
-      <InlineTool
-        icon={props.part.status === "error" ? "✗" : "</>"}
-        pending="Code"
-        complete={props.part.status === "completed"}
-        spinner={props.part.status === "running"}
-        part={props.part}
-        onClick={() => setOpen((value) => !value)}
-      >
-        {`Code · ${lines()} line${lines() === 1 ? "" : "s"} of JavaScript${open() ? "" : " (click to show)"}`}
-      </InlineTool>
-      <Show when={open()}>
-        <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
-          <code filetype="javascript" content={code()} syntaxStyle={syntax()} />
-          <Show when={props.part.output?.trim()}>
-            <text fg={theme.textMuted}>{props.part.output.trim().slice(0, 2000)}</text>
-          </Show>
-        </box>
-      </Show>
-    </>
+    <ToolDisclosure part={props.part} label={`Code · ${lines()} line${lines() === 1 ? "" : "s"} of JavaScript`}>
+      <code filetype="javascript" content={code()} syntaxStyle={syntax()} />
+      <ToolOutput part={props.part} />
+    </ToolDisclosure>
   )
 }
 
-function GenericTool(props                    ) {
-  const [expanded, setExpanded] = createSignal(false)
+function ToolOutput(props) {
   const output = createMemo(() => props.part.output?.trim() ?? "")
-  const live = () => ["pending", "running"].includes(props.part.status)
-  const entries = createMemo(() => Object.entries(props.part.input))
+  const tail = () => props.part.outputTruncated || props.part.status === "running"
   return (
-    <>
-      <InlineTool
-        icon={props.part.status === "error" ? "✗" : "⚙"}
-        pending={props.part.title || toolName(props.part.name)}
-        complete={props.part.status === "completed"}
-        spinner={props.part.status === "running"}
-        part={props.part}
-        onClick={entries().length || output() ? () => setExpanded((value) => !value) : undefined}
-      >
-        {props.part.title && props.part.title !== props.part.name ? props.part.title :
-          `${toolName(props.part.name)} ${memorySummary(props.part.name, props.part.input) ?? primitiveSummary(props.part.input)}`.trim()}
-      </InlineTool>
-      <Show when={live() && !expanded() && output()}>
-        <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
-          <text fg={theme.textMuted} wrapMode="none" truncate>{output().slice(-300).split("\n").at(-1)}</text>
-        </box>
+    <Show when={output() && output() !== props.part.error}>
+      <Show when={props.part.outputTruncated || (tail() && output().length > 5000)}>
+        <text fg={theme.textMuted}>… earlier output omitted</text>
       </Show>
-      <Show when={expanded()}>
-        <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
-          <For each={entries()}>
-            {([key, value]) => (
-              <box flexDirection="row">
-                <text flexShrink={0} fg={theme.textMuted}>
-                  {key}:{" "}
-                </text>
-                <text flexGrow={1} wrapMode="word" fg={theme.text}>
-                  {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
-                </text>
-              </box>
-            )}
-          </For>
-          <Show when={output()}>
-            <box flexDirection="row">
-              <text flexShrink={0} fg={theme.textMuted}>
-                output:{" "}
-              </text>
-              <text flexGrow={1} fg={theme.text} wrapMode="word">
-                {live() || props.part.outputTruncated ? output().slice(-5000) : output().slice(0, 5000)}
-              </text>
-            </box>
-          </Show>
-        </box>
-      </Show>
-    </>
+      <text fg={theme.text} wrapMode="word">{tail() ? output().slice(-5000) : output().slice(0, 5000)}</text>
+      <Show when={!tail() && output().length > 5000}><text fg={theme.textMuted}>… output truncated</text></Show>
+    </Show>
+  )
+}
+
+function GenericTool(props) {
+  const entries = createMemo(() => Object.entries(props.part.input ?? {}))
+  const summary = () => props.part.title && props.part.title !== props.part.name ? props.part.title :
+    `${toolName(props.part.name)} ${memorySummary(props.part.name, props.part.input) ?? primitiveSummary(props.part.input)}`
+  return (
+    <ToolDisclosure part={props.part} label={summary()} hasDetails={!!(entries().length || props.part.output)}>
+      <For each={entries()}>
+        {([key, value]) => (
+          <box flexDirection="row">
+            <text flexShrink={0} fg={theme.textMuted}>{key}:{" "}</text>
+            <text flexGrow={1} wrapMode="word" fg={theme.text}>
+              {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
+            </text>
+          </box>
+        )}
+      </For>
+      <ToolOutput part={props.part} />
+    </ToolDisclosure>
   )
 }
 
@@ -439,10 +391,9 @@ export function ShellDisplay(props
 
 
  ) {
+  const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
   const [expanded, setExpanded] = createSignal(false)
-  const permission = createMemo(() => (props.part ? store.permissions[0]?.id === props.part.id : false))
-  const color = createMemo(() => (permission() ? theme.warning : theme.text))
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => (props.command ? `${props.running ? "" : "$ "}${props.command}` : ""))
   const maxChars = createMemo(() => 10 * Math.max(20, dimensions().width - dockedSidebarWidth(dimensions().width) - 12))
@@ -454,11 +405,16 @@ export function ShellDisplay(props
   const shownOutput = createMemo(() => (expanded() ? output() : collapsedOutput().text))
   const expandable = createMemo(() => collapsedOutput().overflow || input().split("\n").length > 2)
   return (
-    <BlockTool part={props.part} error={props.error} onClick={expandable() ? () => setExpanded((v) => !v) : undefined}>
+    <box border={["left"]} customBorderChars={SplitBorder.customBorderChars} borderColor={theme.background}
+      paddingLeft={2} paddingTop={1} paddingBottom={1} gap={1} flexShrink={0} backgroundColor={theme.backgroundPanel}
+      onMouseUp={(event) => {
+        if (event.button === 0 && expandable() && !renderer.getSelection()?.getSelectedText()) setExpanded((value) => !value)
+      }}
+    >
       <box gap={1}>
         <Show
           when={props.command}
-          fallback={props.running ? <Spinner color={color()}>Writing command…</Spinner> : <text fg={theme.textMuted}>Command</text>}
+          fallback={props.running ? <Spinner color={theme.text}>Writing command…</Spinner> : <text fg={theme.textMuted}>Command</text>}
         >
           <Show
             when={props.running}
@@ -469,16 +425,12 @@ export function ShellDisplay(props
             }
           >
             <box flexDirection="row" gap={1}>
-              <Spinner color={color()} />
-              <Elapsed start={props.part?.start} />
-              <text fg={color()} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2} flexGrow={1} minWidth={0}>
+              <Spinner color={theme.text} />
+              <text fg={theme.text} wrapMode={expanded() ? "word" : "char"} maxHeight={expanded() ? undefined : 2} flexGrow={1} minWidth={0}>
                 {input()}
               </text>
             </box>
           </Show>
-        </Show>
-        <Show when={props.part?.outputTruncated}>
-          <text fg={theme.textMuted}>… earlier output omitted</text>
         </Show>
         <Show when={shownOutput()}>
           <text fg={theme.textMuted}>{shownOutput()}</text>
@@ -486,14 +438,9 @@ export function ShellDisplay(props
         <Show when={!expanded() && collapsedOutput().overflow}>
           <text fg={theme.textMuted}>… click to expand</text>
         </Show>
-        <Show when={!props.running && Number.isInteger(props.part?.result?.exitCode)}>
-          <text fg={props.part.result.exitCode ? theme.warning : theme.textMuted}>exit {props.part.result.exitCode}</text>
-        </Show>
-        <Show when={props.background}>
-          <StatusBadge raised>Background</StatusBadge>
-        </Show>
       </box>
-    </BlockTool>
+      <Show when={props.error}><text fg={theme.error}>{props.error}</text></Show>
+    </box>
   )
 }
 
@@ -505,15 +452,15 @@ function Shell(props                    ) {
     }
     return props.part.output
   })
+  const command = () => str(props.part.input.command) || props.part.title
+  const label = () => props.part.input.description || (command() ? "$ " + command() : "Preparing command…")
   return (
-    <ShellDisplay
-      part={props.part}
-      command={str(props.part.input.command) || props.part.title}
-      running={props.part.status === "running" || props.part.status === "pending"}
-      output={props.part.status === "error" ? undefined : output()}
-      error={props.part.status === "error" ? props.part.error : undefined}
-      background={!!props.part.input.run_in_background || props.part.background}
-    />
+    <ToolDisclosure part={props.part} label={label()} hasDetails={!!(command() || output())}>
+      <Show when={command()}><text fg={theme.text}>$ {command()}</text></Show>
+      <Show when={props.part.outputTruncated}><text fg={theme.textMuted}>… earlier output omitted</text></Show>
+      <Show when={output() && !props.part.error}><text fg={theme.textMuted}>{stripAnsi(output().trim())}</text></Show>
+      <Show when={props.part.result?.exitCode === 0}><text fg={theme.textMuted}>exit 0</text></Show>
+    </ToolDisclosure>
   )
 }
 
@@ -549,7 +496,7 @@ function Write(props                    ) {
   return (
     <Switch>
       <Match when={props.part.status === "completed"}>
-        <BlockTool path={{ label: "# Wrote", value: relative(file()) }} part={props.part}>
+        <ToolDisclosure label={"Wrote " + relative(file())} part={props.part}>
           <line_number fg={theme.textMuted} minWidth={3} paddingRight={1}>
             <code
               conceal={false}
@@ -559,7 +506,7 @@ function Write(props                    ) {
               content={(str(props.part.input.content) ?? "").split("\n").slice(0, 400).join("\n")}
             />
           </line_number>
-        </BlockTool>
+        </ToolDisclosure>
       </Match>
       <Match when={true}>
         <InlineTool icon="←" pending="Preparing write…" complete={props.part.input.file_path} part={props.part}>
@@ -638,19 +585,16 @@ function Edit(props                    ) {
   return (
     <Switch>
       <Match when={patch() && props.part.status !== "pending"}>
-        <BlockTool path={{ label: "← Edit", value: relative(file()) }} part={props.part}>
+        <ToolDisclosure label={"Edit " + relative(file())} part={props.part}>
           <box paddingLeft={1}>
             <DiffView patch={patch()} file={file()} />
           </box>
-        </BlockTool>
+        </ToolDisclosure>
       </Match>
       <Match when={true}>
-        <BlockTool
-          path={file() ? { label: "← Edit", value: relative(file()) } : undefined}
-          title={file() ? undefined : "# Preparing edit…"}
-          part={props.part}
-          spinner={props.part.status === "pending"}
-        />
+        <ToolDisclosure label={file() ? "Edit " + relative(file()) : "Preparing edit…"} part={props.part} hasDetails={!!props.part.output}>
+          <ToolOutput part={props.part} />
+        </ToolDisclosure>
       </Match>
     </Switch>
   )
@@ -805,7 +749,7 @@ function TodoWrite(props                    ) {
         </InlineTool>
       }
     >
-      <BlockTool title="# Todos" part={props.part}>
+      <ToolDisclosure label="Todos" part={props.part}>
         <box>
           <For each={todos()}>
             {(todo     ) => (
@@ -819,7 +763,7 @@ function TodoWrite(props                    ) {
             )}
           </For>
         </box>
-      </BlockTool>
+      </ToolDisclosure>
     </Show>
   )
 }
@@ -830,7 +774,7 @@ function Question(props                    ) {
   return (
     <Switch>
       <Match when={answers()}>
-        <BlockTool title="# Questions" part={props.part}>
+        <ToolDisclosure label="Questions" part={props.part}>
           <box gap={1}>
             <For each={questions()}>
               {(q     ) => (
@@ -841,7 +785,7 @@ function Question(props                    ) {
               )}
             </For>
           </box>
-        </BlockTool>
+        </ToolDisclosure>
       </Match>
       <Match when={true}>
         <InlineTool icon="→" pending="Asking questions…" complete={questions().length} part={props.part}>
@@ -862,9 +806,9 @@ function Plan(props                    ) {
         </InlineTool>
       }
     >
-      <BlockTool title="# Plan" part={props.part}>
+      <ToolDisclosure label="Plan" part={props.part}>
         <markdown syntaxStyle={syntax()} content={str(props.part.input.plan) } fg={theme.markdownText} bg={theme.backgroundPanel} />
-      </BlockTool>
+      </ToolDisclosure>
     </Show>
   )
 }

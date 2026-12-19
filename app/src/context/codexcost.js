@@ -44,13 +44,23 @@ function threads(id, cwd) {
   } finally { db.close() }
 }
 
-// Only numeric usage and the model active at each request survive this read.
+// Only usage, timing, identifiers and model names survive this read.
 // Unlike the quota meter, API-key sessions need no rate_limits object.
 function parseUsage(bytes, rows) {
-  if (!bytes.includes('"token_count"') && !bytes.includes('"turn_context"') && !bytes.includes('"session_meta"')) return
+  const tool = bytes.includes('"function_call"') || bytes.includes('"custom_tool_call"')
+  if (!tool && !bytes.includes('"token_count"') && !bytes.includes('"turn_context"') && !bytes.includes('"session_meta"')
+    && !bytes.includes('"task_started"') && !bytes.includes('"token_usage_record"')) return
   let entry
   try { entry = JSON.parse(bytes.toString("utf8")) } catch { return }
   const p = entry?.payload
+  if (entry?.type === "event_msg" && p?.type === "task_started" && p.turn_id)
+    rows.push({ started: p.turn_id, time: Date.parse(entry.timestamp) })
+  if (entry?.type === "response_item" && (p?.type === "function_call" || p?.type === "custom_tool_call"))
+    rows.push({ calls: [p.call_id, p.id].filter(id => typeof id === "string" && id.length) })
+  if (entry?.type === "token_usage_record" && p?.thread_id && p.turn_id) {
+    const usage = p.turn_token_usage
+    rows.push({ thread: p.thread_id, turn: p.turn_id, reasoning: usage?.reasoning_output_tokens, output: usage?.output_tokens })
+  }
   if (entry?.type === "session_meta") rows.push({ id: p?.id, start: Date.parse(p?.timestamp) })
   if (entry?.type === "turn_context" && typeof p?.model === "string")
     rows.push({ model: p.model, time: Date.parse(entry.timestamp) })
@@ -68,10 +78,27 @@ async function ingest(file, thread) {
   const { size, ino, mtimeMs } = await stat(file)
   let state = cache.get(file)
   if (state?.ino !== ino || size < state.size || (state.size === size && mtimeMs !== state.mtimeMs))
-    state = { offset: 0, model: thread.model, requests: [], lastTotal: 0 }
-  if (size === state.size) return state.requests
+    state = { offset: 0, model: thread.model, requests: [], lastTotal: 0, calls: [], turns: new Map(), byCall: new Map() }
+  if (size === state.size) return state
   const { rows, offset } = await portableRead(file, state.offset, size, false, parseUsage)
   for (const row of rows) {
+    if (row.started) {
+      state.calls = []
+      state.started = row
+    }
+    if (row.calls) state.calls.push(...row.calls)
+    if (row.turn) {
+      // These totals already include all earlier inferences in this turn.
+      // Associate both ACP and provider tool ids without retaining arguments.
+      if (row.thread === thread.id && Number.isSafeInteger(row.reasoning) && row.reasoning >= 0) {
+        const info = state.turns.get(row.turn) ?? { start: state.started?.started === row.turn ? state.started.time : undefined }
+        info.reasoning = row.reasoning
+        info.output = row.output
+        state.turns.set(row.turn, info)
+        for (const call of state.calls) state.byCall.set(call, info)
+      }
+      state.calls = []
+    }
     if (row.id === thread.id && Number.isFinite(row.start)) state.start = row.start
     // A fork can contain the earlier thread's metadata and history.
     if (!Number.isFinite(row.time) || row.time < state.start) continue
@@ -85,7 +112,7 @@ async function ingest(file, thread) {
   Object.assign(state, { offset, ino, size, mtimeMs })
   cache.set(file, state)
   if (cache.size > 256) cache.delete(cache.keys().next().value)
-  return state.requests
+  return state
 }
 
 function requests(thread) {
@@ -97,7 +124,7 @@ function requests(thread) {
   return pending.get(file)
 }
 
-export async function codexSpend(id, cwd, { seen, record } = {}) {
+export async function codexSpend(id, cwd, { seen, record, onActivity } = {}) {
   if (!id || !cwd) return
   let family
   try { family = threads(id, cwd) } catch { return }
@@ -108,8 +135,10 @@ export async function codexSpend(id, cwd, { seen, record } = {}) {
   for (const thread of family) {
     if (seen?.has(thread.id)) continue
     seen?.add(thread.id)
-    const rows = await requests(thread)
+    const state = await requests(thread)
+    const rows = state?.requests
     const child = thread.id !== id
+    if (state?.turns.size) onActivity?.(state, child ? thread.id : undefined)
     if (!rows?.length) {
       const n = Math.max(0, thread.tokens_used ?? 0)
       if (n || !rows) record?.({ model: thread.model, tokens: n, child, partial: true })

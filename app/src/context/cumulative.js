@@ -134,7 +134,7 @@ async function claudeUsage(cwd, id, model, record, seen, wanted, counted) {
  * Current groups all segments on the current provider. Active covers only
  * the native segment being displayed, including workers on other providers.
  */
-export async function cumulativeSpend(id, cwd, engine, model, resolveEngine, pendingIds = []) {
+export async function cumulativeSpend(id, cwd, engine, model, resolveEngine, pendingIds = [], onActivity) {
   if (!id || !cwd) return
   const provider = providerKey(engine, model)
   const total = empty()
@@ -174,7 +174,7 @@ export async function cumulativeSpend(id, cwd, engine, model, resolveEngine, pen
     }
     try {
       if (kind === "codex") {
-        if (!await codexSpend(part, cwd, { seen: codex, record })) record({ partial: true })
+        if (!await codexSpend(part, cwd, { seen: codex, record, onActivity: part === id ? onActivity : undefined })) record({ partial: true })
       } else if (kind === "dsh") await deepseekUsage(part, cwd, record, native)
       else if (kind === "opencode") opencodeUsage(part, cwd, record, native)
       else await claudeUsage(cwd, part, value, record, seen, wanted, counted)

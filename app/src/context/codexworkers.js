@@ -1,5 +1,6 @@
 import { open, stat } from "node:fs/promises"
 import path from "node:path"
+import { reasoningActivity } from "./transcriptparts.js"
 
 // codex-acp associates a child with the *root*, even for nested workers.
 // Use the actual thread id to join its live events with its local rollout.
@@ -58,6 +59,7 @@ function consume(state, row, line) {
   if (p.thread_id && p.thread_id !== row.id) return
   if (marker && p.type === "task_started") {
     state.start = at
+    state.usage = undefined
     state.end = undefined
     state.failed = false
     state.activity = "Working"
@@ -65,10 +67,12 @@ function consume(state, row, line) {
     state.end = at
     state.failed = p.type === "turn_aborted"
     state.activity = undefined
+  } else if (event.type === "token_usage_record" && p.thread_id === row.id) {
+    state.usage = { reasoning: p.turn_token_usage?.reasoning_output_tokens, output: p.turn_token_usage?.output_tokens }
   } else if (event.type === "response_item") {
     if (p.type === "message" && p.role === "assistant") {
       const text = Array.isArray(p.content) ? p.content.filter(c => c?.type === "output_text").map(c => c.text).join("\n") : ""
-      if (text) state.parts.push({ type: "text", text: text.slice(0, 16384), done: true, id: p.id || String(state.offset) })
+      if (text) state.parts.push({ type: "text", text: text.slice(0, 16384), progress: p.phase === "commentary", done: true, id: p.id || String(state.offset) })
       state.activity = "Responding"
     } else if (p.type === "custom_tool_call" || p.type === "function_call") {
       state.tools++
@@ -82,7 +86,13 @@ function consume(state, row, line) {
         part.end = at
       }
       state.activity = "Working"
-    } else if (p.type === "reasoning") state.activity = "Thinking"
+    } else if (p.type === "reasoning") {
+      state.activity = "Thinking"
+      // Only the display summary is public. Do not retain content or encrypted fields.
+      const summary = Array.isArray(p.summary) && p.summary.filter(s => s?.type === "summary_text" && typeof s.text === "string")
+        .map(s => s.text).join("\n\n").trim()
+      if (summary) state.parts.push({ type: "reasoning", id: p.id || String(state.offset), text: summary.slice(0, 16384), start: at, end: at })
+    }
     if (state.parts.length > 128) state.parts.shift()
   }
 }
@@ -133,9 +143,12 @@ export async function workerRows(rows, roots, sessions) {
 }
 
 export function workerTranscript(row) {
-  const parts = cache.get(row.id)?.parts ?? []
-  if (!parts.length) return []
+  const state = cache.get(row.id)
+  const parts = state?.parts ?? []
+  const usage = reasoningActivity("worker-" + row.id, state?.usage)
+  if (!parts.length && !usage) return []
   return [{ type: "assistant", id: "worker-" + row.id, model: row.model, start: row.start,
+    reasoningActivity: usage,
     end: row.end, agent: "build", parts: parts.map(part => part.status === "running" && !row.running
       ? { ...part, end: row.end, status: row.failed ? "error" : "completed" } : { ...part }) }]
 }

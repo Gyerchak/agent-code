@@ -1,4 +1,5 @@
-import { currentCodexModels, providerOrder, selectableModels } from "./modelpicker"
+import { currentProviderModels, providerOrder, selectableModels } from "./modelpicker"
+import { claudeAvailable } from "./claudesdk"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -415,6 +416,17 @@ export function opencodeModel(value                    )                     {
   return free ? `opencode/${split.model}` : undefined
 }
 
+// Recompute the whole picker after any adapter refresh. Otherwise an old
+// gateway entry can survive when Codex discovers a newer release later, or a
+// still-available older release can disappear permanently on withdrawal.
+let catalogues = []
+function publishProviders(list) {
+  catalogues = list
+  const visible = currentProviderModels(list, claudeAvailable()).filter((p) => p.models.length).sort(providerOrder)
+  setProviders("list", visible)
+  return visible
+}
+
 /** Rebuild the provider list (called when the model picker opens). */
 export async function refreshProviders({ discover = true } = {}) {
   // Show local catalogue changes immediately, even while network providers load.
@@ -430,9 +442,8 @@ export async function refreshProviders({ discover = true } = {}) {
       ...(await listModels(provider)),
     })),
   )
-  const usable = [...list, ...harnessProviders()].filter((provider) => provider.models.length).sort(providerOrder)
   setProviders("statuses", reconcile(Object.fromEntries(list.map(({ id, status }) => [id, status]))))
-  setProviders("list", usable)
+  const usable = publishProviders([...list, ...harnessProviders()])
   if (discover) discoverHarnessModels()
   return usable
 }
@@ -451,9 +462,9 @@ export function refreshHarnessModels(id) {
   const entry = harnessInfo(id)
   if (!harness || (!entry?.models?.length && id !== "codex")) return
   const next = harnessProvider(harness, entry)
-  const current = providers.list.find((provider) => provider.id === id)
+  const current = catalogues.find((provider) => provider.id === id)
   if (current && JSON.stringify(current.models) === JSON.stringify(next.models)) return
-  setProviders("list", (items) => [...items.filter((provider) => provider.id !== id), ...(next.models.length ? [next] : [])].sort(providerOrder))
+  publishProviders([...catalogues.filter((provider) => provider.id !== id), next])
 }
 
 function harnessProvider(harness, entry) {
@@ -469,9 +480,8 @@ function harnessProvider(harness, entry) {
       .concat(custom)
   }
   const visible = new Set(selectableModels(list.map((m) => m.id), harness.id, loadCache().modelsDev?.data ?? {}))
-  let models = list.filter((m) => visible.delete(m.id) && !(m.id.startsWith("ollama/") && VARIANT.test(m.id)))
+  const models = list.filter((m) => visible.delete(m.id) && !(m.id.startsWith("ollama/") && VARIANT.test(m.id)))
     .map((model) => ({ id: model.id, label: model.name, maxContext: model.maxContext }))
-  if (harness.id === "codex") models = currentCodexModels(models)
   return { id: harness.id, name: harness.name, baseURL: "", harness: true, models }
 }
 
@@ -479,9 +489,10 @@ function harnessProvider(harness, entry) {
 export function workerModelOptions(engine) {
   const listed = providers.list.find((provider) => provider.id === engine)
   if (listed) return listed.models
+  if (catalogues.some((provider) => provider.id === engine)) return []
   const harness = harnessById(engine)
   if (!harness) return []
-  return harnessProvider(harness, harnessInfo(engine)).models
+  return currentProviderModels([...catalogues, harnessProvider(harness, harnessInfo(engine))], claudeAvailable()).at(-1).models
 }
 
 /** The installed harnesses with the models they listed last time. */

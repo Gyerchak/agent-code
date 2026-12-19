@@ -132,7 +132,7 @@ function showRemoteBadge() {
 }
 
 // composingNew: "New chat" was clicked; the next message makes a new tab (nothing may switch the page back meanwhile).
-const state = { boot: undefined, active: undefined, tab: undefined, sessions: [], files: [], openSteps: new Set(), openParts: new Set(), sending: false, composingNew: false }
+const state = { boot: undefined, active: undefined, tab: undefined, sessions: [], files: [], openParts: new Map(), sending: false, composingNew: false }
 
 // ---------------------------------------------------------------------------------------------------- the server
 async function api(method, url, body) {
@@ -302,49 +302,107 @@ function renderSessions() {
 
 // ---------------------------------------------------------------------------------------------------- the chat
 function stepLine(parts) {
-  const counts = {}
+  const counts = Object.create(null)
   for (const part of parts) if (part.type === "tool") counts[part.name] = (counts[part.name] ?? 0) + 1
   return Object.entries(counts)
     .map(([name, count]) => (count > 1 ? `${name} ×${count}` : name))
     .join(" · ")
 }
 
-/** A <details> that stays open across re-renders (keyed by message and part). */
-function keepOpen(box, key) {
-  if (state.openParts.has(key)) box.open = true
-  box.addEventListener("toggle", () => (box.open ? state.openParts.add(key) : state.openParts.delete(key)))
+/** Preserve explicit opens and closes as the message streams. */
+function keepOpen(box, key, expanded = false) {
+  box.open = state.openParts.get(key) ?? expanded
+  box.addEventListener("toggle", () => {
+    if (!box.isConnected) return
+    if (box.open === expanded) state.openParts.delete(key)
+    else state.openParts.set(key, box.open)
+  })
   return box
 }
 
-function renderPart(part, key) {
+function renderPart(part, key, level) {
   if (part.type === "text") {
     const div = document.createElement("div")
     div.className = "md"
     div.innerHTML = (part.plan ? '<div class="foot">Proposed plan</div>' : "") + markdown(part.text)
+    if (part.progress === true) {
+      const box = document.createElement("details")
+      box.className = "thought update"
+      const summary = document.createElement("summary")
+      summary.textContent = "Progress"
+      box.append(summary, div)
+      return keepOpen(box, key, level !== "low")
+    }
     return div
   }
   if (part.type === "reasoning") {
     const box = document.createElement("details")
     box.className = "thought"
-    const heading = part.done ? `Thought${part.at ? " " + messageTime(part.at) : ""}${part.ms ? " · " + span(part.ms) : ""}` : "Thinking…"
-    const preview = part.text.trim().split("\n")[0].replace(/^\*\*|\*\*$/g, "").slice(0, 100)
-    box.innerHTML = `<summary>${heading}${preview ? " · " + escape(preview) : ""}</summary><pre>${escape(part.text)}</pre>`
-    return keepOpen(box, key)
+    const labelText = part.done ? `Thought${part.at ? " " + messageTime(part.at) : ""}${part.ms ? " · " + span(part.ms) : ""}` : "Thinking…"
+    const heading = part.reasoningTokens ? labelText + " · " + Number(part.reasoningTokens).toLocaleString() + " tokens" : labelText
+    if (!part.text.trim()) {
+      const label = document.createElement("span")
+      label.className = "foot"
+      label.textContent = part.done ? heading + " · No summary provided" : heading
+      return label
+    }
+    box.innerHTML = `<summary>${heading}</summary><pre>${escape(part.text)}</pre>`
+    return keepOpen(box, key, level === "high")
   }
   const box = document.createElement("details")
-  box.className = `tool${part.status === "error" ? " error" : ""}`
+  const failed = part.status === "error" || !!part.exit
+  box.className = `tool${failed ? " error" : ""}`
   const live = part.status === "running" || part.status === "pending"
-  const mark = live ? "…" : part.status === "error" ? "✗" : "✓"
+  const mark = live ? "…" : failed ? "✗" : "✓"
   const result = Number.isInteger(part.exit) ? "exit " + part.exit + " · " + mark : mark
-  const preview = part.progress || (live && part.name === "Bash" ? part.output.trim().split("\n").at(-1) : "")
+  const preview = level === "high" && (part.progress || (live && part.name === "Bash" ? part.output?.trim().split("\n").at(-1) : ""))
   const title = [part.title, part.count ? part.count + (part.count === 1 ? " tool" : " tools") : ""].filter(Boolean).join(" · ")
-  const body = [part.input === "{}" ? "" : part.input, part.truncated ? "… output shortened" : "", part.output].filter(Boolean).join("\n")
+  const body = [part.input && part.input !== "{}" ? part.input : part.title, part.progress, part.truncated ? "… output shortened" : "", part.output].filter(Boolean).join("\n") || (live ? "Waiting for output…" : "No output")
   box.innerHTML = `<summary><span class="name">${escape(part.name.replace(/^mcp__(.+?)__/, "$1."))}</span><span class="what">${escape(title)}</span><span class="state">${result}</span>${preview ? `<span class="progress">↳ ${escape(preview.slice(-300))}</span>` : ""}</summary><pre>${escape(body)}</pre>`
   if (live) requestAnimationFrame(() => {
     const pre = box.querySelector("pre")
     if (box.open) pre.scrollTop = pre.scrollHeight
   })
   return keepOpen(box, key)
+}
+
+function renderParts(message, worker) {
+  const level = state.tab?.transcriptDetail ?? "low"
+  const rows = []
+  let run = []
+  function flush() {
+    if (!run.length) return
+    if (run.length === 1) rows.push(renderPart(run[0].part, run[0].key, level))
+    else {
+      const items = run
+      const group = keepOpen(document.createElement("details"), "steps:" + items[0].key)
+      group.className = "steps"
+      const summary = document.createElement("summary")
+      summary.textContent = `${items.length} steps · ${stepLine(items.map((item) => item.part))}`
+      group.append(summary)
+      // Long runs may contain hundreds of calls. Build their bodies on demand.
+      const fill = () => {
+        if (group.open && group.childElementCount === 1)
+          for (const { part, key } of items) group.append(renderPart(part, key, level))
+      }
+      if (group.open) fill()
+      else group.addEventListener("toggle", fill)
+      rows.push(group)
+    }
+    run = []
+  }
+  for (const [index, part] of message.parts.entries()) {
+    if (part.type === "text" && !part.text.trim()) continue
+    const key = JSON.stringify([state.active, state.tab?.sessionId, worker, message.id, level, part.type, part.id ?? index])
+    if (level === "low" && part.type === "tool" && part.status === "completed" && !part.worker && !part.exit)
+      run.push({ part, key })
+    else {
+      flush()
+      rows.push(renderPart(part, key, level))
+    }
+  }
+  flush()
+  return rows
 }
 
 /** When a message was sent: "14:32" today, "Wed 14:32" this week, "19 Nov 14:32" before. */
@@ -369,7 +427,7 @@ function renderMessages() {
   $("app").classList.toggle("fresh", empty)
   $("empty").classList.toggle("hidden", !empty)
   // Keep the unchanged prefix in the DOM while the final answer streams.
-  const keys = messages.map((message) => JSON.stringify([message, state.openSteps.has(message.id)]))
+  const keys = messages.map((message) => JSON.stringify([tab.sessionId, tab.transcriptDetail, message]))
   let first = 0
   if (!switched) while (first < keys.length && keys[first] === box.keys?.[first]) first++
   if (!switched && first === keys.length && first === box.keys?.length) return
@@ -402,29 +460,7 @@ function renderMessages() {
     } else if (message.type === "assistant") {
       const div = document.createElement("div")
       div.className = "msg-assistant"
-      const foldable = (part) => part.type === "tool" && part.status === "completed" && !part.worker && !part.exit
-      const steps = message.parts.filter(foldable)
-      const open = state.openSteps.has(message.id)
-      // Like the terminal's "low" detail: a run of tool calls folds into one line until clicked.
-      let folded = false
-      for (const [partIndex, part] of message.parts.entries()) {
-        if (foldable(part) && steps.length > 2 && !open) {
-          if (!folded) {
-            folded = true
-            const line = document.createElement("div")
-            line.className = "steps"
-            line.textContent = `▸ ${steps.length} steps · ${stepLine(steps)}`
-            line.onclick = () => {
-              state.openSteps.add(message.id)
-              renderMessages()
-            }
-            div.append(line)
-          }
-          continue
-        }
-        if (part.type === "text" && !part.text.trim()) continue
-        div.append(renderPart(part, `${message.id}:${partIndex}`))
-      }
+      div.append(...renderParts(message))
       if (message.error) {
         const error = document.createElement("div")
         error.className = "error-line"
@@ -585,7 +621,7 @@ async function showWorker(key) {
     $("worker-title").textContent = worker.title
     $("worker-status").textContent = [workerStatus(worker), worker.detail].filter(Boolean).join(" · ")
     const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 48
-    const parts = worker.messages.flatMap((message) => (message.parts ?? []).map((part, i) => renderPart(part, key + ":" + message.id + ":" + i)))
+    const parts = worker.messages.flatMap((message) => message.parts ? renderParts(message, key) : [])
     body.replaceChildren(...(parts.length ? parts : ["No activity transcript available yet."]))
     if (follow) body.scrollTop = body.scrollHeight
     if (worker.running) setTimeout(() => {

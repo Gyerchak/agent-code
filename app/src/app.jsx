@@ -345,10 +345,10 @@ function cycleFavorite(direction) {
 /** The only Claude models offered, in this order; the names are used until a Claude tab has reported its list. */
 // Claude models as Claude Code lists them (its newest ones included, e.g. Fable), in this order, others after.
 const CLAUDE_FALLBACK = [
-  { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5" },
-  { value: "claude-fable-5-1[1m]", displayName: "Fable", resolvedModel: "claude-fable-5-1" },
-  { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-5-5" },
-  { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-5-5" },
+  { value: "opus", displayName: "Opus", resolvedModel: CLAUDE_IDS.opus },
+  { value: "fable", displayName: "Fable", resolvedModel: CLAUDE_IDS.fable },
+  { value: "sonnet", displayName: "Sonnet", resolvedModel: CLAUDE_IDS.sonnet },
+  { value: "haiku", displayName: "Haiku", resolvedModel: CLAUDE_IDS.haiku },
 ]
 function claudeModels() {
   if (!claudeAvailable()) return []
@@ -2864,7 +2864,7 @@ function DialogSettings() {
       restart: true,
     },
     { key: "scrollbar", title: "Scrollbar", description: "show the transcript scrollbar", get: () => showScrollbar(), set: () => toggleScrollbar() },
-    { key: "thinking", title: "Thinking blocks", description: "show reasoning in the transcript", get: () => config.thinking !== "hide", set: () => toggleThinking() },
+    { key: "thinking", title: "Thinking blocks", description: "show available summaries and reported thinking activity", get: () => config.thinking !== "hide", set: () => toggleThinking() },
     { key: "details", title: "Usage details", description: "token count in the footer", get: () => config.showDetails !== false, set: () => toggleDetails() },
     { key: "promptHints", title: "Shortcut hints", description: "the agents and commands keys under the prompt", get: flag("promptHints", true), set: write("promptHints") },
     {
@@ -2886,7 +2886,7 @@ function DialogSettings() {
       get: () => orchestrator().enabled || subagentRouting().enabled,
       set: () => {},
     },
-    { key: "transcriptDetail", title: "Transcript detail", description: "low: each run of steps is one row · medium: every step · high: thoughts open too", get: () => true, set: () => {} },
+    { key: "transcriptDetail", title: "Transcript detail", description: "low groups tools · medium lists steps · high opens details", get: () => true, set: () => {} },
     { key: "scrollOnSend", title: "Scroll on send", description: "jump to the end of the chat when you send a prompt", get: flag("scrollOnSend", true), set: write("scrollOnSend") },
     { key: "attachmentPreviews", title: "Attachment previews", description: "image thumbnails and file heads in the chat", get: flag("attachmentPreviews", true), set: write("attachmentPreviews") },
     { key: "mods.dialog", title: "Mods…", description: "Claude Code mods: which load, what Agent Code draws", get: () => modsEnabled(), set: () => {} },
@@ -3330,7 +3330,7 @@ function DialogOrchestrator(props) {
     if (codexAvailable()) refreshHarnessModels("codex")
   })
   const countListed = (ids, engine) => {
-    if (!engine) return ids.length
+    if (!engine) return ids.filter(availableModel).length
     const listed = new Set(nativeWorkerModels({ engine }).map((model) => model.value))
     return ids.filter((id) => listed.has(id)).length
   }

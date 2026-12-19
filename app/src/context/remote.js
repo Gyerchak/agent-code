@@ -1,5 +1,6 @@
 import { claudeAvailable } from "./claudesdk"
 import { currentClaudeModels, modelOrder } from "./modelpicker"
+import { transcriptParts } from "./transcriptparts"
 import { followupNotes } from "./followups"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes, X509Certificate } from "node:crypto"
@@ -213,6 +214,7 @@ function tabSummary(session) {
   const s = session.store
   return {
     key: session.key,
+    transcriptDetail: config.transcriptDetail ?? "low",
     title: s.title ?? "New session",
     model: session.modelLabel?.() ?? s.model,
     engine: s.engine ?? "claude",
@@ -233,7 +235,7 @@ function remoteTool(part, limit) {
   const output = part.error ?? part.output ?? ""
   const tail = live || part.outputTruncated || part.status === "error"
   return {
-    type: "tool", name: part.name, status: part.status, title: toolTitle(part),
+    type: "tool", id: part.id, name: part.name, status: part.status, title: toolTitle(part),
     progress: live ? part.childTitle : undefined, count: part.children,
     exit: part.result?.exitCode, worker: !!part.background || ["Task", "Agent"].includes(part.name),
     output: tail ? output.slice(-limit) : output.slice(0, limit),
@@ -248,7 +250,7 @@ function visiblePart(part) {
 function remoteThought(part, limit) {
   const done = part.end !== undefined
   const text = part.text.length <= limit ? part.text : done ? part.text.slice(0, limit) + "…" : "…" + part.text.slice(-limit)
-  return { type: "reasoning", text, done, ms: part.end && part.start ? part.end - part.start : 0, at: part.start || part.end || undefined }
+  return { type: "reasoning", id: part.id, reasoningTokens: part.reasoningTokens, text, done, ms: part.end && part.start ? part.end - part.start : 0, at: part.start || part.end || undefined }
 }
 
 function plainMessages(session) {
@@ -268,11 +270,11 @@ function plainMessages(session) {
         done: message.end !== undefined,
         time: message.end || message.start || undefined,
         error: message.error,
-        parts: message.parts
+        parts: transcriptParts(message)
           .filter((part) => part.type === "text" || part.type === "tool" || (part.type === "reasoning" && visiblePart(part)))
           .map((part) =>
             part.type === "text"
-              ? { type: "text", text: part.text }
+              ? { type: "text", text: part.text, id: part.id, progress: part.progress }
               : part.type === "reasoning" ? remoteThought(part, 600) : { ...remoteTool(part, 600), file: part.input?.file_path },
           ),
       }
@@ -762,7 +764,7 @@ function checkChanges() {
     try {
       controls = JSON.stringify(controlRows(session.store, phoneServerState()).map(({ color, ...row }) => row))
     } catch {}
-    const sig = `${config.thinking}:${session.store.activityRevision}:${controls}:${Object.keys(session.store.tasks ?? {}).join(",")}:${messages.length}:${last?.type === "assistant" ? last.parts.length : 0}:${grows}:${last?.error ?? ""}:${flags}:${session.store.status}:${session.store.permissions.length}:${!!session.store.pause}`
+    const sig = `${config.thinking}:${config.transcriptDetail}:${session.store.activityRevision}:${controls}:${Object.keys(session.store.tasks ?? {}).join(",")}:${messages.length}:${last?.type === "assistant" ? last.parts.length : 0}:${grows}:${last?.error ?? ""}:${flags}:${session.store.status}:${session.store.permissions.length}:${!!session.store.pause}`
     if (signatures.get(session.key) !== sig) {
       signatures.set(session.key, sig)
       broadcast("tab", { key: session.key })
@@ -1663,12 +1665,11 @@ function webMessages(session, messages = session.store.messages) {
         time: message.end || message.start || undefined,
         ms: message.end && message.start ? message.end - message.start : 0,
         error: message.error,
-        parts: message.parts.filter(visiblePart).map((part) => {
-          if (part.type === "text") return { type: "text", text: part.text, plan: part.plan }
+        parts: transcriptParts(message).filter(visiblePart).map((part) => {
+          if (part.type === "text") return { type: "text", id: part.id, text: part.text, plan: part.plan, progress: part.progress }
           if (part.type === "reasoning") return remoteThought(part, 4000)
           return {
             ...remoteTool(part, 4000),
-            id: part.id,
             input: JSON.stringify(part.input ?? {}).slice(0, 1500),
           }
         }),

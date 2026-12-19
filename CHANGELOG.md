@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.49.0 — 2026-12-19
+
+- Click to expand or collapse commands, file changes, other tools, Codex progress updates and thinking in terminal, web and phone chats. Low detail groups successful tools and leaves summaries separately accessible.
+- Show a provider's reasoning summary when available. When Codex reports only reasoning usage, show an expandable count from the local turn record. These tokens are already part of output usage.
+- Filter earlier releases of the same model family from /models and Orchestrator, including versions reintroduced by gateway catalogs, favorites and recent choices. Keep saved conversations and historical pricing intact.
+
 ## v5.48.0 — 2026-12-19
 
 - Start and restore Codex, DeepSeek Harness and OpenCode without Claude Code or its SDK. Only the chosen adapter starts until you request the model list. Local Claude transcripts stay readable without the SDK.
