@@ -4,7 +4,7 @@ import { createSignal } from "solid-js"
 import { AcpClient } from "./acp"
 import { forgetHarnessSession, harnessHome, prepareHarnessHome } from "./harnesshome"
 import { log } from "./log"
-import { stateDir } from "./paths"
+import { dataDir, stateDir } from "./paths"
 import { findBinary } from "./platform"
 
 // ---------------------------------------------------------------------------
@@ -230,9 +230,13 @@ export function discoverHarness(harness, keyFor, force = false) {
 let codexStamp
 let codexCatalog
 export function codexModels() {
-  const file = path.join(harnessHome("codex"), "models_cache.json")
   try {
-    const stamp = statSync(file).mtimeMs
+    // Boxes share the Codex login. Use its main model catalogue until
+    // the box has one of its own. Session and worker files remain local.
+    let file = path.join(harnessHome("codex"), "models_cache.json")
+    if (process.env.ACODE_BOX_DIR && !statSync(file, { throwIfNoEntry: false }))
+      file = path.join(dataDir, "harnesses", "codex", "models_cache.json")
+    const stamp = file + ":" + statSync(file).mtimeMs
     if (stamp === codexStamp) return codexCatalog
     const { models: entries, fetched_at } = JSON.parse(readFileSync(file, "utf8"))
     const models = new Map()

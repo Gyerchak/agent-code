@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.44.0 — 2026-12-19
+
+- Choose OpenAI models in Orchestrator settings. The Codex worker picker is also available from other tabs when Codex is installed. Each native harness keeps its own model selection, exclusions and task routes.
+- Show the eligible worker models in /harness. Apply native routing requests on the next ordinary message without restarting a Codex, DeepSeek or opencode tab. Native tools decide which options they support.
+- Stream Codex plan drafts into the transcript, show checklists on the web and keep queued native commands separate. Restore the working profile and open notes on the next message after native compaction.
+
 ## v5.43.0 — 2026-12-19
 
 - Follow live Codex command output, tool progress, exit codes and worker activity in Agent Code and boxes. Other ACP harnesses share the same display when they send these events.

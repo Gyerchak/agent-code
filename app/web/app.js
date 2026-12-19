@@ -320,7 +320,7 @@ function renderPart(part, key) {
   if (part.type === "text") {
     const div = document.createElement("div")
     div.className = "md"
-    div.innerHTML = markdown(part.text)
+    div.innerHTML = (part.plan ? '<div class="foot">Proposed plan</div>' : "") + markdown(part.text)
     return div
   }
   if (part.type === "reasoning") {
@@ -527,6 +527,12 @@ function renderPanels() {
   renderContext()
   renderUsage()
   $("tasks").innerHTML = (tab?.tasks ?? []).map((task) => `<div>● ${escape(task.description ?? task.type ?? "task")}</div>`).join("") || "<div>none running</div>"
+  const todos = tab?.todos ?? []
+  $("checklist-panel").hidden = !todos.length
+  $("checklist").innerHTML = todos.map((item) => {
+    const mark = item.status === "completed" ? "✓" : item.status === "in_progress" ? "●" : "○"
+    return `<div>${mark} ${escape(item.content)}</div>`
+  }).join("")
 }
 
 /** Provider readings and local estimates use the same notation as the terminal. */

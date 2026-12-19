@@ -1658,7 +1658,7 @@ function webMessages(session) {
         ms: message.end && message.start ? message.end - message.start : 0,
         error: message.error,
         parts: message.parts.filter(visiblePart).map((part) => {
-          if (part.type === "text") return { type: "text", text: part.text }
+          if (part.type === "text") return { type: "text", text: part.text, plan: part.plan }
           if (part.type === "reasoning") return remoteThought(part, 4000)
           return {
             ...remoteTool(part, 4000),
@@ -1735,6 +1735,7 @@ function webTab(session, full) {
     ...(full
       ? {
           messages: webMessages(session),
+          todos: (s.todos ?? []).map(({ content, status }) => ({ content, status })),
           permissions: s.permissions.map((item) => ({ id: item.id, tool: item.tool, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
           efforts: modelVariants(s.model) ?? s.models?.find((model) => model.value === s.model)?.supportedEffortLevels ?? [],
         }

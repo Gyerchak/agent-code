@@ -55,7 +55,7 @@ import {
   toggleThinking,
 } from "./context/app"
 import { allCommands, dispatchKey, leaderActive, onCommandError, runCommand, shortcut, useLayer } from "./context/keymap"
-import { AGENTS, agentIndex, agentList, autoResumeChanged, claudeModelList, FABLE_FAMILIES, fableFallback, fableUpgrade, limits, limitWasReset, onSessionEvent, ORCH_DELEGATION, ORCH_POOLS, ORCH_STRATEGIES, orchestrator, applicableSchedule, describeEntry, guardFor, hasFableWindow, newEntryId, scheduleOf, setSchedule, stopLevel, untilText, whenText, pollPlanUsage, ROUTE_KINDS, ROUTE_LEVELS, strongerModel, subagentRouting, useLimitReset } from "./context/session"
+import { AGENTS, agentIndex, agentList, autoResumeChanged, claudeModelList, FABLE_FAMILIES, fableFallback, fableUpgrade, limits, limitWasReset, onSessionEvent, ORCH_DELEGATION, ORCH_POOLS, ORCH_STRATEGIES, nativeWorkerLevels, nativeWorkerModels, nativeWorkerPool, nativeWorkerRoute, orchestrator, applicableSchedule, describeEntry, guardFor, hasFableWindow, newEntryId, scheduleOf, setSchedule, stopLevel, untilText, whenText, pollPlanUsage, ROUTE_KINDS, ROUTE_LEVELS, strongerModel, subagentPolicy, subagentRouting, useLimitReset } from "./context/session"
 import {
   active,
   app,
@@ -1313,7 +1313,11 @@ function DialogHarness() {
     if (store.engine) add("Local tools offered", tools.join(", ") || "none", "Local data")
     add("Subagents", config.subagents === false ? "off" : store.engine ? "native · settings sent as instructions" : "Claude Code", "Agents")
     add("Orchestrator", orchestrator().enabled && config.subagents !== false ? "on" : "off", "Agents")
-    add("Model routing", store.engine ? "managed by harness" : subagentRouting().enabled ? "on" : "off", "Agents")
+    add("Model routing", config.subagents === false || !subagentRouting().enabled ? "off" : store.engine ? "native requests" : "on", "Agents")
+    if (store.engine && config.subagents !== false && (orchestrator().enabled || subagentRouting().enabled)) {
+      const pool = nativeWorkerPool(store)
+      add("Worker models", pool.length ? pool.map((item) => item.title).join(", ") : "none · work directly", "Agents")
+    }
     return rows
   })
   return (
@@ -3088,11 +3092,15 @@ function openOrchestrator(back, tab = "usage") {
   )
 }
 
-function saveOrchestrator(change) {
-  config.orchestrator = { ...(config.orchestrator ?? {}), configured: true, ...change }
+function saveOrchestrator(change, engine = store.engine) {
+  const own = config.orchestrator ?? {}
+  const local = engine && ["pool", "selected", "excluded", "strategy"].some((key) => key in change)
+  config.orchestrator = local ? { ...own, configured: true, harnesses: {
+    ...own.harnesses, [engine]: { ...own.harnesses?.[engine], ...change },
+  } } : { ...own, configured: true, ...change }
   if (change.enabled && config.subagents === false) config.subagents = true
   saveConfig()
-  orchestratorChanged = true
+  if (!local) orchestratorChanged = true
 }
 
 const AT_ONCE = [0, 1, 2, 3, 4, 5, 6, 8, 10]
@@ -3155,11 +3163,17 @@ function DialogOrchestrator(props) {
   }
   const box = (on) => <text fg={on ? theme.success : theme.textMuted}>{on ? "[x]" : "[ ]"}</text>
   const dot = (on) => <text fg={on ? theme.primary : theme.textMuted}>{on ? "(•)" : "( )"}</text>
+  const codexTab = () => tabs().find((tab) => tab.store.engine === "codex")?.store
+  const codexAvailable = () => store.engine !== "codex" && (codexTab() || harnessStatus().some((item) => item.id === "codex" && item.installed))
+  const pools = () => store.engine ? [
+    { key: "same", title: "Available in " + accessEngineName(store) },
+    { key: "selected", title: "Only selected" },
+  ] : ORCH_POOLS
   const usage = () => {
-    const rule = orchestrator()
+    const rule = orchestrator(store.engine)
     const own = store.effort ? `yours: ${store.effort}` : "yours: default"
     const usesLevels = rule.strategy !== "model"
-    const usesModels = rule.strategy !== "effort"
+    const usesModels = !!store.engine || rule.strategy !== "effort"
     const counts = `${rule.selected.length} selected · ${rule.excluded.length} excluded`
     return [
       { title: "Orchestrator mode", value: "enabled", description: store.engine ? "native agents · delegation and limits are guidance" : "the main chat plans and delegates to subagents", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
@@ -3170,10 +3184,15 @@ function DialogOrchestrator(props) {
       ...(usesModels
         ? [
             { title: "Stronger models than the orchestrator", value: "strongerModels", category: "Models", footer: rule.strongerModels ? "allowed" : "off", gutter: box(rule.strongerModels) },
-            { title: "Models from", value: "pool", category: "Models", description: "enter: next", footer: ORCH_POOLS.find((item) => item.key === rule.pool).title, gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> },
-            { title: "Choose models…", value: "models", category: "Models", description: "select, exclude, whole providers at once", footer: counts, gutter: <text fg={theme.textMuted}>{" › "}</text> },
+            { title: "Models from", value: "pool", category: "Models", description: "enter: next", footer: pools().find((item) => item.key === rule.pool)?.title, gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> },
+            { title: "Choose models…", value: "models", category: "Models", description: store.engine ? accessEngineName(store) + " · " + nativeWorkerModels(store).length + " available" : "select, exclude, whole providers at once", footer: counts, gutter: <text fg={theme.textMuted}>{" › "}</text> },
           ]
         : []),
+      ...(codexAvailable() ? [{
+        title: "Codex (OpenAI) models…", value: "codexModels", category: "Models",
+        description: "configure workers for Codex tabs", footer: orchestrator("codex").selected.length + " selected",
+        gutter: <text fg={theme.textMuted}>{" › "}</text>,
+      }] : []),
       { title: "Delegation", value: "delegation", category: "Way of working", description: "enter: next", footer: ORCH_DELEGATION.find((item) => item.key === rule.delegation).title, gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> },
       { title: "Max subagents at once", value: "maxAtOnce", category: "Way of working", description: store.engine ? "requested concurrency" : "more wait for a free place", footer: limitText(rule.maxAtOnce, "one at a time"), gutter: <text fg={theme.textMuted}>{" # "}</text> },
       { title: "Max subagents per message", value: "maxPerMessage", category: "Way of working", description: "after that it does the rest itself", footer: limitText(rule.maxPerMessage), gutter: <text fg={theme.textMuted}>{" # "}</text> },
@@ -3181,9 +3200,9 @@ function DialogOrchestrator(props) {
     ]
   }
   const routing = () => {
-    const rule = subagentRouting()
+    const rule = subagentRouting(store.engine)
     return [
-      { title: "Subagent routing", value: "routing", description: store.engine ? "supported reasoning levels only · native model control" : "exact model and variant per kind of task", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
+      { title: "Subagent routing", value: "routing", description: store.engine ? "requested model and reasoning · " + accessEngineName(store) : "exact model and variant per kind of task", footer: rule.enabled ? "on" : "off", gutter: box(rule.enabled) },
       ...ROUTE_KINDS.map((item) => ({
         title: item.title,
         value: `kind:${item.key}`,
@@ -3206,7 +3225,7 @@ function DialogOrchestrator(props) {
     return tab() === "routing" ? routing() : usage()
   })
   const routed = () => {
-    routingChanged = true
+    if (!store.engine) routingChanged = true
     refresh()
   }
   // A routed slot: its model, then its variant.
@@ -3241,13 +3260,14 @@ function DialogOrchestrator(props) {
         const [kind, value] = option.value.split(":")
         if (kind === "routing") {
           const on = !subagentRouting().enabled
+          routingChanged = true
           config.subagentRouting = { ...(config.subagentRouting ?? {}), enabled: on }
           if (on && config.subagents === false) config.subagents = true
           saveConfig()
           return routed()
         }
         if (kind === "kind") {
-          saveRoute(option.value, { on: !subagentRouting().kinds[value].on })
+          saveRoute(option.value, { on: !subagentRouting(store.engine).kinds[value].on })
           return routed()
         }
         if (kind === "level") return pickRoute(option.value)
@@ -3255,11 +3275,15 @@ function DialogOrchestrator(props) {
         if (kind === "strategy") return bump({ strategy: value })
         if (kind === "higherEffort") return bump({ higherEffort: !rule.higherEffort })
         if (kind === "strongerModels") return bump({ strongerModels: !rule.strongerModels })
-        if (kind === "pool") return bump({ pool: next(ORCH_POOLS, rule.pool) })
+        if (kind === "pool") return bump({ pool: next(pools(), orchestrator(store.engine).pool) })
         if (kind === "delegation") return bump({ delegation: next(ORCH_DELEGATION, rule.delegation) })
         if (kind === "maxAtOnce" || kind === "maxPerMessage") return limit(kind)
         if (kind === "review") return bump({ review: !rule.review })
         if (kind === "models") dialog.push(() => <DialogOrchestratorModels onDone={refresh} />)
+        if (kind === "codexModels") {
+          const target = codexTab() ?? { engine: "codex" }
+          dialog.push(() => <DialogOrchestratorModels target={target} onDone={refresh} />)
+        }
       }}
       onRightClick={(option) => pickRoute(option.value)}
       actions={tab() === "routing" ? [{ keybind: "ctrl+o", label: "model and variant", run: (option) => pickRoute(option.value) }] : []}
@@ -3285,10 +3309,12 @@ function DialogOrchestrator(props) {
  * model from consideration altogether; whole providers, or everything, at once.
  */
 function DialogOrchestratorModels(props) {
+  const target = props.target ?? store
   const [tick, setTick] = createSignal(0)
-  onMount(() => void refreshProviders().then(() => setTick((value) => value + 1)))
+  onMount(() => { if (!target.engine) void refreshProviders().then(() => setTick((value) => value + 1)) })
   const groups = createMemo(() => {
     tick()
+    if (target.engine) return [{ id: target.engine, name: accessEngineName(target), models: nativeWorkerModels(target) }]
     const out = [{ id: "anthropic", name: "Anthropic", models: claudeModels().map((model) => ({ value: model.value, title: model.displayName })) }]
     for (const provider of providers.list) {
       const models = provider.models
@@ -3300,32 +3326,37 @@ function DialogOrchestratorModels(props) {
     return out.sort(providerOrder)
   })
   const save = (change) => {
-    saveOrchestrator(change)
+    saveOrchestrator(change, target.engine)
     props.onDone?.()
     setTick((value) => value + 1)
   }
   const options = createMemo(() => {
     tick()
-    const rule = orchestrator()
+    const rule = orchestrator(target.engine)
     const selected = new Set(rule.selected)
     const excluded = new Set(rule.excluded)
     const mark = (value) =>
       excluded.has(value) ? <text fg={theme.error}>[-]</text> : <text fg={selected.has(value) ? theme.success : theme.textMuted}>{selected.has(value) ? "[x]" : "[ ]"}</text>
     const rows = [
-      { title: "Select all models (any provider)", value: "all", category: "All", gutter: <text fg={theme.textMuted}>{" + "}</text> },
+      ...(target.engine ? [{
+        title: "Use only selected models", value: "use", category: "Selection",
+        description: rule.strategy === "effort" ? "switch to other models and reasoning levels" : "apply to native workers",
+        footer: rule.strategy !== "effort" && rule.pool === "selected" ? "active" : selected.size + " selected",
+      }] : []),
+      { title: target.engine ? "Select all native models" : "Select all models (any provider)", value: "all", category: "All", gutter: <text fg={theme.textMuted}>{" + "}</text> },
       { title: "Unselect all", value: "none", category: "All", footer: `${selected.size} selected`, gutter: <text fg={theme.textMuted}>{" − "}</text> },
       { title: "Clear exclusions", value: "clear", category: "All", footer: `${excluded.size} excluded`, gutter: <text fg={theme.textMuted}>{" ↺ "}</text> },
     ]
     for (const group of groups()) {
       const all = group.models.every((model) => selected.has(model.value))
-      rows.push({ title: `All ${group.name}`, value: `group:${group.id}`, category: group.name, footer: all ? "unselect group" : "select group", gutter: <text fg={theme.textMuted}>{all ? " − " : " + "}</text> })
+      if (!target.engine) rows.push({ title: `All ${group.name}`, value: `group:${group.id}`, category: group.name, footer: all ? "unselect group" : "select group", gutter: <text fg={theme.textMuted}>{all ? " − " : " + "}</text> })
       for (const model of group.models) {
-        const stronger = !rule.strongerModels && strongerModel(model.value, store.model)
+        const stronger = target.model && !rule.strongerModels && strongerModel(model.value, target.model)
         rows.push({
           title: model.title,
           value: `model:${model.value}`,
           category: group.name,
-          description: model.value === store.model ? "this tab's model" : stronger ? "stronger than this tab's model: not used" : undefined,
+          description: model.value === target.model ? "session model" : stronger ? "above model limit" : target.engine === "codex" && model.title !== model.id ? model.id : undefined,
           gutter: mark(model.value),
         })
       }
@@ -3335,18 +3366,28 @@ function DialogOrchestratorModels(props) {
   const toggleExcluded = (value) => {
     if (!value.startsWith("model:")) return
     const id = value.slice(6)
-    const rule = orchestrator()
+    const rule = orchestrator(target.engine)
     const excluded = rule.excluded.includes(id) ? rule.excluded.filter((item) => item !== id) : [...rule.excluded, id]
     save({ excluded, selected: rule.selected.filter((item) => item !== id) })
   }
   return (
     <DialogSelect
-      title="Orchestrator: models"
+      title={target.engine ? "Worker models · " + accessEngineName(target) : "Orchestrator: models"}
       options={options()}
       onSelect={(option) => {
-        const rule = orchestrator()
+        const rule = orchestrator(target.engine)
         const [kind, ...rest] = option.value.split(":")
         const id = rest.join(":")
+        if (kind === "use" && target.engine) {
+          const policy = subagentPolicy()
+          if (policy.enabled && (!policy.models || !policy.pick))
+            return toast.show({ variant: "warning", message: "Allow Different models and Agent picks in Settings, and disable Same as session." })
+          const eligible = groups()[0].models.some(({ value }) => rule.selected.includes(value) && !rule.excluded.includes(value) &&
+            (!target.model || rule.strongerModels || !strongerModel(value, target.model)))
+          if (!eligible) return toast.show({ variant: "warning", message: "Select at least one available model allowed by your settings." })
+          save({ pool: "selected", strategy: rule.strategy === "effort" ? "both" : rule.strategy })
+          return dialog.pop()
+        }
         if (kind === "all") return save({ selected: groups().flatMap((group) => group.models.map((model) => model.value)).filter((value) => !rule.excluded.includes(value)) })
         if (kind === "none") return save({ selected: [] })
         if (kind === "clear") return save({ excluded: [] })
@@ -3374,6 +3415,12 @@ function DialogOrchestratorModels(props) {
 
 /** A routed slot's model and variant in a few words ("Sonnet 5.5 · high"). */
 function routeLabel(slot) {
+  if (store.engine) {
+    const { model, effort } = nativeWorkerRoute(store, slot)
+    if (!model) return "unavailable · skipped"
+    const label = slot.model === "same" ? "session model" : model.title
+    return effort ? label + " · " + effort : slot.effort ? label + " · level skipped" : label
+  }
   const model =
     slot.model === "same"
       ? "session's model"
@@ -3385,7 +3432,11 @@ function saveRoute(slot, change) {
   const [group, key] = slot.split(":")
   const field = group === "kind" ? "kinds" : "levels"
   const own = config.subagentRouting ?? {}
-  config.subagentRouting = { ...own, configured: true, [field]: { ...(own[field] ?? {}), [key]: { ...(own[field]?.[key] ?? {}), ...change } } }
+  const engine = store.engine
+  const current = engine ? own.harnesses?.[engine] ?? {} : own
+  const next = { ...current, [field]: { ...current[field], [key]: { ...current[field]?.[key], ...change } } }
+  config.subagentRouting = engine ? { ...own, configured: true, harnesses: { ...own.harnesses, [engine]: next } }
+    : { ...next, configured: true }
   saveConfig()
 }
 
@@ -3394,15 +3445,22 @@ function openRouting(back) {
   openOrchestrator(back, "routing")
 }
 
-/** Any model for one routed slot: the session's own, every Claude model, or a provider model (not harness ones). */
+/** One task type or complexity level, using the active engine’s dispatch options. */
 function DialogRouteModel(props) {
   const [tick, setTick] = createSignal(0)
-  onMount(() => void refreshProviders().then(() => setTick((value) => value + 1)))
+  onMount(() => { if (!store.engine) void refreshProviders().then(() => setTick((value) => value + 1)) })
   const [group, key] = props.slot.split(":")
-  const current = () => subagentRouting()[group === "kind" ? "kinds" : "levels"][key]
+  const current = () => subagentRouting(store.engine)[group === "kind" ? "kinds" : "levels"][key]
   const title = [...ROUTE_KINDS, ...ROUTE_LEVELS].find((item) => item.key === key)?.title ?? key
   const options = createMemo(() => {
     tick()
+    if (store.engine) {
+      const pool = nativeWorkerPool(store)
+      return [
+        { title: "Session's model", value: "same", category: "Session", description: "follow the tab's model" },
+        ...pool.map(({ value, title }) => ({ value, title, category: accessEngineName(store) })),
+      ]
+    }
     const favs = favorites()
     const claude = claudeModels().map((model) => ({
       title: model.displayName,
@@ -3425,7 +3483,8 @@ function DialogRouteModel(props) {
       options={options()}
       current={current().model}
       onSelect={(option) => {
-        const levels = option.value === "same" ? variantsOf(store.model) : variantsOf(option.value)
+        const target = option.value === "same" ? store.model : option.value
+        const levels = store.engine ? nativeWorkerLevels(store, target) : variantsOf(target)
         if (!levels.length) {
           saveRoute(props.slot, { model: option.value, effort: null })
           props.onDone()
@@ -3441,7 +3500,7 @@ function DialogRouteModel(props) {
 /** The variant (reasoning level) for a routed slot's model. */
 function DialogRouteVariant(props) {
   const [group, key] = props.slot.split(":")
-  const now = subagentRouting()[group === "kind" ? "kinds" : "levels"][key]
+  const now = subagentRouting(store.engine)[group === "kind" ? "kinds" : "levels"][key]
   return (
     <DialogSelect
       title={`${props.title} · variant`}
@@ -3932,7 +3991,7 @@ export function App() {
         config.subagentRouting = { ...(config.subagentRouting ?? {}), enabled: on }
         if (on && config.subagents === false) config.subagents = true
         saveConfig()
-        for (const tab of tabs()) if (tab.live && tab.store.status === "idle") void tab.restart()
+        for (const tab of tabs()) if (tab.live && !tab.store.engine) tab.refreshProfile({ sharedFile: true })
         toast.show({ variant: "info", message: on ? "Subagent routing on" : "Subagent routing off" })
       },
     },

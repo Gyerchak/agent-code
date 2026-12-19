@@ -946,6 +946,9 @@ function PartView(props                                           ) {
 function TextPartView(props                    ) {
   return (
     <box paddingLeft={3} flexShrink={0}>
+      <Show when={props.part.plan}>
+        <text fg={theme.textMuted}>Proposed plan</text>
+      </Show>
       <markdown
         syntaxStyle={syntax()}
         content={props.part.text.trim()}

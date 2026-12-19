@@ -29,7 +29,7 @@ import { log } from "./log"
 import { stateDir } from "./paths"
 import { ensureBoxTrusted } from "./box"
 import { acodeMcpServers } from "./mcp"
-import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, routerEnv, splitModel } from "./providers"
+import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, routerEnv, splitModel, workerModelOptions } from "./providers"
 import { codexModels, acpEffort, acpModels, acpModes, harnessById, harnessLaunch, harnessModelName, rememberHarnessModels } from "./harnesses"
 import { ensureHarnessSession, markHarnessSession } from "./harnesshome"
 import { codexStats, harnessSessionEngine, nativeHistory } from "./harnesssessions"
@@ -1802,13 +1802,24 @@ const BUILTIN_ROUTES = {
 }
 
 /** The routing settings with defaults filled in. A slot's model "same" is the session's own model. */
-export function subagentRouting() {
+export function subagentRouting(engine) {
   const own = config.subagentRouting ?? {}
-  const slot = (item, saved) => ({ model: saved?.model ?? item.model, effort: saved?.effort === undefined ? item.effort : saved.effort })
+  const native = engine && own.harnesses?.[engine]
+  // Keep the existing task switches and effort defaults until this harness has
+  // its own choices. Claude model aliases cannot be passed to a native worker.
+  const slot = (item, group) => {
+    const saved = own[group]?.[item.key]
+    const local = native?.[group]?.[item.key]
+    return {
+      model: engine ? local?.model ?? "same" : saved?.model ?? item.model,
+      effort: local?.effort !== undefined ? local.effort : saved?.effort === undefined ? item.effort : saved.effort,
+      ...(group === "kinds" ? { on: (local?.on ?? saved?.on) !== false } : {}),
+    }
+  }
   return {
     enabled: own.enabled === true,
-    kinds: Object.fromEntries(ROUTE_KINDS.map((item) => [item.key, { on: own.kinds?.[item.key]?.on !== false, ...slot(item, own.kinds?.[item.key]) }])),
-    levels: Object.fromEntries(ROUTE_LEVELS.map((item) => [item.key, slot(item, own.levels?.[item.key])])),
+    kinds: Object.fromEntries(ROUTE_KINDS.map((item) => [item.key, slot(item, "kinds")])),
+    levels: Object.fromEntries(ROUTE_LEVELS.map((item) => [item.key, slot(item, "levels")])),
   }
 }
 
@@ -1888,8 +1899,9 @@ export const ORCH_DELEGATION = [
 ]
 const MAX_POOL = 10
 
-export function orchestrator() {
-  const own = config.orchestrator ?? {}
+export function orchestrator(engine) {
+  const base = config.orchestrator ?? {}
+  const own = engine ? { ...base, pool: "same", selected: [], excluded: [], ...base.harnesses?.[engine] } : base
   return {
     enabled: own.enabled === true,
     strategy: ORCH_STRATEGIES.some((item) => item.key === own.strategy) ? own.strategy : "effort",
@@ -1905,6 +1917,58 @@ export function orchestrator() {
     maxPerMessage: Number.isInteger(own.maxPerMessage) && own.maxPerMessage >= 0 ? own.maxPerMessage : 0,
     review: own.review !== false,
   }
+}
+
+// Only the active connection knows which native models it can dispatch.
+// Preserve opaque model ids, including provider/model and DeepSeek JSON tuples.
+export function nativeWorkerModels(s) {
+  if (!s.engine) return []
+  const models = new Map()
+  const active = harnessModel(s.model)
+  const current = active?.harness.id === s.engine ? active.model : undefined
+  for (const { id, label } of workerModelOptions(s.engine, s.nativeModels)) {
+    if (typeof id !== "string" || !id || id === "@current") continue
+    const value = s.engine + "/" + id
+    models.set(value, { value, title: label || id, id, current: current === id })
+  }
+  const key = s.engine + "/" + current
+  if (current && current !== "@current" && !models.has(key) &&
+      !(s.engine === "codex" && codexModels()?.get(current)?.hidden)) {
+    models.set(key, { value: key, title: current, id: current, current: true })
+  }
+  return [...models.values()]
+}
+
+export function nativeWorkerPool(s, rule = orchestrator(s.engine)) {
+  const policy = subagentPolicy()
+  if (!policy.enabled) return []
+  return nativeWorkerModels(s).filter(({ value, current }) => {
+    if (!policy.pick || !policy.models || (rule.enabled && rule.strategy === "effort")) return current
+    if (!rule.enabled) return true
+    return !rule.excluded.includes(value) && (rule.pool !== "selected" || rule.selected.includes(value)) &&
+      (rule.strongerModels || !strongerModel(value, s.model))
+  })
+}
+
+export function nativeWorkerLevels(s, value) {
+  if (value === s.model && s.nativeEfforts?.length) return s.nativeEfforts
+  return modelVariants(value) ?? []
+}
+
+// Use the same resolution for the settings preview and for the next turn.
+export function nativeWorkerRoute(s, slot, pool = nativeWorkerPool(s)) {
+  const rule = orchestrator(s.engine)
+  const policy = subagentPolicy()
+  const model = pool.find((entry) => slot.model === "same" ? entry.current : entry.value === slot.model)
+  if (!model) return {}
+  const levels = nativeWorkerLevels(s, model.current ? s.model : model.value)
+  const current = s.effort ?? s.nativeEffort
+  const rank = (level) => ["off", "none", "minimal", ...LEVELS].indexOf(level)
+  const withinLimit = !rule.enabled || rule.higherEffort || slot.effort === current ||
+    (rank(slot.effort) >= 0 && rank(slot.effort) <= rank(current))
+  const effort = policy.effort && policy.pick && (!rule.enabled || rule.strategy !== "model") &&
+    withinLimit && levels.includes(slot.effort) ? slot.effort : undefined
+  return { model, effort }
 }
 
 /**
@@ -2754,6 +2818,9 @@ export function createSession(seed             ) {
       setStore("dormant", false)
       setStore("booting", true)
       setStore("localTools", [])
+      setStore("nativeModels", [])
+      setStore("nativeEfforts", [])
+      setStore("nativeEffort", undefined)
       setStore("quota", [])
       setStore("approvalOption", undefined)
       setStore("codexStream", undefined)
@@ -3187,7 +3254,7 @@ export function createSession(seed             ) {
         // Subagent (child session) updates carry their own session id.
         if (gen !== generation || oc?.client !== client) return
         // A parallel command or worker can change an earlier row while the last part stays still.
-        if (!replaying && ["tool_call", "tool_call_update", "subagent_update"].includes(update.sessionUpdate))
+        if (!replaying && ["tool_call", "tool_call_update", "subagent_update", "plan", "plan_update", "plan_removed"].includes(update.sessionUpdate))
           setStore("activityRevision", (value) => (value ?? 0) + 1)
         if (update.sessionUpdate === "subagent_update" && (!oc.id || sessionId === oc.id || oc.agents.has(sessionId))) return acpAgent(update, sessionId)
         if (oc.agents.has(sessionId) || (oc.id && sessionId !== oc.id)) return acpChild(sessionId, update)
@@ -3221,15 +3288,17 @@ export function createSession(seed             ) {
     setStore("localTools", bridge ? tools.map((t) => t.name) : [])
     const learn = (result     ) => {
       if (!result || gen !== generation || oc?.client !== client) return
-      oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result, oc.harness) ?? oc.caps.modes }
+      learnNativeOptions(result)
       oc.modeValue = modeValue(result, oc.caps.modes) ?? oc.modeValue
-      learnSpeed(result)
     }
     try {
       const within = (promise, seconds, what) =>
         Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer to ${what} in ${seconds} s`)), seconds * 1000).unref?.())])
       const clientCapabilities = { subagents: {}, session: { compaction: {}, notices: {} } }
-      if (harness.id === "codex") clientCapabilities._meta = { terminal_output_delta: true }
+      if (harness.id === "codex") {
+        clientCapabilities._meta = { terminal_output_delta: true }
+        clientCapabilities.plan = {}
+      }
       const hello = await within(client.request("initialize", { protocolVersion: 1, clientCapabilities }), 45, "initialize")
       if (gen !== generation || oc?.client !== client) return
       // HTTP MCP servers only where the harness says it can take them.
@@ -3409,7 +3478,16 @@ export function createSession(seed             ) {
     return sessionId
   }
 
-  function learnSpeed(result) {
+  function learnNativeOptions(result) {
+    if (!result || !oc) return
+    const models = acpModels(result)
+    const effort = acpEffort(result)
+    oc.caps = { ...oc.caps, models: models ?? oc.caps.models, effort: effort ?? oc.caps.effort, modes: acpModes(result, oc.harness) ?? oc.caps.modes }
+    if (models) setStore("nativeModels", reconcile(models.list))
+    if (effort) {
+      setStore("nativeEfforts", reconcile(effort.values))
+      setStore("nativeEffort", effort.current)
+    }
     if (!result?.configOptions) return
     if (oc?.harness === "codex") {
       const mode = result.configOptions.find((item) => item.id === "mode")
@@ -3433,7 +3511,7 @@ export function createSession(seed             ) {
     try {
       const result = await session.client.request("session/set_config_option", { sessionId: thread, configId: option.id, value })
       if (session !== oc) return false
-      if (result?.configOptions) learnSpeed(result)
+      if (result?.configOptions) learnNativeOptions(result)
       return store.approvalOption?.currentValue === value
     } catch (error) {
       pushNotice("Codex preset unchanged. " + errorMessage(error), "warning")
@@ -3448,7 +3526,7 @@ export function createSession(seed             ) {
     try {
       const result = await session.client.request("session/set_config_option", { sessionId: session.id, configId: option.id, value })
       if (oc !== session) return false
-      if (result?.configOptions) learnSpeed(result)
+      if (result?.configOptions) learnNativeOptions(result)
       else if (store.speedOption) setStore("speedOption", "currentValue", value)
       return true
     } catch (error) {
@@ -3468,8 +3546,7 @@ export function createSession(seed             ) {
         ? await session.client.request("session/set_model", { sessionId: session.id, modelId: model })
         : await session.client.request("session/set_config_option", { sessionId: session.id, configId: models?.configId ?? "model", value: model })
       if (session !== oc) return false
-      learnSpeed(response)
-      session.caps.effort = acpEffort(response) ?? session.caps.effort
+      learnNativeOptions(response)
       session.initialEffort = session.caps.effort?.current
       if (session.caps.models) session.caps.models.current = model
       return true
@@ -3493,8 +3570,11 @@ export function createSession(seed             ) {
       return false
     }
     try {
-      await session.client.request("session/set_config_option", { sessionId: session.id, configId: effort.configId, value: pick })
-      return session === oc
+      const result = await session.client.request("session/set_config_option", { sessionId: session.id, configId: effort.configId, value: pick })
+      if (session !== oc) return false
+      learnNativeOptions(result)
+      setStore("nativeEffort", acpEffort(result)?.current ?? pick)
+      return true
     } catch (error) {
       pushNotice("Reasoning level unchanged: " + errorMessage(error), "warning")
       return false
@@ -3654,10 +3734,40 @@ export function createSession(seed             ) {
     }
   }
 
+  // Markdown plans arrive as successive snapshots. Each proposal gets one
+  // transcript part, separate from the task checklist and from later replies.
+  function acpPlan(plan, key) {
+    if (typeof plan?.content !== "string" || !plan.content) return
+    const id = "plan:" + (plan.planId ?? "current")
+    const apply = (turn) => {
+      const previous = turn.parts.find((part) => part.id === id && part.plan)
+      if (previous) {
+        previous.text = plan.content
+        return
+      }
+      settleLastPart(turn)
+      turn.parts.push({ type: "text", id, plan: true, text: plan.content, done: replaying })
+    }
+    if (key) {
+      endWorkerThinking(key)
+      updateTool(key, (parent) => { parent.childTitle = "Planning" })
+      childTurn(key, apply)
+    } else {
+      if (!replaying) thinkingEnds()
+      updateTurn(apply)
+    }
+  }
+
   function acpChild(id, update) {
     const key = oc.agents.get(id)
     if (!key) return
     const kind = update.sessionUpdate
+    if (kind === "plan_update" && update.plan?.type === "markdown") return acpPlan(update.plan, key)
+    if (kind === "plan" || kind === "plan_update" && update.plan?.type === "items") {
+      const active = (update.plan?.entries ?? update.entries ?? []).find((item) => item.status === "in_progress")
+      if (active) updateTool(key, (parent) => { parent.childTitle = active.content })
+      return
+    }
     if (kind === "usage_update" && Number.isFinite(update.used)) {
       updateTool(key, (part) => { part.childTokens = update.used })
       return
@@ -3675,7 +3785,7 @@ export function createSession(seed             ) {
       }
       childTurn(key, (turn) => {
         const last = turn.parts.at(-1)
-        if (last?.type === type && (replaying || last.end === undefined)) last.text += text
+        if (last?.type === type && !last.plan && (replaying || last.end === undefined)) last.text += text
         else {
           settleLastPart(turn)
           turn.parts.push({ type, id: randomUUID(), text, start: replaying ? 0 : Date.now(), done: replaying, ...(replaying ? { end: 0 } : {}) })
@@ -3741,7 +3851,7 @@ export function createSession(seed             ) {
         updateTurn((turn) => {
           turn.retry = undefined
           const last = turn.parts.at(-1)
-          if (last && last.type === kind && last.id.startsWith(source) && (replaying || last.end === undefined)) {
+          if (last && !last.plan && last.type === kind && last.id.startsWith(source) && (replaying || last.end === undefined)) {
             last.text += text
             return
           }
@@ -3779,17 +3889,29 @@ export function createSession(seed             ) {
         if (status === "completed" && part) trackToolSideEffects(part.name, part.input, part.result)
         return
       }
-      case "plan":
+      case "plan_removed":
+        if (oc && oc.checklistId === update.planId) {
+          oc.checklistId = undefined
+          setStore("todos", [])
+        }
+        return
+      case "plan_update":
+      case "plan": {
+        const plan = update.plan ?? update
+        if (plan.type === "markdown") return acpPlan(plan)
+        if (!Array.isArray(plan.entries)) return
+        if (oc) oc.checklistId = plan.planId
         setStore(
           "todos",
           reconcile(
-            (update.entries ?? []).map((entry     ) => ({
+            plan.entries.map((entry) => ({
               content: String(entry.content ?? ""),
               status: entry.status === "completed" || entry.status === "in_progress" ? entry.status : "pending",
             })),
           ),
         )
         return
+      }
       case "usage_update":
         // Exact numbers from opencode: the live estimate starts again from here.
         if (typeof update.used === "number") {
@@ -3829,6 +3951,12 @@ export function createSession(seed             ) {
         if (id) oc.finishedCompactions.add(id)
         setStore("compacting", false)
         if (update.status === "completed") {
+          // A compaction may discard settings previously sent as chat context.
+          // Reapply once, on an ordinary turn, even when compaction finished
+          // before the in-flight session/prompt response.
+          oc.profileRevision = (oc.profileRevision ?? 0) + 1
+          oc.baseline = {}
+          rememberPromptParts(oc.id, [])
           resetMemoryContext(api)
           pushNotice("Session compacted", "compaction")
           emit("compacted")
@@ -3843,8 +3971,7 @@ export function createSession(seed             ) {
       case "config_option_update":
         if (oc && update.configOptions) {
           const result = { configOptions: update.configOptions }
-          learnSpeed(result)
-          oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result, oc.harness) ?? oc.caps.modes }
+          learnNativeOptions(result)
           // The harness changed its own plan mode (Codex's /plan): the tab follows. Only a change counts (every
           // update lists all options, a model switch too).
           const value = modeValue(result, oc.caps.modes)
@@ -3950,9 +4077,12 @@ export function createSession(seed             ) {
     }
     if (!bridge || !tools.some((t) => t.name === "todowrite")) skip.add("planning")
     const policy = subagentPolicy()
-    const rule = orchestrator()
+    const rule = orchestrator(store.engine)
+    const routing = subagentRouting(store.engine)
+    const pool = store.ready && (rule.enabled || routing.enabled) ? nativeWorkerPool(store, rule) : []
     const lines = []
     if (!policy.enabled) lines.push("Do not start subagents. Do the work yourself.")
+    else if (store.ready && (rule.enabled || routing.enabled) && !pool.length) lines.push("No allowed worker model is available. Handle the task directly.")
     else {
       if (!policy.models || !policy.pick) lines.push("Use the session model for subagents.")
       if (!policy.effort || !policy.pick) lines.push("Use the session reasoning level for subagents.")
@@ -3961,12 +4091,9 @@ export function createSession(seed             ) {
         if (rule.maxAtOnce) lines.push("Maximum concurrent agents: " + rule.maxAtOnce + ".")
         if (rule.strategy === "model") lines.push("Keep the session reasoning level for native workers.")
         if (rule.strategy === "effort") lines.push("Keep the session model for native workers.")
-        else if (policy.models && policy.pick) {
-          const native = (oc?.caps.models?.list ?? []).map((item) => item.id)
-          const matches = (list, model) => list.includes(model) || list.includes(store.engine + "/" + model)
-          const choices = native.filter((model) => !matches(rule.excluded, model) && (rule.pool !== "selected" || matches(rule.selected, model)))
-          if (rule.pool === "selected" && !choices.length) lines.push("No selected worker model is available. Handle the task directly.")
-          else if (choices.length && (rule.pool === "selected" || rule.excluded.length)) lines.push("Allowed native worker models: " + JSON.stringify(choices) + ".")
+        else if (policy.models && policy.pick && store.ready) {
+          if (rule.pool === "selected" || rule.excluded.length || pool.length < nativeWorkerModels(store).length)
+            lines.push("Allowed native worker models: " + JSON.stringify(pool.map((item) => item.id)) + ". If none is supported, work directly.")
           else lines.push("Choose a suitable native worker model if the harness supports model selection.")
         }
         lines.push("Wait for delegated results before reporting completion. State clearly if delegation was unavailable.")
@@ -3976,14 +4103,18 @@ export function createSession(seed             ) {
         if (!rule.strongerModels) lines.push("Do not use stronger models than the current model.")
       }
     }
-    if (policy.enabled && subagentRouting().enabled && policy.effort && policy.pick && (!rule.enabled || rule.strategy !== "model")) {
-      const supported = modelVariants(store.model) ?? []
-      for (const slot of routeSlots()) {
-        if (slot.effort && supported.includes(slot.effort) && (!rule.enabled || rule.higherEffort ||
-          (store.effort && supported.indexOf(slot.effort) <= supported.indexOf(store.effort)))) {
-          lines.push("When the native tool supports reasoning levels, use " + slot.effort + " for " + slot.use + ".")
-        }
+    if (store.ready && pool.length && routing.enabled && policy.pick) {
+      const routes = []
+      for (const slot of routeSlots(routing)) {
+        const { model, effort } = nativeWorkerRoute(store, slot, pool)
+        if (!model) continue
+        const options = []
+        if (policy.models && (!rule.enabled || rule.strategy !== "effort"))
+          options.push(model.current ? "session model" : "model " + JSON.stringify(model.id))
+        if (effort) options.push("reasoning " + effort)
+        if (options.length) routes.push("- " + slot.use + ": " + options.join(", "))
       }
+      if (routes.length) lines.push("For delegated work, apply these choices where supported by the native tool. Match task type first, then complexity.\n" + routes.join("\n"))
     }
     const extra = lines.length ? [{ id: "native-agents", text: "# Subagents\n" + lines.join(" ") }] : []
     if (store.ready && store.mode === "plan" && !oc?.caps.modes?.values.some((v) => /plan|read.?only/i.test(v))) {
@@ -4007,11 +4138,13 @@ export function createSession(seed             ) {
   async function promptOpencode() {
     const session = oc
     if (!session || ocPrompting || !ocQueue.length) return
-    // Never concatenate chat, attachments or deferred instructions with a
-    // native command. Codex recognizes /compact before its command list arrives.
-    const boundary = ocQueue.findIndex((item) => item.text === "/compact")
-    const compact = boundary === 0
-    const items = ocQueue.splice(0, compact ? 1 : boundary < 0 ? ocQueue.length : boundary)
+    // Keep native commands separate from neighbouring messages and deferred
+    // instructions. Codex recognizes /compact before its command list arrives.
+    const boundary = ocQueue.findIndex(({ text }) => text === "/compact" || /^\/[\w-]+(?:\s|$)/.test(text) &&
+      store.commands.some((command) => command.name === text.split(/\s/)[0].slice(1)))
+    const native = boundary === 0
+    const compact = ocQueue[0].text === "/compact"
+    const items = ocQueue.splice(0, native ? 1 : boundary < 0 ? ocQueue.length : boundary)
     session.manualCompact = compact
     const prompt        = []
     const harnessName = harnessById(session.harness)?.name ?? "This harness"
@@ -4023,8 +4156,7 @@ export function createSession(seed             ) {
       if (left.length) pushNotice(`${harnessName} can't take ${left.join(", ")} (no file to point it to): left out.`, "warning")
     }
     // A native slash command must be the first text block. Keep deferred context for the next chat turn.
-    const native = compact || items.length === 1 && /^\/[\w-]+(?:\s|$)/.test(items[0].text) &&
-      store.commands.some((command) => command.name === items[0].text.split(/\s/)[0].slice(1))
+    const profileRevision = session.profileRevision
     const { parts, note } = native ? {} : harnessInstructions(session)
     const queued = native ? 0 : session.contextQueue.length
     const instructions = [note, ...session.contextQueue.slice(0, queued)].filter(Boolean).join("\n\n")
@@ -4052,9 +4184,11 @@ export function createSession(seed             ) {
       ocPrompting = true
       if (!native && liveBase) liveTokens(prompt.reduce((n, item) => n + (item.type === "text" ? item.text?.length ?? 0 : 0), 0), true)
       result = await session.client.request("session/prompt", { sessionId: session.id, prompt })
-      if (memory && result?.stopReason !== "refusal" && result?.stopReason !== "cancelled") memory.accept()
-      session.contextQueue.splice(0, queued)
-      if (note && result?.stopReason !== "refusal" && result?.stopReason !== "cancelled") {
+      if (gen !== generation || session !== oc) return
+      const accepted = result?.stopReason !== "refusal" && result?.stopReason !== "cancelled"
+      if (memory && accepted) memory.accept()
+      if (accepted) session.contextQueue.splice(0, queued)
+      if (note && accepted && profileRevision === session.profileRevision) {
         session.baseline = promptRecord(parts)
         rememberPromptParts(session.id, parts)
       }
@@ -4084,8 +4218,8 @@ export function createSession(seed             ) {
     if (compact || interrupted || error) setStore("compacting", false)
     finishTurn({ error: error && !interrupted ? error : undefined })
     // A retry prompt such as "continue" cannot reproduce a native command.
-    if (!compact && isLimitError(error) && !interrupted) armAutoResume(api, limitResetTime(error))
-    else if (!compact && error && !interrupted && isNetworkError(error)) armNetworkRetry(api)
+    if (!native && isLimitError(error) && !interrupted) armAutoResume(api, limitResetTime(error))
+    else if (!native && error && !interrupted && isNetworkError(error)) armNetworkRetry(api)
     // A turn that went through: the limit and network try counts start again (as for Claude's result).
     else if (!error) resumeSucceeded(api)
     if (session.harness === "opencode") void syncOpencodeIds()

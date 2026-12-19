@@ -94,7 +94,7 @@ export function controlRows(s, phone) {
   const fallback = fableFallback()
   const back = fableUpgrade()
   const orch = config.subagents !== false && orchestrator().enabled
-  const routing = subagentRouting().enabled
+  const routing = config.subagents !== false && subagentRouting().enabled
   const resumeOn = config.autoResume !== false
   return [
     ...scheduleControls(s),
@@ -117,7 +117,7 @@ export function controlRows(s, phone) {
       icon: orch ? "◉" : "○",
       on: orch,
       color: "success",
-      label: `Orchestrator mode ${orch ? "on" : "off"}${routing && !s.engine ? " · routing on" : ""}`,
+      label: `Orchestrator mode ${orch ? "on" : "off"}${routing ? " · routing on" : ""}`,
       hint: "right click for options",
       click: "orchestrator.toggle",
       right: "orchestrator.settings",

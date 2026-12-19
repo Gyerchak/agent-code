@@ -152,6 +152,13 @@ manual memory edits send no prompt. Model inference and content sent with a futu
 - `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
   routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
   tools determine what they can enforce.
+- **Orchestrator mode** opens its settings on right-click. In a Codex tab, open **Choose models…**,
+  click the OpenAI models to select them, then choose **Use only selected models**. Right-click a
+  model to exclude it. From another tab, **Codex (OpenAI) models…** configures the Codex pool.
+  If the strategy was limited to the session model, applying the selection enables model and
+  reasoning choices for this harness. The global subagent and orchestration switches still apply.
+  Use the **Subagent routing** tab to request models and effort by task. Check `/harness` for the
+  eligible pool. Native tools decide which requests they support.
 - **Live activity** shows running tools, command output and worker progress as the harness reports them.
   Click a command to expand long output. Agent Code retains the latest 65,536 characters of a streamed
   command. Web and phone views show shorter excerpts. Open a worker in the terminal for its transcript.

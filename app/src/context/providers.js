@@ -464,6 +464,19 @@ function harnessProvider(harness, entry) {
   return { id: harness.id, name: harness.name, baseURL: "", harness: true, models }
 }
 
+// Use the same visibility rules in the main picker and worker settings.
+// Sessions may be starting, or the adapter may only report a current model.
+export function workerModelOptions(engine, live) {
+  const harness = harnessById(engine)
+  if (!harness) return []
+  const cached = harnessInfo(engine)
+  const entry = live?.length ? { models: live, time: Date.now() } : cached
+  const available = harnessProvider(harness, entry).models
+  if (available.length || engine !== "codex") return available
+  const models = [...(codexModels() ?? [])].filter(([, info]) => !info.hidden).map(([id]) => ({ id }))
+  return harnessProvider(harness, { models, time: Date.now() }).models
+}
+
 /** The installed harnesses with the models they listed last time. */
 function harnessProviders() {
   return HARNESSES.filter((harness) => findBinary(harness.bin)).map((harness) => harnessProvider(harness, harnessInfo(harness.id)))
