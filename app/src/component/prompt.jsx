@@ -13,7 +13,7 @@ import { createStore } from "solid-js/store"
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { config, configRevision, saveConfig } from "../context/config"
-import { clock, draft, exit, focusPrompt, SIDEBAR_DOCK_WIDTH, sidebarShown, promptMode, refs, setPromptMode, setRoute, showDetails } from "../context/app"
+import { clock, draft, exit, focusPrompt, dockedSidebarWidth, promptMode, refs, setPromptMode, setRoute, showDetails } from "../context/app"
 import { allCommands, leaderActive, matchesId, runCommand, shortcut, useLayer } from "../context/keymap"
 import { agentIndex, limits, liveWindow, onModel, onSessionEvent, stripAnsi } from "../context/session"
 import { active, currentAgent, interrupt, modelLabel, pickModel, store } from "../context/tabs"
@@ -704,10 +704,11 @@ export function Prompt(props                                         ) {
     return count ? `${count} task${count === 1 ? "" : "s"}` : undefined
   })
 
-  // Width the prompt actually gets (the docked sidebar takes 42 columns).
+  // Match the chat column until the footer reports its measured width.
   const width = createMemo(() => {
-    const total = props.home ? Math.min(75, dimensions().width - 4) : dimensions().width - 4
-    return !props.home && dimensions().width > SIDEBAR_DOCK_WIDTH && sidebarShown(dimensions().width) ? total - 42 : total
+    const columns = dimensions().width
+    if (props.home) return Math.min(75, columns - 4)
+    return columns - (columns < 44 ? 2 : 4) - dockedSidebarWidth(columns)
   })
   // Usage stays in the footer even beside the sidebar; the row wraps instead of dropping it.
   // Meters belong to whoever pays: Claude plan bars on Claude models, Go meters on OpenCode Go, none elsewhere.

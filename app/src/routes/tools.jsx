@@ -3,6 +3,7 @@ import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, For, Match, Show, Switch,          } from "solid-js"
 import { createTwoFilesPatch } from "diff"
 import path from "node:path"
+import { dockedSidebarWidth } from "../context/app"
 import { isTodoTool, stripAnsi,               } from "../context/session"
 import { active, relative, store } from "../context/tabs"
 import { syntax, theme } from "../context/theme"
@@ -442,7 +443,7 @@ export function ShellDisplay(props
   const color = createMemo(() => (permission() ? theme.warning : theme.text))
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const input = createMemo(() => (props.command ? `${props.running ? "" : "$ "}${props.command}` : ""))
-  const maxChars = createMemo(() => 10 * Math.max(20, dimensions().width - 12))
+  const maxChars = createMemo(() => 10 * Math.max(20, dimensions().width - dockedSidebarWidth(dimensions().width) - 12))
   const collapsedOutput = createMemo(() => {
     if (!props.running) return collapse(output(), 10, maxChars())
     const text = output().slice(-maxChars()).split("\n").slice(-10).join("\n")
@@ -600,7 +601,7 @@ export function DiffView(props                                  ) {
   const dimensions = useTerminalDimensions()
   // Split only when the transcript column itself is wide and both sides have content.
   const view = createMemo(() => {
-    const content = dimensions().width - (dimensions().width > 120 ? 42 : 0) - 8
+    const content = dimensions().width - dockedSidebarWidth(dimensions().width) - 8
     const lines = props.patch.split("\n")
     const removed = lines.some((line) => line.startsWith("-") && !line.startsWith("---"))
     const added = lines.some((line) => line.startsWith("+") && !line.startsWith("+++"))

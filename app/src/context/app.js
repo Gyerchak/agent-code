@@ -18,15 +18,26 @@ export const [showThinking, setShowThinking] = createSignal(config.thinking !== 
 export const [showDetails, setShowDetails] = createSignal(config.showDetails !== false)
 export const [showScrollbar, setShowScrollbar] = createSignal(config.scrollbar === true)
 
-/** Whether the session sidebar is showing at this terminal width (auto: whenever wider than 120 columns, like opencode). */
+// Reserve at least 50 columns for chat. Grow the panel from 30 at 80
+// columns to the full 42 at 120. Smaller windows can open it as an overlay.
+const SIDEBAR_MIN_COLUMNS = 80
+export function sidebarLayout(columns) {
+  const docked = columns >= SIDEBAR_MIN_COLUMNS
+  const width = docked ? Math.min(42, 30 + Math.floor((columns - SIDEBAR_MIN_COLUMNS) * 0.3)) : Math.min(42, columns)
+  const padding = width < 42 ? 1 : 2
+  return { docked, width, padding, content: width - 2 * padding - 1 }
+}
+
 export function sidebarShown(width        ) {
   const open = sidebarOpen()
   if (open !== undefined) return open
-  return (config.sidebarMode ?? "auto") === "auto" && width > 120
+  return (config.sidebarMode ?? "auto") === "auto" && width >= SIDEBAR_MIN_COLUMNS
 }
 
-/** Below this width the sidebar overlays the transcript instead of sitting beside it. */
-export const SIDEBAR_DOCK_WIDTH = 100
+export function dockedSidebarWidth(columns) {
+  const layout = sidebarLayout(columns)
+  return layout.docked && sidebarShown(columns) ? layout.width : 0
+}
 
 export function toggleThinking() {
   const next = !showThinking()

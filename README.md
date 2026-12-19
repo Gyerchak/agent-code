@@ -165,6 +165,9 @@ manual memory edits send no prompt. Model inference and content sent with a futu
   In Settings, **Thinking blocks** shows provider summaries and **Transcript detail** controls folding.
   High detail opens summaries automatically in the terminal. Thinking time measures visible event
   intervals, including concurrent workers. A provider can work silently between updates.
+- **Session sidebar** docks automatically from 80 columns unless you hide it. At 100×30 it uses
+  36 columns. Below 80 columns, open it as an overlay with `/sidebar` or **Ctrl+X B**.
+  Below 24 rows, scroll inside the sidebar to reach the controls.
 - **Sidebar switches** toggle on left-click. Right-click for options or tap **⋯** on the web.
   Access and Remote connect open menus. Ctrl+click Access to copy Agent Code settings.
 - **Schedules** opens with `/schedules`. Choose a weekly stop, resume or break, pick local times and

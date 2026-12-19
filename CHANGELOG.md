@@ -1,5 +1,10 @@
 # Changelog
 
+## v5.44.1 — 2026-12-19
+
+- Dock the session sidebar automatically from 80 columns, including a 100×30 terminal. The sidebar grows with the window and reaches full width at 120 columns.
+- Fit the prompt, file tree, command previews and usage bars to the available space. Compact the header and footer in short windows and allow scrolling to the controls below 24 rows.
+
 ## v5.44.0 — 2026-12-19
 
 - Choose OpenAI models in Orchestrator settings. The Codex worker picker is also available from other tabs when Codex is installed. Each native harness keeps its own model selection, exclusions and task routes.

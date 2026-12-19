@@ -16,8 +16,8 @@ import { config, configRevision } from "../context/config"
 import { appVersion } from "../context/version"
 import { remoteState } from "../context/remote"
 import { harnessById } from "../context/harnesses"
-import { actions, clock } from "../context/app"
-import { dialog } from "../ui/dialog"
+import { actions, clock, sidebarLayout } from "../context/app"
+import { dialog, truncate } from "../ui/dialog"
 import { Spinner } from "../component/spinner"
 import { UsageBar } from "../component/prompt"
 import { displayQuota } from "../context/codexusage"
@@ -25,8 +25,6 @@ import { FileTreeSection } from "../component/filetree"
 import { openChild, TASK_KINDS, taskEntries } from "./session"
 import { Slot } from "../plugin/slots"
 import { pluginStatus } from "../plugin/runtime"
-
-export const SIDEBAR_WIDTH = 42
 
 export const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
 
@@ -134,11 +132,15 @@ export function ContextSection() {
 }
 
 function Meter(props                                             ) {
+  const dimensions = useTerminalDimensions()
+  // Two separators and the widest reading (~99.99%) must fit on one row.
+  const available = () => Math.min(26, sidebarLayout(dimensions().width).content - 9)
+  const label = () => truncate(props.label, Math.max(1, available() - 4))
   return (
     <Show when={props.window}>
       {(w                       ) => (
         <box>
-          <UsageBar label={props.label} window={w()} width={Math.max(4, Math.min(18, 26 - props.label.length))} reset={false} />
+          <UsageBar label={label()} window={w()} width={Math.max(4, Math.min(18, available() - label().length))} reset={false} />
           <Show when={w().intervalTokens && w().resetsAt > clock()}>
             <text fg={theme.textMuted}>~{w().intervalTokens.toLocaleString()} tokens since last % change</text>
           </Show>
@@ -677,9 +679,9 @@ const SIDE_TABS = [
 const [sideTab, setSideTab] = createSignal("session")
 export const nextSideTab = () => setSideTab((id) => SIDE_TABS[(SIDE_TABS.findIndex((tab) => tab.id === id) + 1) % SIDE_TABS.length].id)
 
-function SideTabs() {
+function SideTabs(props) {
   return (
-    <box flexShrink={0} flexDirection="row" gap={1} paddingBottom={1}>
+    <box flexShrink={0} flexDirection="row" gap={1} paddingBottom={props.compact ? 0 : 1}>
       <For each={SIDE_TABS}>
         {(tab) => (
           <box paddingLeft={1} paddingRight={1} backgroundColor={sideTab() === tab.id ? theme.backgroundElement : undefined} onMouseUp={() => setSideTab(tab.id)}>
@@ -693,28 +695,42 @@ function SideTabs() {
   )
 }
 
+function FooterSlot(props) {
+  return (
+    <box flexShrink={0} gap={props.compact ? 0 : 1} paddingTop={1}>
+      <Slot name="sidebar_footer" mode="single_winner" session_id={store.sessionID ?? ""}>
+        <SidebarFooter />
+      </Slot>
+    </box>
+  )
+}
+
 export function Sidebar() {
+  const dimensions = useTerminalDimensions()
+  const layout = createMemo(() => sidebarLayout(dimensions().width))
+  const compact = () => dimensions().height <= 32
+  const scrollFooter = () => dimensions().height < 24
   const title = createMemo(() => store.title ?? "New session")
   return (
     <box
       backgroundColor={theme.backgroundPanel}
-      width={SIDEBAR_WIDTH}
+      width={layout().width}
       height="100%"
       paddingTop={0}
       paddingBottom={0}
-      paddingLeft={2}
-      paddingRight={2}
+      paddingLeft={layout().padding}
+      paddingRight={layout().padding}
     >
-      <box flexShrink={0} paddingRight={2} paddingBottom={1}>
+      <box flexShrink={0} paddingRight={compact() ? 0 : 2} paddingBottom={compact() ? 0 : 1}>
         <Slot name="sidebar_title" mode="single_winner" session_id={store.sessionID ?? ""} title={title()}>
-          <text fg={theme.text} attributes={TextAttributes.BOLD}>
+          <text fg={theme.text} attributes={TextAttributes.BOLD} wrapMode={compact() ? "none" : "word"} truncate={compact()}>
             {title()}
           </text>
         </Slot>
       </box>
-      <SideTabs />
+      <SideTabs compact={compact()} />
       <scrollbox flexGrow={1} minHeight={0} horizontalScrollbarOptions={{ visible: false }} verticalScrollbarOptions={{ visible: false }}>
-        <box flexShrink={0} gap={1} paddingRight={1}>
+        <box flexShrink={0} gap={compact() ? 0 : 1} paddingRight={1}>
           <Switch>
             <Match when={sideTab() === "files"}>
               <FilesSection />
@@ -733,12 +749,13 @@ export function Sidebar() {
             </Match>
           </Switch>
         </box>
+        <Show when={scrollFooter()}>
+          <FooterSlot compact={true} />
+        </Show>
       </scrollbox>
-      <box flexShrink={0} gap={1} paddingTop={1}>
-        <Slot name="sidebar_footer" mode="single_winner" session_id={store.sessionID ?? ""}>
-          <SidebarFooter />
-        </Slot>
-      </box>
+      <Show when={!scrollFooter()}>
+        <FooterSlot compact={compact()} />
+      </Show>
     </box>
   )
 }

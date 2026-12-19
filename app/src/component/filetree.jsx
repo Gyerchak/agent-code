@@ -6,6 +6,7 @@ import path from "node:path"
 import { createEffect, createMemo, createSignal, For, on, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { listFiles } from "../context/files"
+import { sidebarLayout } from "../context/app"
 import { useLayer } from "../context/keymap"
 import { store } from "../context/tabs"
 import { syntax, theme } from "../context/theme"
@@ -200,6 +201,8 @@ function TreeRow(props                                                          
 
 /** Sidebar section: collapsed by default, tree loads when opened. */
 export function FileTreeSection() {
+  const dimensions = useTerminalDimensions()
+  const rowWidth = () => sidebarLayout(dimensions().width).content - 1
   const list = createMemo(() => (sectionOpen() ? rows() : []))
   const changed = createMemo(() => Object.keys(tree.git).length)
   // Pick up edits Claude makes and anything that changed while a turn ran.
@@ -238,7 +241,7 @@ export function FileTreeSection() {
       </box>
       <Show when={sectionOpen()}>
         <Show when={list().length} fallback={<text fg={theme.textMuted}>{tree.loading ? "Loading…" : "No files"}</text>}>
-          <For each={list()}>{(row) => <TreeRow row={row} width={36} />}</For>
+          <For each={list()}>{(row) => <TreeRow row={row} width={rowWidth()} />}</For>
         </Show>
         <text fg={theme.textMuted}>click open · right-click @attach</text>
       </Show>

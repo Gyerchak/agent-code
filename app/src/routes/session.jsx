@@ -3,7 +3,7 @@ import { RGBA, TextAttributes } from "@opentui/core"
 import { spawn } from "node:child_process"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js"
-import { actions, refs, SIDEBAR_DOCK_WIDTH, setSidebarOpen, showScrollbar, showThinking, sidebarShown, transcriptDetail } from "../context/app"
+import { actions, refs, dockedSidebarWidth, setSidebarOpen, showScrollbar, showThinking, sidebarShown, transcriptDetail } from "../context/app"
 import { shortcut } from "../context/keymap"
 import { dialog } from "../ui/dialog"
 import { active, store } from "../context/tabs"
@@ -16,7 +16,7 @@ import { ShellDisplay, ToolView } from "./tools"
 import { AttachmentPreview } from "../component/attachment"
 import { ModBand, ModPanes, ModStatus, modPanesVisible } from "../component/mods"
 import { GoalStatus } from "../component/goal"
-import { Sidebar, SIDEBAR_WIDTH } from "./sidebar"
+import { Sidebar } from "./sidebar"
 import { ElicitationPrompt, PermissionPrompt, QuestionPrompt } from "./permission"
 import { Slot } from "../plugin/slots"
 import { CodeModeView } from "../component/codeterm"
@@ -183,8 +183,9 @@ const TRANSCRIPT_WINDOW = 60
 
 export function Session() {
   const dimensions = useTerminalDimensions()
-  const wide = createMemo(() => dimensions().width > SIDEBAR_DOCK_WIDTH)
-  const sidebarVisible = createMemo(() => sidebarShown(dimensions().width))
+  const dockWidth = createMemo(() => dockedSidebarWidth(dimensions().width))
+  const dockMods = createMemo(() => modPanesVisible() && dimensions().width >= 120 &&
+    dimensions().width - dockWidth() - MOD_PANE_WIDTH >= 50)
   const [awayFromBottom, setAwayFromBottom] = createSignal(false)
   let scroll
   // A subagent opened from its saved log may have no row in the conversation any more: its stand-in then.
@@ -219,8 +220,8 @@ export function Session() {
   const mainColumns = createMemo(
     () =>
       dimensions().width -
-      (sidebarVisible() && wide() ? SIDEBAR_WIDTH : 0) -
-      (modPanesVisible() && wide() && dimensions().width >= 120 ? MOD_PANE_WIDTH : 0) -
+      dockWidth() -
+      (dockMods() ? MOD_PANE_WIDTH : 0) -
       (dimensions().width < 44 ? 2 : 4),
   )
   // opencode's revert: the reverted prompt becomes a banner and everything after it is hidden.
@@ -262,6 +263,7 @@ export function Session() {
       <Show when={!store.codeMode}>
       <box
         flexGrow={1}
+        minWidth={0}
         minHeight={0}
         paddingBottom={1}
         paddingLeft={dimensions().width < 44 ? 1 : 2}
@@ -361,7 +363,7 @@ export function Session() {
               {(part                ) => <SubagentFooter part={part()} />}
             </Match>
             <Match when={true}>
-              <Show when={modPanesVisible() && !(wide() && dimensions().width >= 120)}>
+              <Show when={modPanesVisible() && !dockMods()}>
                 <ModPanes placement="inline" columns={mainColumns()} />
               </Show>
               <ModBand columns={mainColumns()} />
@@ -375,17 +377,17 @@ export function Session() {
         </box>
       </box>
       </Show>
-      <Show when={modPanesVisible() && wide() && dimensions().width >= 120}>
+      <Show when={dockMods()}>
         <box flexShrink={0} width={MOD_PANE_WIDTH} paddingBottom={1}>
           <ModPanes placement="dock" columns={MOD_PANE_WIDTH} />
         </box>
       </Show>
-      <Show when={sidebarVisible() && wide()}>
-        <box flexShrink={0} width={SIDEBAR_WIDTH}>
+      <Show when={dockWidth() > 0}>
+        <box flexShrink={0} width={dockWidth()}>
           <Sidebar />
         </box>
       </Show>
-      <Show when={sidebarVisible() && !wide()}>
+      <Show when={sidebarShown(dimensions().width) && !dockWidth()}>
         <box
           position="absolute"
           top={0}
@@ -394,7 +396,7 @@ export function Session() {
           bottom={0}
           alignItems="flex-end"
           backgroundColor={RGBA.fromInts(0, 0, 0, 70)}
-          onMouseUp={() => setSidebarOpen(false)}
+          onMouseUp={() => setSidebarOpen(undefined)}
         >
           <Sidebar />
         </box>
