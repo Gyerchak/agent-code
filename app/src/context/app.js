@@ -75,6 +75,7 @@ export function toggleScrollbar() {
 
 /** Transcript → app hooks (app.tsx fills them in; it owns the dialogs and the prompt). */
 export const actions = {
+  task: (_entry) => {},
   /** opencode's "Message Actions" for a user message: Revert / Copy / Fork. */
   message: (_id        ) => {},
   /** Choose how long to pause the focused tab. */

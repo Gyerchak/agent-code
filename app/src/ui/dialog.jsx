@@ -350,6 +350,7 @@ export function DialogSelect   (props
       mirrorKey,
       {
         kind: "select",
+        workList: !!props.workList,
         title: plain(props.title),
         filter: store.filter,
         tabs: props.tabs,

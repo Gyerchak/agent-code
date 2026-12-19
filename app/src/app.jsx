@@ -1,4 +1,4 @@
-import { isWorker, workCounts } from "./context/tasklist"
+import { isWorker, workCounts, taskOutput } from "./context/tasklist"
 import { openWeekly } from "./component/weekly"
 import { followupMode, followupModes } from "./context/followups"
 import { freezeEntry, weeklyLabel } from "./context/weekly"
@@ -103,7 +103,7 @@ import { Logo } from "./component/logo"
 import { Prompt, setPromptText, usedText } from "./component/prompt"
 import { displayQuota } from "./context/codexusage"
 import { ModBand, ModStatus } from "./component/mods"
-import { cycleChild, openChild, Session, subagentParts, TASK_KINDS, taskEntries } from "./routes/session"
+import { cycleChild, openChild, Session, TASK_KINDS, taskEntries } from "./routes/session"
 import { dialog, DialogConfirm, DialogHost, DialogPrompt, DialogSelect, setDialogRefocus, truncate } from "./ui/dialog"
 import { toast, ToastHost } from "./ui/toast"
 import { TabBar, tabBarVisible } from "./component/tabs"
@@ -1870,18 +1870,43 @@ function DialogMessage(props                       ) {
   )
 }
 
-/**
- * Tasks of this tab by type (subagents, shells, terminals, monitors…), running first, finished below. The "Show"
- * rows filter by type: Enter adds or removes a type, "only" (or right-click) shows that type alone.
- */
+function TaskDetails(props) {
+  const size = useTerminalDimensions()
+  const entry = createMemo(() => taskEntries().find(row => row.key === props.entry.key))
+  const status = () => !entry() ? "No longer active" : entry().running ? "Running" : entry().failed ? "Failed" : "Finished"
+  const content = createMemo(() => taskOutput(store, entry() ?? props.entry))
+  return (
+    <box paddingLeft={3} paddingRight={3} paddingBottom={1} gap={1}>
+      <box flexDirection="row" gap={2}>
+        <text fg={theme.text} attributes={TextAttributes.BOLD} flexGrow={1} truncate wrapMode="none">
+          {content().command ? "Shell process" : props.entry.title}
+        </text>
+        <text fg={theme.textMuted} flexShrink={0} onMouseUp={() => dialog.pop()}>esc</text>
+      </box>
+      <text fg={entry()?.failed ? theme.error : entry()?.running ? theme.secondary : theme.textMuted}>
+        {[status(), entry()?.detail].filter(Boolean).join(" · ")}
+      </text>
+      <scrollbox maxHeight={Math.max(3, size().height - 12)} stickyScroll stickyStart="bottom">
+        <Show when={content().command}><text fg={theme.primary} wrapMode="word">$ {String(content().command)}</text></Show>
+        <text fg={content().output ? theme.text : theme.textMuted} wrapMode="word">
+          {content().output || (entry()?.running ? "Waiting for output…" : "No recorded output")}
+        </text>
+      </scrollbox>
+    </box>
+  )
+}
+
+/** Keep all launch paths on the same live list, with local filters for each view. */
 function DialogTasks(props) {
   const dimensions = useTerminalDimensions()
-  const tasks = createMemo(() => props.section ? taskEntries().filter((entry) => isWorker(entry) === (props.section === "workers")) : taskEntries())
+  const [section, setSection] = createSignal(props.section ?? "all")
+  const [useSaved, setUseSaved] = createSignal(!props.section)
+  const tasks = createMemo(() => section() === "all" ? taskEntries() : taskEntries().filter(entry => isWorker(entry) === (section() === "workers")))
   const title = createMemo(() => {
     const counts = workCounts(tasks())
     const label = (name, count) => name + " " + count.running + "/" + count.total
-    return [props.section !== "other" && label("Subagents", counts.workers),
-      props.section !== "workers" && label("Tasks", counts.tasks)].filter(Boolean).join(" · ") + " running"
+    return [section() !== "other" && label("Subagents", counts.workers),
+      section() !== "workers" && label("Tasks", counts.tasks)].filter(Boolean).join(" · ") + " running"
   })
   const [localKinds, setLocalKinds] = createSignal()
   const present = createMemo(() => TASK_KINDS.filter((kind) => tasks().some((entry) => entry.kind === kind.id)))
@@ -1889,14 +1914,14 @@ function DialogTasks(props) {
   const shown = () => {
     tick()
     configRevision()
-    if (props.section) return localKinds()
+    if (!useSaved()) return localKinds()
     // A shell-only filter saved in another tab must not make a tab with
     // only Codex workers appear empty, with no way to change the filter.
     const kinds = present().map((kind) => kind.id).filter((kind) => config.taskKinds?.includes(kind))
     return kinds.length ? kinds : undefined
   }
   const setShown = (kinds) => {
-    if (props.section) return setLocalKinds(kinds)
+    if (!useSaved()) return setLocalKinds(kinds)
     config.taskKinds = kinds && kinds.length && kinds.length < TASK_KINDS.length ? kinds : undefined
     saveConfig()
     setTick((value) => value + 1)
@@ -1933,7 +1958,7 @@ function DialogTasks(props) {
             ...(filter ? [{ title: "All types", value: "kind:all", category: "Show", side: false, gutter: <text fg={theme.textMuted}>{" ↺ "}</text> }] : []),
           ]
         : []
-    return [...filters, ...rows]
+    return [...rows, ...filters]
   })
   const only = (option) => {
     if (!option.value.startsWith("kind:") || option.value === "kind:all") return
@@ -1942,9 +1967,17 @@ function DialogTasks(props) {
   return (
     <DialogSelect
       title={title()}
-      memoryKey={"tasks." + (props.section || "all")}
+      memoryKey={"tasks." + section()}
+      workList
+      tabs={[{ key: "all", title: "All" }, { key: "workers", title: "Subagents" }, { key: "other", title: "Tasks" }]}
+      tab={section()}
+      onTab={key => {
+        setUseSaved(false)
+        setLocalKinds(undefined)
+        setSection(key)
+      }}
       options={options()}
-      emptyText={props.section === "workers" ? "No subagents in this session" : "No tasks in this session"}
+      emptyText={section() === "workers" ? "No subagents in this session" : "No tasks in this session"}
       side={{ label: "only", run: only }}
       onSelect={(option) => {
         if (option.value === "kind:all") return setShown(undefined)
@@ -1954,8 +1987,8 @@ function DialogTasks(props) {
           const next = now.includes(kind) ? now.filter((item) => item !== kind) : [...now, kind]
           return setShown(next.length ? next : undefined)
         }
-        dialog.clear()
-        if (option.value.startsWith("agent:")) openChild(option.value.slice(6))
+        const entry = tasks().find(item => item.key === option.value)
+        if (entry) actions.task(entry)
       }}
       actions={store.engine || !tasks().some((entry) => entry.task && entry.running) ? [] : [
         {
@@ -3804,6 +3837,12 @@ export function App() {
     )
   })
   useKeyboard((event          ) => dispatchKey(event))
+  actions.task = entry => {
+    if (entry.part) {
+      dialog.clear()
+      openChild(entry.part)
+    } else dialog.push(() => <TaskDetails entry={entry} />, undefined, "large")
+  }
   actions.pause = () => dialog.push(() => <DialogBreak />)
   actions.message = (id) => dialog.replace(() => <DialogMessage messageID={id} />)
   actions.redo = () =>
@@ -4103,15 +4142,17 @@ export function App() {
       id: "session.child.first",
       title: "Go to first subagent",
       category: "Session",
-      enabled: () => subagentParts().length > 0,
+      enabled: () => taskEntries().some(isWorker) && !dialog.open,
       run: () => {
-        const first = subagentParts()[0]
-        if (first) openChild(first.id)
+        const first = taskEntries().find(entry => entry.part)
+        if (first) openChild(first.part)
+        else runCommand("tasks.workers")
       },
     },
     { id: "session.child.next", title: "Next subagent", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => cycleChild(1) },
     { id: "session.child.prev", title: "Previous subagent", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => cycleChild(-1) },
     { id: "session.parent", title: "Go to parent session", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => openChild(undefined) },
+    { id: "tasks.all", title: "All session work", palette: false, category: "Session", run: () => dialog.replace(() => <DialogTasks section="all" />, undefined, "large") },
     { id: "tasks.workers", title: "Subagents", slash: "workers", category: "Session", run: () => dialog.replace(() => <DialogTasks section="workers" />, undefined, "large") },
     { id: "tasks.other", title: "Background tasks", slash: "background-tasks", category: "Session", run: () => dialog.replace(() => <DialogTasks section="other" />, undefined, "large") },
     { id: "tasks.list", title: "Tasks (subagents and background)", category: "Session", slash: "tasks", slashAliases: ["agents-running", "bashes"], run: () => dialog.replace(() => <DialogTasks />, undefined, "large") },

@@ -1,5 +1,12 @@
 # Changelog
 
+## v5.50.0 — 2026-12-19
+
+- Click Subagents, Tasks or All below the prompt to browse work. Click the down arrow or press Down on an empty prompt to open a worker. Task rows open their available output. The same controls work across harnesses.
+- Keep the sidebar schedule state visible on hover and show actions that fit the available space.
+- Improve still images and video in text terminals with four samples per cell. Use native Kitty or Sixel graphics for stills when supported. Add image zoom, pan and open-original controls.
+- Share confirmed usage readings between windows and boxes on the same login and reset window, including fractional updates and downward corrections. Show up to two decimals and mark local estimates with ~.
+
 ## v5.49.1 — 2026-12-19
 
 - Subagents and Tasks now sit beside the usage limits below the prompt, in the terminal and on the web. Click either count to open its list. Narrow windows put the counts and limits on their own line so the cost and context stay visible.

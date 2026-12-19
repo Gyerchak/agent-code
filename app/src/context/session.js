@@ -2,7 +2,8 @@ import { breakEnd, nextWeekly, weeklyLabel } from "./weekly"
 import { currentClaudeModels } from "./modelpicker"
 import { pathToFileURL } from "node:url"
 import { acpTools } from "./acptools"
-import { linkConversation, memoryEnabled, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
+import { mergeQuota, providerPercent, quotaChannel, quotaLogin } from "./quotasync"
+import { atomicText, linkConversation, memoryEnabled, migrateSelection, openMemories, readConversation, sessionChain, writeConversation } from "./conversations"
 import { pendingMemory, resetMemoryContext, sessionStore } from "../feature-plugins/memorytools"
 import os from "node:os"
 import { findBinary } from "./platform"
@@ -29,7 +30,7 @@ import { config, saveConfig } from "./config"
 import { effectiveLimit, formatLimit, limitChoice } from "./contextlimit"
 import { VARIANT } from "./local"
 import { log } from "./log"
-import { stateDir } from "./paths"
+import { dataDir, stateDir } from "./paths"
 import { prepareClaudeBox } from "./box"
 import { acodeMcpServers } from "./mcp"
 import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, routerEnv, splitModel, workerModelOptions } from "./providers"
@@ -39,7 +40,7 @@ import { codexStats, harnessSessionEngine, nativeHistory } from "./harnesssessio
 import { modelVariants } from "./variants"
 import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
-import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
+import { sharedStateDir, claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
 import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
 import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
 import { codexChildKey, workerTranscript } from "./codexworkers"
@@ -669,7 +670,7 @@ export function relativeTo(cwd        , file        ) {
 
 /** Normalise SDK utilization values (0-1 fractions or 0-100 percentages) to a percentage. */
 function percent(value        ) {
-  return value <= 1 ? Math.round(value * 1000) / 10 : Math.round(value * 10) / 10
+  return value <= 1 ? value * 100 : value
 }
 
 function updateLimitsFromUsage(usage     ) {
@@ -684,7 +685,8 @@ function updateLimitsFromUsage(usage     ) {
   const window = (w     )                              =>
     w && typeof w.utilization === "number"
       ? {
-          utilization: Math.round((w.utilization < 100 && typeof w.utilization_precise === "number" ? w.utilization_precise : w.utilization) * 10) / 10,
+          utilization: providerPercent(w.utilization, w.utilization_precise),
+          observedAt: Date.now(),
           resetsAt: w.resets_at ? Date.parse(w.resets_at) : undefined,
         }
       : undefined
@@ -695,6 +697,7 @@ function updateLimitsFromUsage(usage     ) {
     week: window(usage.rate_limits.seven_day) ?? limits.week,
     updated: Date.now(),
   })
+  shareLimits()
 }
 
 let usageInflight = false
@@ -846,7 +849,7 @@ export async function useLimitReset(auto = false) {
   }
 }
 
-/** Hand what this window knows to every other Agent Code window (they pick it up within ~2 s). */
+/** Hand what this window knows to every other Agent Code window (they pick it up on the next local file tick). */
 function shareLimits() {
   // `offer` as null when there is none: JSON drops undefined, and the other windows would keep a used offer.
   publishPlanUsage({ fiveHour: limits.fiveHour, week: limits.week, all: limits.all, scoped: limits.scoped, rolling: limits.rolling, extra: limits.extra, offer: limits.offer ?? null, resetAt: lastReset || undefined })
@@ -892,8 +895,8 @@ export function liveWindow(window, kind) {
   spendTick()
   if (!window || window.hit || window.utilization >= 100 || (window.resetsAt && window.resetsAt <= Date.now()) || !spendReady()) return window
   let base = readingBase[kind]
-  if (!base || base.utilization !== window.utilization || base.resetsAt !== window.resetsAt) {
-    base = readingBase[kind] = { utilization: window.utilization, resetsAt: window.resetsAt, at: Date.now() }
+  if (!base || base.utilization !== window.utilization || base.resetsAt !== window.resetsAt || base.observedAt !== window.observedAt) {
+    base = readingBase[kind] = { utilization: window.utilization, resetsAt: window.resetsAt, observedAt: window.observedAt, at: window.observedAt ?? Date.now() }
     calibrate(kind, window)
   }
   const per = perPercentOf(kind)
@@ -3268,10 +3271,20 @@ export function createSession(seed             ) {
         baseline = {}
       }
     }
-    const quota = (snapshot) => {
-      if (gen !== generation || oc?.client !== client) return
-      setStore("quota", reconcile(quotaWindows(snapshot)))
+    let quotaSync, latestQuota = 0
+    const applyQuota = windows => {
+      if (gen !== generation || oc?.client !== client || windows === store.quota) return
+      setStore("quota", reconcile(windows, { key: null }))
       if (store.sessionID && !store.booting) checkSchedules()
+    }
+    const quota = (snapshot, observedAt = Date.now()) => {
+      if (gen !== generation || oc?.client !== client || observedAt < latestQuota) return
+      latestQuota = observedAt
+      quotaSync ??= quotaChannel({
+        directory: sharedStateDir, engine: harness.id, login: quotaLogin(harness.id, dataDir), write: atomicText,
+        onChange: meters => applyQuota(mergeQuota(store.quota ?? [], meters)),
+      })
+      applyQuota(quotaSync.publish(quotaWindows(snapshot, observedAt)))
     }
     client = new AcpClient(store.cwd, {
       quota,
@@ -3308,7 +3321,7 @@ export function createSession(seed             ) {
         saveHistory(was)
       },
     }, launch, harness.name)
-    client.proc.once("close", () => bridge?.close())
+    client.proc.once("close", () => { quotaSync?.close(); bridge?.close() })
     oc = { client, agents: new Map(), id: resume ?? "", harness: harness.id, caps: {}, tools, bridge, baseline, contextQueue: [], finishedCompactions: new Set() }
     if (harness.id === "codex") oc.contextWindow = launch.contextWindow
     setStore("localTools", bridge ? tools.map((t) => t.name) : [])
@@ -3477,7 +3490,10 @@ export function createSession(seed             ) {
       rememberSessionEffort(id, store.effort)
       markHarnessSession(harness.id, id)
       // One read subscribes this connection to subsequent quota/status_update events.
-      if (caps.quota) void client.request("quota/status", {}).then(quota).catch((error) => log("quota unavailable", harness.id, String(error)))
+      if (caps.quota) {
+        const requestedAt = Date.now()
+        void client.request("quota/status", {}).then(snapshot => quota(snapshot, requestedAt)).catch(error => log("quota unavailable", harness.id, String(error)))
+      }
       if (resume === id && harness.id === "opencode") void loadOpencodeInfo()
       if (unsent.length) setTimeout(flushUnsent, 0)
     } catch (error) {
@@ -5988,15 +6004,15 @@ export function createSession(seed             ) {
         }
         const key = windowKey(info.rateLimitType)
         if (key && typeof info.utilization === "number") {
-          // Claude Code's live reading (from the response headers) is newer than the last poll: never show less.
+          // Fractional provider readings can correct an earlier estimate or rounded header.
           const value = percent(info.utilization)
           const current = limits[key                       ]
           // A different reset date is a new window (after a reset): take it even though it reads lower.
           const moved = !!resetsAt && !!current?.resetsAt && Math.abs(resetsAt - current.resetsAt) > 60_000
-          if (!current || current.hit || moved || value >= current.utilization || !planExact)
-          {
+          const precise = Math.abs(value - Math.round(value)) > 1e-8
+          if (!current || current.hit || moved || precise || value >= current.utilization || !planExact) {
             // The window object is replaced, not merged: a new (lower) window must not keep the old one's `hit`.
-            setLimits(key                       , reconcile(keepHit(current, { utilization: value, resetsAt: resetsAt ?? current?.resetsAt })))
+            setLimits(key                       , reconcile(keepHit(current, { utilization: value, observedAt: Date.now(), resetsAt: resetsAt ?? current?.resetsAt })))
             shareLimits()
           }
           setLimits("available", true)
@@ -6102,6 +6118,7 @@ export function createSession(seed             ) {
         setStore("tasks", message.task_id, {
           description: message.description,
           type: message.subagent_type ?? message.task_type,
+          worker: !!message.subagent_type || /agent/i.test(message.task_type ?? ""),
           background: message.is_backgrounded,
           toolUseId: message.tool_use_id,
           start: Date.now(),
@@ -6109,6 +6126,7 @@ export function createSession(seed             ) {
         if (message.tool_use_id && message.is_backgrounded)
           updateTool(message.tool_use_id, (part) => {
             part.background = true
+            part.wasBackground = true
           })
         return
       case "task_progress":
@@ -6128,6 +6146,8 @@ export function createSession(seed             ) {
           updateTool(message.tool_use_id, (part) => {
             if (part.background) {
               part.status = message.status === "completed" ? "completed" : "error"
+              part.taskSummary = message.summary
+              part.end = Date.now()
               part.background = false
             }
           })

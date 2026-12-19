@@ -1,3 +1,4 @@
+import { indexedChildren } from "../context/codexusage"
 import { workCounts, subagentTitle, taskEntries as collectTasks } from "../context/tasklist"
 import { followupNotes } from "../context/followups"
 import { transcriptParts } from "../context/transcriptparts"
@@ -44,7 +45,7 @@ export function duration(ms        ) {
   return `${minutes}m ${Math.round(seconds % 60)}s`
 }
 
-export const taskEntries = () => collectTasks(store)
+export const taskEntries = () => collectTasks(store, indexedChildren(store))
 
 // Include indexed Codex threads even when the adapter replayed no Agent tool.
 // A worker changing state should not change its position while cycling.

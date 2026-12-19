@@ -43,16 +43,33 @@ const placeholders = {
 /** The engine the focused tab runs on: Claude Code or another harness (opencode, DeepSeek Harness, Codex). */
 const engineName = () => (store.engine ? (harnessById(store.engine)?.name ?? store.engine) : "Claude Code")
 
-export function WorkSummary(props) {
-  const labels = () => props.labels ?? workLabels(props.counts, props.columns < 28 ? "tiny" : "full")
+function WorkLink(props) {
+  const [hover, setHover] = createSignal(false)
   return (
-    <box flexDirection="row" gap={2} flexShrink={0}>
-      <text fg={props.counts.workers.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.workers")}>
-        {labels()[0]}
-      </text>
-      <text fg={props.counts.tasks.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.other")}>
-        {labels()[1]}
-      </text>
+    <text
+      fg={hover() ? theme.primary : props.running ? theme.secondary : theme.textMuted}
+      attributes={hover() ? TextAttributes.UNDERLINE : 0} wrapMode="none" flexShrink={0}
+      onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)}
+      onMouseUp={event => {
+        if (event.button === 0) runCommand(props.command)
+        if (event.button === 2) runCommand("tasks.all")
+      }}
+    >{props.children}</text>
+  )
+}
+
+export function WorkSummary(props) {
+  const labels = () => props.labels ?? workLabels(props.counts, props.columns < 32 ? "tiny" : "full")
+  return (
+    <box flexDirection="row" gap={props.gap ?? 2} flexShrink={0}>
+      <box flexDirection="row" gap={1} flexShrink={0}>
+        <Show when={props.counts.workers.total > 0}>
+          <WorkLink command="session.child.first" running={props.counts.workers.running}>↓</WorkLink>
+        </Show>
+        <WorkLink command="tasks.workers" running={props.counts.workers.running}>{labels()[0]}</WorkLink>
+      </box>
+      <WorkLink command="tasks.other" running={props.counts.tasks.running}>{labels()[1]}</WorkLink>
+      <WorkLink command="tasks.all">All</WorkLink>
     </box>
   )
 }
@@ -571,6 +588,10 @@ export function Prompt(props                                         ) {
         setText(store.suggestion)
         return true
       }
+      // Down only navigates to work when it cannot move the caret or recall a draft.
+      if (event.name === "down" && !event.ctrl && !event.shift && !event.meta && !event.alt &&
+        !props.home && input.focused && !input.plainText && store_.historyIndex < 0 && !dialog.open &&
+        promptMode() === "normal" && props.work?.workers.total) return runCommand("session.child.first")
       // Up/down move inside the text; up at its very start (or down at its very end while browsing) goes through
       // the prompt history.
       const previous = matchesId(event, "prompt.history.previous")
@@ -818,8 +839,8 @@ export function Prompt(props                                         ) {
 
   function ActivityStrip() {
     return (
-      <box flexDirection="row" columnGap={3} flexWrap="wrap" justifyContent="flex-end" flexShrink={0} width={fit().work?.stacked ? "100%" : undefined}>
-        <Show when={props.work}>{counts => <WorkSummary counts={counts()} labels={fit().work?.labels} />}</Show>
+      <box flexDirection="row" columnGap={fit().work?.separation ?? 3} flexWrap="wrap" justifyContent="flex-end" flexShrink={0} width={fit().work?.stacked ? "100%" : undefined}>
+        <Show when={props.work}>{counts => <WorkSummary counts={counts()} labels={fit().work?.labels} gap={fit().work?.gap} />}</Show>
         <Show when={fit().list.length}>
           <box flexDirection="row" columnGap={2} flexWrap="wrap" justifyContent="flex-end" maxWidth="100%">
             <Index each={fit().list}>{bar => <UsageBar label={bar().label} window={bar().window} reset={fit().mode === "full"} mini={fit().mode === "mini"} />}</Index>
@@ -1200,7 +1221,8 @@ export function usedText(window) {
   const used = barUsed(window)
   if (window.resetsAt && window.resetsAt <= clock()) return "0.0%"
   if (window.hit || used >= 100) return "100%"
-  return window.estimated ? `~${Math.min(99.99, used).toFixed(2)}%` : `${(Math.floor(used * 10) / 10).toFixed(1)}%`
+  const value = Math.min(99.99, used).toFixed(2)
+  return window.estimated ? "~" + value + "%" : value.replace(/0$/, "") + "%"
 }
 
 /** Columns a footer UsageBar takes: "5h ▰▰▰▱▱▱ 42%" and, with `reset`, " 2h13m". */

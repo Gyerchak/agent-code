@@ -20,7 +20,7 @@ import { findBinary, openCommand, spawnOptions } from "./platform"
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
 import { displayQuota, indexedChildren } from "./codexusage"
 import { sessionUsage } from "./apivalue"
-import { taskEntries, workCounts } from "./tasklist"
+import { isWorker, taskEntries, taskOutput, workCounts } from "./tasklist"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
@@ -29,7 +29,7 @@ import { catalog } from "./catalog"
 import { allCommands, runCommand } from "./keymap"
 import { dialog as dialogStack, dialogMirror, mirrorAct } from "../ui/dialog"
 import { createEffect, createRoot, createSignal } from "solid-js"
-import { onSessionEvent } from "./session"
+import { limits as planLimits, onSessionEvent } from "./session"
 import { machine, vc, whisperPython } from "./voice"
 import * as auth from "./remoteauth"
 
@@ -745,6 +745,7 @@ function broadcast(event, data) {
   for (const stream of streams) stream.response.write(line)
 }
 
+const quotaSignatures = new WeakMap()
 function checkChanges() {
   const list = tabs()
   const listSig = list.map((session) => `${session.key}:${session.store.title}:${session.store.status}:${!!session.store.pause}:${session.store.permissions.length}`).join("|")
@@ -753,6 +754,16 @@ function checkChanges() {
     broadcast("tabs", {})
   }
   for (const session of list) {
+    // A provider correction can arrive even when this tab is idle. Invalidate
+    // only the small usage snapshot, without retransmitting the transcript.
+    const s = session.store
+    const meters = s.engine ? s.quota : s.model?.startsWith("opencode-go/") ? Object.values(catalog.go ?? {})
+      : s.model?.includes("/") ? [] : [planLimits.fiveHour, planLimits.week, ...(planLimits.scoped ?? [])]
+    const stamp = (meters ?? []).map(w => [w?.meterId, w?.utilization, w?.resetsAt, w?.hit].join("/")).join("|")
+    if (quotaSignatures.get(session) !== stamp) {
+      quotaSignatures.set(session, stamp)
+      broadcast("usage", { key: session.key })
+    }
     const messages = session.store.messages
     // A held or steered message can sit below a still-streaming reply.
     const last = messages.findLast((message) => message.type === "assistant")
@@ -1723,12 +1734,12 @@ function webTiming(s) {
 function webActivity(s) {
   if (!s) return {}
   const spend = sessionUsage(s)
-  const entries = taskEntries(s)
+  const entries = taskEntries(s, indexedChildren(s))
   const tasks = entries
     .filter((entry) => entry.running || entry.kind === "subagent" || entry.kind === "remote")
     .map(({ key, kind, title, detail, running, failed, model, part, indexed, end }) => ({
       key, kind, title, detail, running, failed, model, saved: !!indexed && !end && !running,
-      worker: !!part && (kind === "subagent" || kind === "remote"),
+      worker: isWorker({ kind }),
     }))
   return { tasks, counts: workCounts(entries), spend: spend && { ...spend, models: undefined } }
 }
@@ -1818,17 +1829,26 @@ async function webApi(request, response, url, parts, who) {
     if (what === "worker") {
       const session = findSession(url.searchParams.get("tab"))
       const s = session?.store
-      const entry = s && taskEntries(s).find((row) => row.key === url.searchParams.get("key"))
-      if (!entry?.part || !["remote", "subagent"].includes(entry.kind))
-        return json(response, 404, { error: "Worker is no longer available" })
+      const entry = s && taskEntries(s, indexedChildren(s)).find((row) => row.key === url.searchParams.get("key"))
+      if (!entry) return json(response, 404, { error: "This work is no longer available" })
+      if (!entry.part) {
+        const { command, output } = taskOutput(s, entry)
+        const text = String(output ?? "")
+        return json(response, 200, {
+          title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
+          command: command && String(command), output: text.slice(-32000), truncated: text.length > 32000, messages: [],
+        })
+      }
       let messages = s.children[entry.part]
       if (!messages?.length && s.engine === "codex" && entry.part.startsWith("acp:")) {
         const row = indexedChildren(s).find((row) => codexChildKey(row.id) === codexChildKey(entry.part))
         if (row) messages = workerTranscript(row)
       }
+      const parent = session.findToolPart(entry.part) ?? s.logParts?.[entry.part]
       return json(response, 200, {
         title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
         saved: !!entry.indexed && !entry.end && !entry.running,
+        output: !messages?.length ? String(parent?.error ?? parent?.output ?? "").slice(-32000) : undefined,
         messages: webMessages(session, messages ?? []),
       })
     }

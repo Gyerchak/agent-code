@@ -1,5 +1,4 @@
-import { indexedChildren } from "./codexusage"
-import { codexChildKey } from "./codexworkers"
+import { codexChildKey } from "./codexworkers.js"
 
 export function isSubagentTool(name) {
   return name === "Task" || name === "Agent"
@@ -84,14 +83,15 @@ function workerEntry(part, row, task, nested) {
 
 /** Merge transcript, live tasks and saved Codex threads once by native worker
  * identity. Keep the actual transcript ID for opening legacy conversations. */
-export function taskEntries(store, indexed = indexedChildren(store)) {
+export function taskEntries(store, indexed = []) {
   const keyOf = (id) => store.engine === "codex" && id?.startsWith("acp:") ? codexChildKey(id) : id
   const live = new Map(Object.entries(store.tasks ?? {}).map(([id, task]) => [keyOf(task.toolUseId || id), { id, task }]))
   const rows = new Map(indexed.map((row) => [codexChildKey(row.id), row]))
   const workers = new Map()
   const entries = []
   for (const message of store.messages) {
-    if (message.type === "shell") entries.push({ kind: "terminal", key: "shell:" + message.id, title: "! " + message.command, running: !!message.running })
+    if (message.type === "shell") entries.push({ kind: "terminal", key: "shell:" + message.id, title: "! " + short(message.command),
+      running: !!message.running, failed: !message.running && !!message.exitCode, detail: message.exitCode != null ? "exit " + message.exitCode : undefined })
     if (message.type !== "assistant") continue
     for (const part of message.parts) {
       if (part.type !== "tool") continue
@@ -99,13 +99,14 @@ export function taskEntries(store, indexed = indexedChildren(store)) {
         workers.set(keyOf(part.id), part)
         continue
       }
-      const kind = part.name === "Bash" && (part.input?.run_in_background || part.background) ? "shell"
+      const kind = part.name === "Bash" && (part.input?.run_in_background || part.background || part.wasBackground || live.has(part.id)) ? "shell"
         : part.name === "Monitor" ? "monitor" : /workflow/i.test(part.name) ? "workflow" : undefined
       if (!kind) continue
       const title = kind === "shell" ? "$ " + String(part.input?.command ?? "").split("\n")[0] : String(part.input?.description ?? part.input?.name ?? part.name)
       entries.push({
         kind, key: "tool:" + part.id, title: title.slice(0, 120), running: working(part) || live.has(part.id),
-        failed: part.status === "error", detail: kind === "shell" ? short(part.input?.description) : undefined,
+        failed: part.status === "error" || !!part.result?.exitCode,
+        detail: short(part.taskSummary || part.childTitle || part.input?.description),
         task: live.get(part.id)?.id,
       })
       live.delete(part.id)
@@ -120,8 +121,28 @@ export function taskEntries(store, indexed = indexedChildren(store)) {
     live.delete(key)
   }
   for (const { id, task } of live.values()) {
-    entries.push({ kind: kindOf(task.type), key: "task:" + id, title: task.description || task.type || "Task", running: true, detail: task.type, task: id })
+    entries.push({ kind: task.worker ? "subagent" : kindOf(task.type), key: "task:" + id, title: task.description || task.type || "Task", running: true, detail: task.type, task: id })
   }
   entries.forEach((entry, order) => { entry.order = order })
   return entries.sort((a, b) => Number(b.running) - Number(a.running))
+}
+
+// Look up output only when an entry is opened. Do not copy entire logs into
+// the footer or the regular web usage snapshot.
+export function taskOutput(store, entry) {
+  if (entry.key.startsWith("shell:")) {
+    const shell = store.messages.find(m => m.type === "shell" && m.id === entry.key.slice(6))
+    return { command: shell?.command, output: shell?.output }
+  }
+  const toolId = entry.key.startsWith("tool:") ? entry.key.slice(5) : store.tasks?.[entry.task]?.toolUseId
+  if (toolId) {
+    for (const msg of store.messages) {
+      const part = msg.parts?.find(p => p.type === "tool" && p.id === toolId)
+      if (part) return {
+        command: part.input?.command,
+        output: [...new Set([part.output, part.taskSummary, part.error].filter(Boolean))].join("\n"),
+      }
+    }
+  }
+  return { output: store.tasks?.[entry.task]?.description }
 }

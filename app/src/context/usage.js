@@ -5,6 +5,8 @@ import path from "node:path"
 import crypto from "node:crypto"
 import { log } from "./log"
 import { stateDir } from "./paths"
+import { atomicText } from "./conversations"
+import { loginStamp, providerPercent } from "./quotasync"
 
 // ---------------------------------------------------------------------------
 // Exact plan usage from Anthropic (the same endpoint Claude Code's /usage reads).
@@ -128,9 +130,9 @@ async function accessToken()                              {
   }
 }
 
-function window(raw     )                         {
+function window(raw, observedAt) {
   if (!raw || typeof raw.utilization !== "number") return undefined
-  return { utilization: Math.round(raw.utilization * 10) / 10, resetsAt: raw.resets_at ? Date.parse(raw.resets_at) : undefined }
+  return { utilization: providerPercent(raw.utilization, raw.utilization_precise), observedAt, resetsAt: raw.resets_at ? Date.parse(raw.resets_at) : undefined }
 }
 
 /**
@@ -149,15 +151,15 @@ export const sharedStateDir = sharedDir
 
 function readShared()         {
   try {
-    return JSON.parse(readFileSync(sharedFile, "utf8"))
+    const data = JSON.parse(readFileSync(sharedFile, "utf8"))
+    return data.stamp === loginStamp(credentialsFile()) ? data : {}
   } catch {
     return {}
   }
 }
 function writeShared(shared        ) {
   try {
-    mkdirSync(sharedDir, { recursive: true })
-    writeFileSync(sharedFile, JSON.stringify(shared))
+    atomicText(sharedFile, JSON.stringify({ ...shared, stamp: loginStamp(credentialsFile()) }))
   } catch {}
 }
 
@@ -170,11 +172,19 @@ export function publishPlanUsage(usage           ) {
   const shared = readShared()
   // The last 5-hour reset stays in the file (a window that hasn't heard of it yet must not drop it for the others).
   const resetAt = Math.max(usage.resetAt ?? 0, shared.usage?.resetAt ?? 0) || undefined
-  writeShared({ ...shared, time: Date.now(), usage: { ...usage, resetAt } })
+  const next = { ...usage, resetAt }
+  // An unrelated live event (e.g. weekly usage) cannot roll back a newer
+  // reading of the other meter written by a different window.
+  for (const key of ["fiveHour", "week"]) {
+    const prior = shared.usage?.[key]
+    if (prior?.observedAt > (next[key]?.observedAt ?? 0) && prior.resetsAt > Date.now() &&
+        !next[key]?.hit && !(key === "fiveHour" && usage.resetAt > (shared.usage?.resetAt ?? 0))) next[key] = prior
+  }
+  writeShared({ ...shared, time: Math.max(Date.now(), (shared.time ?? 0) + 1), usage: next })
 }
 
 /**
- * Call `fn` whenever another Agent Code window writes new numbers to the shared file (checked every 2 s), so every
+ * Call `fn` whenever another Agent Code window writes new numbers to the shared file (checked every 250 ms), so every
  * window shows the same usage within seconds instead of at its own next 2-minute poll.
  */
 export function onSharedPlanUsage(fn                            ) {
@@ -185,7 +195,7 @@ export function onSharedPlanUsage(fn                            ) {
     seen = shared.time
     fn(shared.usage)
   }
-  watchFile(sharedFile, { interval: 2000, persistent: false }, changed)
+  watchFile(sharedFile, { interval: 250, persistent: false }, changed)
   return () => unwatchFile(sharedFile, changed)
 }
 
@@ -204,6 +214,7 @@ export async function fetchPlanUsage(force = false, maxAge = 100_000)           
     // Backing off: a result up to 15 minutes old is still better than the partial stream events.
     return shared.usage && shared.time && Date.now() - shared.time < 15 * 60_000 ? shared.usage : undefined
   }
+  const stamp = loginStamp(credentialsFile())
   const token = await accessToken()
   if (!token) return undefined
   try {
@@ -211,14 +222,16 @@ export async function fetchPlanUsage(force = false, maxAge = 100_000)           
       headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json" },
       signal: AbortSignal.timeout(15_000),
     })
+    if (stamp !== loginStamp(credentialsFile())) return undefined
     if (response.status === 429) {
       const retry = Number(response.headers.get("retry-after"))
       backoff = Math.min(15 * 60_000, backoff ? backoff * 2 : 2 * 60_000)
       pausedUntil = Date.now() + (retry > 0 ? retry * 1000 : backoff)
       log("plan usage rate limited until", new Date(pausedUntil).toISOString())
       // Read again: the token and the request took a while, another window may have written newer numbers.
-      writeShared({ ...readShared(), pausedUntil })
-      return shared.usage && shared.time && Date.now() - shared.time < 15 * 60_000 ? shared.usage : undefined
+      const latest = readShared()
+      writeShared({ ...latest, pausedUntil })
+      return latest.usage && latest.time && Date.now() - latest.time < 15 * 60_000 ? latest.usage : undefined
     }
     if (!response.ok) {
       log("plan usage http", response.status)
@@ -226,10 +239,12 @@ export async function fetchPlanUsage(force = false, maxAge = 100_000)           
     }
     backoff = 0
     const body      = await response.json()
+    if (stamp !== loginStamp(credentialsFile())) return undefined
+    const observedAt = Date.now()
     const all               = []
     for (const [key, raw] of Object.entries     (body ?? {})) {
       if (/^(five_hour|seven_day)/.test(key)) {
-        const w = window(raw)
+        const w = window(raw, observedAt)
         // Per-model weekly windows (seven_day_opus, …; seven_day_overage_included is Fable's, as in session.js) hold
         // only tabs on that model, like the scoped ones below.
         const model = key === "seven_day_overage_included" ? "fable" : key.match(/^seven_day_(opus|sonnet|haiku|fable)$/)?.[1]
@@ -243,7 +258,7 @@ export async function fetchPlanUsage(force = false, maxAge = 100_000)           
     ;(body?.limits ?? []).forEach((item, index) => {
       if (typeof item?.percent !== "number") return
       const model = item.kind === "weekly_scoped" ? item.scope?.model?.display_name || undefined : undefined
-      const entry = { utilization: item.percent, resetsAt: item.resets_at ? Date.parse(item.resets_at) : undefined, ...(model ? { model } : {}) }
+      const entry = { utilization: providerPercent(item.percent, item.percent_precise), observedAt, resetsAt: item.resets_at ? Date.parse(item.resets_at) : undefined, ...(model ? { model } : {}) }
       all.push(entry)
       if (model) {
         const share = shares.find((s) => s?.limit_index === index)
@@ -253,10 +268,11 @@ export async function fetchPlanUsage(force = false, maxAge = 100_000)           
     // A 5-hour window (or a "session" limit) says the plan has a rolling limit. Its absence proves nothing on its own:
     // the API leaves the window out now and then (e.g. before the window's first use) — unknown, not "none".
     const rolling = !!body.five_hour || (body?.limits ?? []).some((item) => item?.kind === "session") ? true : undefined
-    const usage = { fiveHour: window(body.five_hour), week: window(body.seven_day), extra: extra(body), all, scoped, rolling }
+    const usage = { fiveHour: window(body.five_hour, observedAt), week: window(body.seven_day, observedAt), extra: extra(body), all, scoped, rolling }
     // A 5-hour reset published meanwhile stays (the other windows may not have read it yet).
-    const resetAt = readShared().usage?.resetAt
-    writeShared({ time: Date.now(), fetched: Date.now(), usage: resetAt ? { ...usage, resetAt } : usage })
+    const previous = readShared()
+    const resetAt = previous.usage?.resetAt
+    writeShared({ time: Math.max(observedAt, (previous.time ?? 0) + 1), fetched: observedAt, usage: resetAt ? { ...usage, resetAt } : usage })
     return usage
   } catch (error) {
     log("plan usage error", error)

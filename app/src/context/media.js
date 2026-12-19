@@ -7,7 +7,7 @@ import { log } from "./log"
 
 // ---------------------------------------------------------------------------
 // Media in the transcript: stills, looping video/GIF frames and looping sound, through ffmpeg/ffprobe and
-// mpv (ffplay as a fallback). A frame is drawn with half blocks (▀): one cell is one pixel wide and two tall.
+// mpv (ffplay as a fallback). Inline previews use four colour samples per terminal cell.
 // ---------------------------------------------------------------------------
 
 export const VIDEO = {
@@ -74,15 +74,18 @@ function run(command, args) {
 export async function probe(file) {
   const ffprobe = tool("ffprobe")
   if (!ffprobe) return undefined
-  const out = await run(ffprobe, ["-v", "error", "-show_entries", "stream=codec_type,width,height,avg_frame_rate,nb_frames:stream_disposition=attached_pic:format=duration", "-of", "json", file])
+  const out = await run(ffprobe, ["-v", "error", "-show_entries", "stream=index,codec_type,width,height,avg_frame_rate,nb_frames:stream_disposition=attached_pic:stream_side_data=rotation:format=duration", "-of", "json", file])
   try {
     const json = JSON.parse(String(out))
     const video = json.streams?.find((stream) => stream.codec_type === "video" && !stream.disposition?.attached_pic)
     const cover = json.streams?.find((stream) => stream.codec_type === "video" && stream.disposition?.attached_pic)
     const [num, den] = String(video?.avg_frame_rate ?? "0/1").split("/").map(Number)
+    const stream = video ?? cover
+    const rotated = stream?.side_data_list?.some((data) => Math.abs(data.rotation % 180) === 90)
     return {
-      width: video?.width ?? cover?.width,
-      height: video?.height ?? cover?.height,
+      width: rotated ? stream.height : stream?.width,
+      height: rotated ? stream.width : stream?.height,
+      stream: stream?.index,
       duration: Number(json.format?.duration) || undefined,
       fps: den ? num / den : undefined,
       frames: Number(video?.nb_frames) || undefined,
@@ -114,7 +117,7 @@ const RGBA_IN = "format=rgba,premultiply=inplace=1"
  * else its waveform (RGB). Scaled by plain area averaging: no sharpening and no blur, which drew bright halos
  * ("glow") around shapes and stacked on top of each other.
  */
-export async function stillFrame(file, info, columns, rows, { at, audio = false } = {}) {
+export async function stillFrame(file, info, columns, rows, { at, audio = false, crop, quadrants = false } = {}) {
   const ffmpeg = tool("ffmpeg")
   if (!ffmpeg) return undefined
   if (audio && !info?.hasCover) {
@@ -123,11 +126,12 @@ export async function stillFrame(file, info, columns, rows, { at, audio = false 
     const out = await run(ffmpeg, ["-v", "error", "-i", file, "-filter_complex", filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
     return out?.length >= w * h * 3 ? { w, h, rgb: out } : undefined
   }
-  const { w, h } = fit(info?.width, info?.height, columns, rows)
-  const filters = [RGBA_IN, `scale=${w}:${h}:flags=area`, "format=rgba"].join(",")
+  const { w, h } = quadrants ? { w: columns * 2, h: rows * 2 } : fit(info?.width, info?.height, columns, rows)
+  const region = crop && `crop=${crop.width}:${crop.height}:${crop.left}:${crop.top}:exact=1`
+  const filters = [region, RGBA_IN, `scale=${w}:${h}:flags=area`, "format=rgba"].filter(Boolean).join(",")
   const seek = at !== undefined && info?.duration ? ["-ss", String(Math.min(at, Math.max(0, info.duration - 0.1)))] : []
-  const out = await run(ffmpeg, ["-v", "error", ...seek, "-i", file, "-map", "0:v:0", "-frames:v", "1", "-vf", filters, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
-  return out?.length >= w * h * 4 ? { w, h, rgb: out.subarray(0, w * h * 4), channels: 4, alpha: "pre" } : undefined
+  const out = await run(ffmpeg, ["-v", "error", ...seek, "-i", file, "-map", "0:" + (info?.stream ?? "v:0"), "-frames:v", "1", "-vf", filters, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+  return out?.length >= w * h * 4 ? { w, h, rgb: out.subarray(0, w * h * 4), channels: 4, alpha: "pre", quadrants } : undefined
 }
 
 const children = new Set()
@@ -143,13 +147,13 @@ function track(child) {
 }
 
 /** Decode a video/GIF in a loop at its own pace, handing each w×h premultiplied RGBA frame to `onFrame`; returns stop(). */
-export function playFrames(file, w, h, onFrame, fps = 15) {
+export function playFrames(file, w, h, onFrame, fps = 15, stream = "v:0") {
   const ffmpeg = tool("ffmpeg")
   if (!ffmpeg) return () => {}
   const child = track(
     spawn(
       ffmpeg,
-      ["-v", "error", "-stream_loop", "-1", "-re", "-i", file, "-map", "0:v:0", "-an", "-vf", `fps=${fps},${RGBA_IN},scale=${w}:${h}:flags=area,format=rgba`, "-f", "rawvideo", "-pix_fmt", "rgba", "-"],
+      ["-v", "error", "-stream_loop", "-1", "-re", "-i", file, "-map", "0:" + stream, "-an", "-vf", `fps=${fps},${RGBA_IN},scale=${w}:${h}:flags=area,format=rgba`, "-f", "rawvideo", "-pix_fmt", "rgba", "-"],
       { stdio: ["ignore", "pipe", "ignore"] },
     ),
   )
@@ -165,7 +169,10 @@ export function playFrames(file, w, h, onFrame, fps = 15) {
     }
     if (last) onFrame(Buffer.from(last))
   })
-  return () => child.kill("SIGKILL")
+  return () => {
+    child.stdout.removeAllListeners("data")
+    child.kill("SIGKILL")
+  }
 }
 
 /** Play a file's sound in a loop (mpv, else ffplay); returns stop(). */

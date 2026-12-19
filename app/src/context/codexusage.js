@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { readdir, readFile, stat } from "node:fs/promises"
 import { atomicText } from "./conversations"
-import { stateDir } from "./paths"
+import { sharedStateDir } from "./usage"
+import { loginStamp, quotaLogin, providerPercent } from "./quotasync"
 import { meterValue } from "./meter-motion"
 import { codexChildRows } from "./harnesssessions"
 import { descendants, workerRows } from "./codexworkers"
@@ -11,7 +12,7 @@ import { createSignal } from "solid-js"
 import { harnessHome } from "./harnesshome"
 import { codexUsage } from "./transcripts"
 
-// Codex reports whole percentages. Interpolate only inside the current percentage
+// Some Codex endpoints report whole percentages. Interpolate only inside the current percentage
 // point, from completed inferences in this window's CODEX_HOME. Never feed an
 // estimate back into the harness, pause logic or the provider's quota snapshot.
 const root = harnessHome("codex")
@@ -51,7 +52,10 @@ let active = []
 
 // One small aggregate per store, shared by windows and boxes. No session ids,
 // paths, prompts, tool data or individual transcript entries leave their store.
-const directory = path.join(process.env.ACODE_SHARED_STATE || stateDir, "codex-meters")
+const directory = path.join(sharedStateDir, "codex-meters")
+const login = quotaLogin("codex")
+let currentLogin = loginStamp(login)
+let since = 0
 const filename = createHash("sha256").update(root).digest("hex").slice(0, 20) + ".json"
 let lastSaved
 let local = new Map()
@@ -91,7 +95,8 @@ async function share() {
   try {
     if (!lastSaved && local.size) {
       try {
-        const prior = new Map(JSON.parse(await readFile(path.join(directory, filename), "utf8")))
+        const previousData = JSON.parse(await readFile(path.join(directory, filename), "utf8"))
+        const prior = new Map(previousData.stamp === loginStamp(login) ? previousData.meters : [])
         for (const [key, s] of local) {
           const previous = matching(prior, key)
           if (!s.steps.length && previous?.per > 0) {
@@ -101,14 +106,19 @@ async function share() {
         }
       } catch {}
     }
-    const data = JSON.stringify([...local])
+    const stamp = loginStamp(login)
+    if (stamp !== currentLogin) return
+    const data = JSON.stringify({ stamp, meters: [...local] })
     if (data !== lastSaved && (local.size || lastSaved)) {
       atomicText(path.join(directory, filename), data)
       lastSaved = data
     }
     for (const file of await readdir(directory)) {
       if (file === filename || !/^[a-f0-9]{20}\.json$/.test(file)) continue
-      try { merge(JSON.parse(await readFile(path.join(directory, file), "utf8"))) } catch {}
+      try {
+        const data = JSON.parse(await readFile(path.join(directory, file), "utf8"))
+        if (data.stamp === stamp) merge(data.meters)
+      } catch {}
     }
   } catch {}
   publish(combined)
@@ -149,7 +159,7 @@ async function ingest(file) {
   state.offset = offset
   for (const [timestamp, total, last, primary, secondary] of rows) {
     const time = Date.parse(timestamp)
-    if (!Number.isFinite(time)) continue
+    if (!Number.isFinite(time) || time < since) continue
     // Limit-only notifications can repeat the last usage, and a fork may
     // inherit large cumulative totals. Only bill the last new inference.
     const count = total?.total_tokens
@@ -164,8 +174,8 @@ async function ingest(file) {
     if (!Number.isFinite(units) || units < 0) continue
     for (const [id, meter] of [["primary", primary], ["secondary", secondary]]) {
       const reset = meter?.resets_at * 1000
-      const used = meter?.used_percent
-      if (!(reset > Date.now()) || !Number.isInteger(used) || used < 0 || used > 100) continue
+      const used = providerPercent(meter?.used_percent, meter?.used_percent_precise)
+      if (!(reset > Date.now()) || !Number.isFinite(used) || used < 0 || used > 100) continue
       state.events.push({ key: id + "/" + reset, time, used, units, tokens: input + output })
     }
   }
@@ -189,6 +199,14 @@ function calculate() {
     let s = matching(result, key)
     if (!s) {
       result.set(key, { used, time, changedAt: time, units: 0, tokens: 0, steps: [] })
+      continue
+    }
+    if (!Number.isInteger(used) || !Number.isInteger(s.used)) {
+      // A precise reading starts a new baseline, including downward revisions.
+      s.used = used
+      s.changedAt = s.time = time
+      s.tokens = s.units = 0
+      s.anchored = false
       continue
     }
     if (used < s.used) continue
@@ -229,6 +247,16 @@ export function startCodexLedger(activity, tabs) {
       started = false
       return
     }
+    const stamp = loginStamp(login)
+    if (stamp !== currentLogin) {
+      currentLogin = stamp
+      since = Date.now()
+      files.clear()
+      local.clear()
+      publish(new Map())
+      listed = 0
+      lastSaved = undefined
+    }
     try {
       const refresh = Date.now() - listed > (running || indexed().some(row => row.running) ? 1000 : 8000)
       if (refresh) {
@@ -246,8 +274,9 @@ export function startCodexLedger(activity, tabs) {
       if (changed || refresh) calculate()
       if (changed || refresh || Date.now() - lastShared > 900) await share()
     } catch {
-      // The state DB may not exist yet or may be locked by Codex.
+      // A new/locked SQLite store should still see other windows.
       listed = Date.now()
+      if (Date.now() - lastShared > 900) await share()
     }
     setTimeout(tick, running ? 200 : 1100).unref?.()
   }
@@ -259,15 +288,14 @@ export function displayQuota(store, animate = true) {
   if (store.engine !== "codex") return quota
   const latest = samples()
   return quota.map((meter) => {
-    if (!meter.primary || !(meter.resetsAt > Date.now()) || !Number.isInteger(meter.utilization) || meter.utilization >= 100) return meter
+    if (!meter.primary || !(meter.resetsAt > Date.now())) return meter
     const key = meter.meterId + "/" + meter.resetsAt
     const s = matching(latest, key)
     if (!s) return meter
-    // Another tab can receive a new whole reading first. An ACP correction
-    // always wins over a prior local record from that same window.
-    if (s.used !== meter.utilization && (s.used < meter.utilization || s.changedAt <= meter.observedAt)) return meter
+    // A precise provider reading replaces interpolation immediately.
+    if (s.used !== meter.utilization && s.changedAt <= meter.observedAt) return meter
     const base = s.used === meter.utilization ? meter : { ...meter, utilization: s.used }
-    if (s.used >= 100) return base
+    if (s.used >= 100 || !Number.isInteger(s.used)) return base
     // Drop the provisional output as soon as the inference appears on disk
     // or an ACP usage_update retires it, whichever happens first.
     const stream = store.codexStream?.since > s.time ? store.codexStream : undefined

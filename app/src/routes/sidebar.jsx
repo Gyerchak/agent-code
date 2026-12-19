@@ -1,5 +1,5 @@
 import { workCounts } from "../context/tasklist"
-import { PlanRow } from "../component/control-row"
+import { ControlHint, PlanRow } from "../component/control-row"
 import { TextAttributes } from "@opentui/core"
 import { accessEngineName } from "../context/access"
 import { scheduleControls, showFableControls } from "../context/controls"
@@ -8,7 +8,7 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js"
 import { catalog, planTitle } from "../context/catalog"
 import { providerKind } from "../context/providers"
-import { describeEntry, fableFallback, fableUpgrade, limits, liveWindow, orchestrator, scheduleOf, subagentRouting, untilText, whenText } from "../context/session"
+import { fableFallback, fableUpgrade, limits, liveWindow, orchestrator, subagentRouting } from "../context/session"
 import { active, store } from "../context/tabs"
 import { theme, syntax } from "../context/theme"
 import { runCommand } from "../context/keymap"
@@ -23,7 +23,7 @@ import { UsageBar } from "../component/prompt"
 import { displayQuota } from "../context/codexusage"
 import { amountText, apiAmount, sessionUsage, tokenText } from "../context/apivalue"
 import { FileTreeSection } from "../component/filetree"
-import { openChild, TASK_KINDS, taskEntries } from "./session"
+import { TASK_KINDS, taskEntries } from "./session"
 import { Slot } from "../plugin/slots"
 import { pluginStatus } from "../plugin/runtime"
 
@@ -294,7 +294,7 @@ export function TasksSection(props) {
               </Show>
               <For each={group.items}>
                 {(entry) => (
-                  <box flexShrink={0} onMouseUp={() => (entry.part ? openChild(entry.part) : runCommand("tasks.list"))}>
+                  <box flexShrink={0} onMouseUp={() => actions.task(entry)}>
                     <box flexDirection="row" gap={1}>
                       <Show when={entry.running} fallback={<text flexShrink={0} fg={entry.failed ? theme.error : theme.textMuted}>{entry.failed ? "✗" : entry.indexed && !entry.end ? "◇" : "✓"}</text>}>
                         <Spinner color={entry.kind === "subagent" || entry.kind === "remote" ? theme.secondary : theme.textMuted} />
@@ -469,25 +469,10 @@ export function PluginsSection() {
   )
 }
 
-const clockTime = (ms) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-
-/** One of the schedule rows (context/controls.js: the web app shows the same). */
+/** The same schedule data drives the terminal and the web controls. */
 function ControlRow(props) {
-  const row = () => (clock(), configRevision(), scheduleControls(store).find((item) => item.id === props.id))
-  return (
-    <PlanRow
-      icon={row().icon}
-      on={row().on}
-      highlight={row().highlight}
-      color={theme[row().color] ?? theme.warning}
-      label={row().label}
-      extra={row().extra}
-      hint={row().hint}
-      click={row().click}
-      right={row().right}
-      ctrl={row().ctrl}
-    />
-  )
+  const row = createMemo(() => (clock(), configRevision(), scheduleControls(store).find((item) => item.id === props.id)))
+  return <PlanRow {...row()} color={theme[row().color] ?? theme.warning} />
 }
 
 /** Schedules: how much is planned for this tab; click to toggle, right click to edit. */
@@ -501,31 +486,20 @@ export const PauseBar = () => <ControlRow id="break" />
 
 /** One switch row of the sidebar's footer: a click runs `toggle`, a right click `settings`. */
 function SwitchRow(props) {
-  const [hover, setHover] = createSignal(false)
   return (
-    <box
-      flexShrink={0}
-      paddingLeft={1}
-      backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-      onMouseOver={() => setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={(event) => runCommand(event?.button === 2 ? props.settings : props.toggle)}
-    >
-      <text fg={props.on ? theme.text : theme.textMuted} wrapMode="none" truncate>
-        <span style={{ fg: props.on ? theme.success : theme.textMuted }}>{props.on ? "◉" : "○"}</span>
-        {"  " + props.label}
-        <Show when={hover()}>
-          <span style={{ fg: theme.textMuted }}>{` (right click: ${props.hint ?? "settings"})`}</span>
-        </Show>
-      </text>
-    </box>
+    <PlanRow
+      icon={props.on ? "◉" : "○"}
+      color={theme.success}
+      on={props.on}
+      label={props.label}
+      shortLabel={props.shortLabel}
+      action={`Left ${props.on ? "off" : "on"} · Right ${props.option ?? "settings"}`}
+      click={props.toggle}
+      right={props.settings}
+    />
   )
 }
 
-/**
- * Auto-resume, right below the pause bar: a click turns it on or off (default on), a right click switches between
- * resuming all waiting tabs at once and one at a time (the same as Settings → "Auto resume" / "Resume").
- */
 export function AutoResumeToggle() {
   const on = () => (configRevision(), config.autoResume !== false)
   const one = () => (configRevision(), config.autoResumeMode === "one")
@@ -533,7 +507,8 @@ export function AutoResumeToggle() {
     <SwitchRow
       on={on()}
       label={on() ? `Auto-resume on · ${one() ? "one at a time" : "all tabs"}` : "Auto-resume off"}
-      hint="options"
+      shortLabel={on() ? "Auto-resume · " + (one() ? "one tab" : "all tabs") : "Auto-resume off"}
+      option="mode"
       toggle="auto.resume.toggle"
       settings="auto.resume.mode"
     />
@@ -569,12 +544,12 @@ export function FableReturnToggle() {
 
 export function OrchestratorToggle() {
   const on = () => (configRevision(), config.subagents !== false && orchestrator().enabled)
-  const routing = () => (configRevision(), subagentRouting().enabled)
+  const routing = () => (configRevision(), config.subagents !== false && subagentRouting().enabled)
   return (
     <SwitchRow
       on={on()}
       label={`Orchestrator mode ${on() ? "on" : "off"}${routing() ? " · routing on" : ""}`}
-      hint="options"
+      shortLabel={`Orchestrator ${on() ? "on" : "off"}`}
       toggle="orchestrator.toggle"
       settings="orchestrator.settings"
     />
@@ -591,48 +566,18 @@ export function RemoteRow() {
   const typing = () => live().clients.find((client) => client.lastInput && clock() - client.lastInput < 5000)
   const label = () =>
     live().running ? `Remote server · ${live().clients.length} connected${typing() ? ` · ⇄ ${typing().name} typing` : ""}` : "Remote server off"
-  return <SwitchRow on={live().running} label={label()} hint="settings, pairing code" toggle="remote.toggle" settings="remote.settings" />
+  const compact = () => typing() ? `⇄ ${typing().name} typing` : `Remote · ${live().clients.length} connected`
+  return <SwitchRow on={live().running} label={label()} shortLabel={compact()} toggle="remote.toggle" settings="remote.settings" />
 }
 
 /** Remote connect: control another computer's Agent Code from this terminal. */
 export function RemoteConnectRow() {
-  const [hover, setHover] = createSignal(false)
-  return (
-    <box flexShrink={0} paddingLeft={1} backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel} onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)} onMouseUp={() => runCommand("remote.connect")}>
-      <text fg={theme.textMuted} wrapMode="none" truncate>
-        <span style={{ fg: theme.primary }}>⇄</span>
-        {"  Remote connect"}
-        <Show when={hover()}>
-          <span style={{ fg: theme.textMuted }}> (another computer)</span>
-        </Show>
-      </text>
-    </box>
-  )
+  return <PlanRow icon="⇄" accent label="Remote connect" action="Connect to another PC" click="remote.connect" right="remote.connect" />
 }
 
-/**
- * Access settings of the tab's harness, right above the harness line: a click opens them (a tab per harness), a Ctrl+click copies them to the other harnesses (after a yes/no, with the harnesses to pick).
- */
 export function AccessRow() {
-  const [hover, setHover] = createSignal(false)
-  return (
-    <box
-      flexShrink={0}
-      paddingLeft={1}
-      backgroundColor={hover() ? theme.backgroundElement : theme.backgroundPanel}
-      onMouseOver={() => setHover(true)}
-      onMouseOut={() => setHover(false)}
-      onMouseUp={(event) => runCommand(event?.modifiers?.ctrl ? "access.sync" : "access.settings")}
-    >
-      <text fg={theme.text} wrapMode="none" truncate>
-        <span style={{ fg: theme.primary }}>⚙</span>
-        {`  Access · ${accessEngineName(store)}`}
-        <Show when={hover()}>
-          <span style={{ fg: theme.textMuted }}> (Ctrl+click to copy)</span>
-        </Show>
-      </text>
-    </box>
-  )
+  return <PlanRow icon="⚙" on color={theme.primary} label={"Access · " + accessEngineName(store)}
+    action="Edit · Ctrl+click copy" click="access.settings" right="access.settings" ctrl="access.sync" />
 }
 
 /** The harness the tab's model runs in, with its version when it is known. */
@@ -643,13 +588,18 @@ function engineLabel() {
 
 export function SidebarFooter() {
   const dimensions = useTerminalDimensions()
+  const [hint, setHint] = createSignal()
+  const hints = {
+    show: read => setHint(() => read),
+    clear: read => setHint(current => current === read ? undefined : current),
+  }
   const location = createMemo(() => {
     const home = os.homedir()
     const dir = home && store.cwd.startsWith(home) ? "~" + store.cwd.slice(home.length) : store.cwd
     return store.branch ? `${dir}:${store.branch}` : dir
   })
   return (
-    <>
+    <ControlHint.Provider value={dimensions().height >= 24 ? hints : undefined}>
       <box flexShrink={0}>
         <SchedulesRow />
         <ResumeRow />
@@ -664,8 +614,8 @@ export function SidebarFooter() {
         <RemoteRow />
         <RemoteConnectRow />
       </box>
-      <text fg={theme.textMuted} wrapMode="none" truncate>
-        {location()}
+      <text fg={hint() ? theme.primary : theme.textMuted} wrapMode="none" truncate>
+        {hint()?.() ?? location()}
       </text>
       <AccessRow />
       <Show when={dimensions().height >= 20}>
@@ -683,7 +633,7 @@ export function SidebarFooter() {
           </text>
         </box>
       </Show>
-    </>
+    </ControlHint.Provider>
   )
 }
 

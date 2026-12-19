@@ -589,15 +589,15 @@ function renderTasks() {
   const label = "Subagents " + workers.running + "/" + workers.total + " · Tasks " + other.running + "/" + other.total
   $("tasks-title").textContent = workers.total || other.total ? label : "Work"
   $("worker-count").textContent = "Subagents " + workers.running + "/" + workers.total
+  $("first-worker").classList.toggle("hidden", !workers.total)
   $("task-count").textContent = "Tasks " + other.running + "/" + other.total
   $("worker-count").classList.toggle("active", workers.running > 0)
   $("task-count").classList.toggle("active", other.running > 0)
   $("work-counts").classList.toggle("hidden", !workers.total && !other.total)
   const html = tasks.map((task) => {
-    const tag = task.worker ? "button" : "div"
     const detail = [task.detail?.startsWith(task.model) ? "" : task.model, task.detail].filter(Boolean).join(" · ")
     const mark = task.running ? "●" : task.failed ? "×" : task.saved ? "◇" : "✓"
-    return `<${tag} class="task ${workerStatus(task).toLowerCase()}" data-key="${escape(task.key)}"><b>${mark}</b> ${escape(task.title)}${task.worker ? " ›" : ""}<small>${escape(detail)}</small></${tag}>`
+    return `<button class="task ${workerStatus(task).toLowerCase()}" data-key="${escape(task.key)}"><b>${mark}</b> ${escape(task.title)} ›<small>${escape(detail)}</small></button>`
   }).join("") || "<div>none running</div>"
   if (box.dataset.view !== html) {
     box.dataset.view = html
@@ -612,7 +612,7 @@ async function showWorker(key) {
   const request = workerRequest = {}
   const body = $("worker-messages")
   if (!dialog.open) {
-    $("worker-title").textContent = "Worker"
+    $("worker-title").textContent = "Activity"
     $("worker-status").textContent = "Loading…"
     body.replaceChildren()
     dialog.showModal()
@@ -620,11 +620,16 @@ async function showWorker(key) {
   try {
     const worker = await get("web/worker?" + new URLSearchParams({ tab, key }))
     if (workerRequest !== request || !dialog.open || tab !== state.active) return
-    $("worker-title").textContent = worker.title
+    $("worker-title").textContent = worker.command ? "Shell process" : worker.title
     $("worker-status").textContent = [workerStatus(worker), worker.detail].filter(Boolean).join(" · ")
     const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 48
     const parts = worker.messages.flatMap((message) => message.parts ? renderParts(message, key) : [])
-    body.replaceChildren(...(parts.length ? parts : ["No activity transcript available yet."]))
+    if (worker.command || worker.output) {
+      const detail = document.createElement("pre")
+      detail.textContent = [worker.command && "$ " + worker.command, worker.truncated && "… earlier output omitted", worker.output].filter(Boolean).join("\n")
+      parts.push(detail)
+    }
+    body.replaceChildren(...(parts.length ? parts : [worker.running ? "Waiting for output…" : "No recorded output"]))
     if (follow) body.scrollTop = body.scrollHeight
     if (worker.running) setTimeout(() => {
       if (workerRequest === request && dialog.open && tab === state.active) void showWorker(key)
@@ -660,7 +665,8 @@ function renderUsage() {
     if (!window) return ""
     const expired = window.resetsAt && window.resetsAt <= Date.now()
     const used = expired ? 0 : window.hit ? 100 : (window.utilization ?? 0)
-    const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + Math.min(99.99, used).toFixed(2) : (Math.floor(used * 10) / 10).toFixed(1)
+    const value = Math.min(99.99, used).toFixed(2)
+    const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + value : value.replace(/0$/, "")
     const color = used >= 90 ? "bad" : used >= 75 ? "warn" : ""
     if (compact.length < 2 && window.primary !== false) {
       const short = window.label || (label === "5-hour" ? "5h" : label === "Weekly" ? "wk" : label)
@@ -769,7 +775,8 @@ function restoreView() {
 // Only fetch the small local snapshot. Never overlap requests on slow links.
 let readingLimits = false
 let nextLimits = 0
-setInterval(async () => {
+let pendingLimits = false
+async function refreshLimits() {
   if (readingLimits || !state.boot || document.visibilityState !== "visible") return
   if (state.tab?.status !== "running" && !state.tab?.thinkingNow && Date.now() < nextLimits) return
   const key = state.active
@@ -794,9 +801,11 @@ setInterval(async () => {
     followBuild(limits.release)
   } catch {} finally {
     readingLimits = false
-    nextLimits = Date.now() + 1800
+    nextLimits = pendingLimits ? 0 : Date.now() + 1800
+    pendingLimits = false
   }
-}, 500)
+}
+setInterval(refreshLimits, 500)
 
 /** The terminal sidebar's control rows: a click, a right click and ctrl+click run the same commands as there. */
 function renderControls() {
@@ -806,7 +815,7 @@ function renderControls() {
   for (const row of state.tab?.controls ?? []) {
     const div = document.createElement("div")
     div.className = `ctl${row.on ? "" : " off"}${row.highlight ? " lit" : ""}`
-    div.title = row.hint ? `${row.label} (${row.hint})` : row.label
+    div.title = row.action || row.hint || row.label
     div.innerHTML = `<span class="icon">${escape(row.icon ?? "")}</span><span>${escape(row.label)}<span class="extra">${escape(row.extra ?? "")}</span></span>`
     div.onclick = (event) => void runCommandId(event.ctrlKey && row.ctrl ? row.ctrl : row.click)
     div.oncontextmenu = (event) => {
@@ -859,7 +868,13 @@ async function refreshDialog() {
   renderDialog()
 }
 // Each op names the dialog it was meant for (seq): the server refuses it when another one is open by now.
-const dialogAct = (op, args = {}) => post("web/dialog", { op, seq: state.dialog?.seq, ...args }).catch((error) => toast(error.message)).then(() => refreshDialog())
+const dialogAct = (op, args = {}) => {
+  // Keep the list available behind the detail view. Selecting a worker in the
+  // browser must not redirect a terminal tab into its child transcript.
+  if (state.dialog?.workList && op === "select" && /^(agent|task|tool|shell):/.test(args.value))
+    return showWorker(args.value)
+  return post("web/dialog", { op, seq: state.dialog?.seq, ...args }).catch((error) => toast(error.message)).then(() => refreshDialog())
+}
 
 function renderDialog() {
   const box = $("dlg")
@@ -1485,6 +1500,11 @@ function layout(part, hidden) {
 }
 
 function wire() {
+  $("all-work").onclick = () => void runCommandId("tasks.all")
+  $("first-worker").onclick = () => {
+    const first = state.tab?.tasks?.find(t => t.worker)
+    if (first) void showWorker(first.key)
+  }
   $("status-limits").onclick = () => {
     layout("right", false)
     $("usage").scrollIntoView({ block: "center", inline: "nearest" })
@@ -1494,7 +1514,10 @@ function wire() {
     if (button) void showWorker(button.dataset.key)
   }
   $("worker-close").onclick = () => $("worker-view").close()
-  $("worker-view").onclose = () => { workerRequest = undefined }
+  // Closing queues this event. A quick reopen may already own a new request.
+  $("worker-view").onclose = event => {
+    if (!event.currentTarget.open) workerRequest = undefined
+  }
   $("worker-view").onkeydown = (event) => event.stopPropagation()
   wireWorkspace()
   $("open-commands").onclick = () => void openCommands()
@@ -1603,6 +1626,12 @@ function wire() {
     void showSlash()
   }
   input.onkeydown = (event) => {
+    if (event.key === "ArrowDown" && !input.value && !event.isComposing && !event.ctrlKey && !event.shiftKey &&
+        !event.metaKey && !event.altKey && !state.dialog && state.tab?.tasks?.some(t => t.worker)) {
+      event.preventDefault()
+      $("first-worker").click()
+      return
+    }
     if (event.key === "Tab" && !slashBox.classList.contains("hidden")) {
       event.preventDefault()
       const first = slashBox.querySelector(".dlg-row")
@@ -1775,6 +1804,14 @@ function listen() {
     }, 120)
   }
   eventStream("api/events", {
+    usage: data => {
+      if (data.key !== state.active) return
+      if (readingLimits) pendingLimits = true
+      else {
+        nextLimits = 0
+        void refreshLimits()
+      }
+    },
     tab: (data) => data.key === state.active && later("tab", refreshTab),
     tabs: () => later("tabs", () => refreshBoot().then(render)),
     dialog: () => later("dialog", refreshDialog),

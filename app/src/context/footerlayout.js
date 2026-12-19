@@ -1,7 +1,7 @@
-// Plan the activity strip in terminal cells. Keep both work lists beside the
-// meters, even when the sidebar leaves too little room for a single footer.
+// Plan the activity strip in terminal cells. The arrow opens a worker directly,
+// and the three remaining links open filtered or combined lists.
 export function workLabels(counts, style = "full") {
-  const agent = style === "full" ? "Subagents" : style === "short" ? "Agents" : "A"
+  const agent = style === "full" ? "Subagents" : style === "short" ? "Agents" : style === "compact" ? "Sub" : "A"
   return [
     agent + " " + counts.workers.running + "/" + counts.workers.total,
     (style === "tiny" ? "T " : "Tasks ") + counts.tasks.running + "/" + counts.tasks.total,
@@ -9,15 +9,17 @@ export function workLabels(counts, style = "full") {
 }
 
 export function workLayout(counts, columns, inline, sizes) {
-  const width = style => workLabels(counts, style).join("  ").length
-  const gap = sizes.mini ? 3 : 0
-  // Prefer one line if both bars can still be drawn. Drop hints before
-  // sacrificing detail. In the second row, abbreviate before wrapping.
-  const stacked = width("full") + gap + sizes.compact > inline
+  function links(style, gap) {
+    const labels = workLabels(counts, style)
+    const size = labels.join(" ".repeat(gap)).length + gap + 3 + (counts.workers.total ? 2 : 0)
+    return { labels, gap, size }
+  }
+  const wide = links("full", 2)
+  const stacked = wide.size + (sizes.compact ? 3 : 0) + sizes.compact > inline
   const room = stacked ? columns : inline
-  const style = ["full", "short"].find(name => width(name) + gap + sizes.mini <= room) ?? "tiny"
-  const labels = workLabels(counts, style)
-  const work = width(style)
-  const mode = ["full", "compact", "mini"].find(key => work + gap + sizes[key] <= room) ?? "mini"
-  return { stacked, labels, mode, size: work + gap + sizes[mode] }
+  const choices = [wide, links("full", 1), links("short", 2), links("short", 1), links("compact", 1), links("tiny", 2), links("tiny", 1)]
+  const work = choices.find(item => item.size + (sizes.mini ? item.gap : 0) + sizes.mini <= room) ?? choices.at(-1)
+  const separation = sizes.mini ? Math.min(work.gap + 1, Math.max(1, room - work.size - sizes.mini)) : 0
+  const mode = ["full", "compact", "mini"].find(key => work.size + separation + sizes[key] <= room) ?? "mini"
+  return { stacked, labels: work.labels, gap: work.gap, separation, mode, size: work.size + separation + sizes[mode] }
 }

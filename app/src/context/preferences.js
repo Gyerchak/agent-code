@@ -24,6 +24,7 @@ export function preferenceControl(s) {
     id: "preferences", available: available("agents"), icon: on ? "◉" : "○", on, color: "success",
     label: "Preferences · " + label, extra: shared ? " · shared" : "",
     click: "preferences.toggle", right: "preferences.settings", ctrl: "preferences.list",
+    action: on ? "Left off · Right level" : "Left on · Right level",
     hint: "right click for strength",
   }
 }
@@ -33,6 +34,8 @@ export function memoryControl(s) {
   return {
     id: "memory", available: available("memory"), icon: on ? "◉" : "○", on, color: "success",
     label: "Memory · " + (on ? "on" : config.memoryUse === false ? "off globally" : "paused"),
+    action: !s?.sessionID || config.memoryUse === false ? "Right click for notes"
+      : on ? "Left pause · Right notes" : "Left on · Right notes",
     click: "memory.toggle", right: "memory.list", hint: "right click for notes",
   }
 }

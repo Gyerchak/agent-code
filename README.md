@@ -146,6 +146,13 @@ manual memory edits send no prompt. Model inference and content sent with a futu
   then Anthropic and opencode. Local Ollama comes last. Only the newest available version of each
   recognized series appears, including through gateways. Local Ollama installs, distinct variants
   and saved conversation IDs are preserved.
+- **Subagents**, **Tasks** and **All** below the prompt show running and total counts or open the combined list.
+  Click a row to inspect a worker or a process. The down arrow opens a worker directly. The keyboard shortcut
+  leaves draft editing and history navigation alone.
+- Click a picture to expand it. Choose **Zoom 2×** or **Zoom 4×**, pan with the arrows and choose **Fit**
+  to return. Native inline graphics depend on the terminal. Other terminals use two colours per cell.
+- Agent Code shares confirmed usage readings between windows and boxes using the same login and reset window.
+  It keeps the precision supplied by the provider and displays up to two decimal places. A **~** marks a local estimate.
 - Click the arrow beside a tool, progress update or thinking summary to open or close it. In Settings,
   **Transcript detail** cycles between low (group successful tools), medium (list steps) and high
   (open details). Use `/thinking` to hide or show thinking rows. When Codex supplies reasoning usage

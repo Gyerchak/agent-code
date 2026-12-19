@@ -162,6 +162,7 @@ textarea#input { width: 100%; resize: none; border: 0; outline: none; background
 #worker-view header { display: flex; justify-content: space-between; gap: 12px; align-items: center; overflow-wrap: anywhere; }
 #worker-close { background: var(--element); border: none; border-radius: 8px; padding: 3px 12px; font-size: 20px; }
 #worker-messages { overflow: auto; overflow-wrap: anywhere; max-height: 60dvh; margin-top: 16px; }
+#worker-messages > pre { white-space: pre-wrap; font: 13px/1.5 var(--mono); }
 .facts { color: var(--muted); font-size: 13px; font-family: var(--mono); display: flex; flex-direction: column; gap: 3px; }
 .bar { height: 6px; background: var(--element); border-radius: 4px; overflow: hidden; margin: 2px 0 4px; }
 .bar i { display: block; height: 100%; background: var(--success); }
@@ -226,6 +227,7 @@ textarea#input { width: 100%; resize: none; border: 0; outline: none; background
 .controls .ctl { display: flex; gap: 8px; align-items: baseline; padding: 4px 6px; border-radius: 6px; cursor: pointer; font-size: 0.92em; }
 .controls .ctl:hover { background: var(--hover, rgba(255,255,255,0.06)); }
 .controls .ctl.off { opacity: 0.6; }
+.controls .ctl:hover, .controls .ctl:hover .extra { opacity: 1; color: var(--text); }
 .controls .ctl.lit { background: rgba(250, 178, 131, 0.12); }
 .controls .ctl .icon { width: 1.2em; text-align: center; }
 .controls .ctl .extra { opacity: 0.6; }
@@ -390,6 +392,7 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: .9; }
   color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums;
 }
 .session-status button.active { color: var(--secondary); }
+#first-worker { margin-right: -10px; }
 .session-status button:hover { color: var(--text); background: var(--element); }
 #status-limits span { overflow-wrap: anywhere; }
 #status-limits .warn { color: var(--warning); }

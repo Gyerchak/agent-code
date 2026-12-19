@@ -1,3 +1,4 @@
+import { providerPercent } from "./quotasync"
 import { execFile, spawn } from "node:child_process"
 import { createInterface } from "node:readline"
 import { stripVTControlCharacters } from "node:util"
@@ -285,11 +286,12 @@ export function acpToolProgress(part, update) {
 }
 
 // ACP quota pools may include credits or currency. Only actual percentages are usage bars.
-export function quotaWindows(snapshot) {
+export function quotaWindows(snapshot, observedAt = Date.now()) {
   const windows = []
   for (const pool of snapshot?.pools ?? []) {
     for (const meter of pool.meters ?? []) {
-      if (!Number.isFinite(meter.usedPercent)) continue
+      const used = providerPercent(meter.usedPercent, meter.usedPercentPrecise)
+      if (!Number.isFinite(used)) continue
       const duration = meter.window
       const label = duration === "P7D" ? "wk" : duration?.match(/^PT?(\d+[DHM])$/)?.[1]?.toLowerCase()
       const name = meter.label || label || meter.meterId
@@ -298,9 +300,10 @@ export function quotaWindows(snapshot) {
         name: primary ? name : [pool.label || pool.poolId, name].join(" · "),
         label: label || String(name).slice(0, 5),
         primary,
+        poolId: pool.poolId,
         meterId: meter.meterId,
-        observedAt: Date.now(),
-        utilization: Math.max(0, Math.min(100, meter.usedPercent)),
+        observedAt,
+        utilization: Math.max(0, Math.min(100, used)),
         resetsAt: Date.parse(meter.resetsAt) || undefined,
       })
     }

@@ -3,8 +3,11 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createStore } from "solid-js/store"
 import { log } from "./log"
-import { stateDir } from "./paths"
-import { goUsage, providerKind, providers, splitModel } from "./providers"
+import { dataDir, stateDir } from "./paths"
+import { sharedStateDir } from "./usage"
+import { atomicText } from "./conversations"
+import { mergeQuota, quotaChannel, quotaLogin, providerPercent } from "./quotasync"
+import { goUsage, onGoUsage, providerKind, providers, splitModel } from "./providers"
 
 // ---------------------------------------------------------------------------
 // What each model costs *for this user* and how big its context is.
@@ -78,17 +81,32 @@ async function fetchDev()                        {
   return out
 }
 
-async function fetchGo()                                      {
-  const { usage } = await goUsage()
-  if (!usage) return undefined
-  const window = (raw     )                     =>
-    raw && typeof raw.percent === "number" ? { utilization: raw.percent, resetsAt: raw.resetsAt ? Date.parse(raw.resetsAt) : undefined } : undefined
-  return { rolling: window(usage.rolling), weekly: window(usage.weekly), monthly: window(usage.monthly) }
+// The same authenticated request also runs during model discovery. Publish
+// only its actual result, never a cached replay with a new timestamp.
+let goChannel
+function applyGoUsage(usage) {
+  goChannel?.close()
+  goChannel = undefined
+  if (!usage) return setCatalog("go", undefined)
+  const windows = []
+  for (const meterId of ["rolling", "weekly", "monthly"]) {
+    const raw = usage[meterId]
+    if (!Number.isFinite(raw?.percent)) continue
+    windows.push({ meterId, utilization: providerPercent(raw.percent, raw.percentPrecise),
+      resetsAt: raw.resetsAt ? Date.parse(raw.resetsAt) : undefined, observedAt: Date.now() })
+  }
+  const apply = list => setCatalog("go", Object.fromEntries(list.map(m => [m.meterId, m])))
+  goChannel = quotaChannel({
+    directory: sharedStateDir, engine: "go", login: quotaLogin("go", dataDir), write: atomicText,
+    onChange: meters => apply(mergeQuota(Object.values(catalog.go ?? {}), meters)),
+  })
+  apply(goChannel.publish(windows))
 }
 
 let refreshing
 /** Refresh prices (daily) and Go meters. Claude plan polling belongs to Claude sessions. Cheap to call often. */
 export function refreshCatalog() {
+  onGoUsage(applyGoUsage)
   refreshing ??= (async () => {
     const cache = load()
     if (cache.dev) setCatalog("dev", cache.dev)
@@ -104,7 +122,7 @@ export function refreshCatalog() {
     }
     save(cache)
     try {
-      setCatalog("go", await fetchGo())
+      await goUsage()
     } catch (error) {
       log("go usage unavailable", String(error))
     }

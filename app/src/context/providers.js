@@ -276,10 +276,13 @@ function readAll()             {
 // The public catalog cannot confirm Go access. Share the authenticated usage
 // request between the meters and /connect, including during startup.
 let goReading
+let reportGo
+export function onGoUsage(fn) { reportGo = fn }
 export function goUsage() {
   const provider = resolveAll().find((item) => item.id === "opencode-go" && item.baseURL === GO)
   if (!provider) {
     goReading = undefined
+    reportGo?.()
     return Promise.resolve({})
   }
   if (goReading?.key === provider.apiKey && Date.now() - goReading.time < 30_000) return goReading.result
@@ -292,6 +295,9 @@ export function goUsage() {
       return {}
     })
   goReading = { key: provider.apiKey, time: Date.now(), result }
+  result.then(data => {
+    if (goReading?.result === result) reportGo?.(data.usage)
+  })
   return result
 }
 

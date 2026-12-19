@@ -11,6 +11,13 @@ import { applicableSchedule, describeEntry, fableFallback, fableUpgrade, orchest
 
 const nextOf = (list) => list.filter((entry) => entry.at).sort((a, b) => a.at - b.at)[0]
 
+// Mirrors freezeKind: either click opens the planner when nothing exists.
+function scheduleAction(entries, empty, right) {
+  if (!entries.length) return empty
+  const left = entries.some(entry => !entry.frozen) ? "freeze" : "enable"
+  return `Left ${left} · Right ${right}`
+}
+
 /** Schedules, Resume at, Stop at and Break of a tab (its store). */
 export function scheduleControls(s) {
   const planned = scheduleOf(s.sessionID).filter((entry) => applicableSchedule(entry, s))
@@ -35,6 +42,8 @@ export function scheduleControls(s) {
       color: "primary",
       label: `Schedules · ${count ? `${count} planned` : "none"}`,
       extra: frozen ? ` · ${frozen} frozen` : "",
+      shortLabel: `Plans · ${count} on · ${frozen} off`,
+      action: scheduleAction(planned, "Click to plan a schedule", "list"),
       hint: "right click for schedules",
       click: "schedule.freeze.all",
       right: "schedules",
@@ -46,6 +55,7 @@ export function scheduleControls(s) {
       color: "success",
       label: nextResume ? `Resume at ${whenText(nextResume.at)}` : resumes.length ? "Resume at: frozen" : "Resume at: none",
       extra: nextResume ? ` · ${untilText(nextResume.at)}` : "",
+      action: scheduleAction(resumes, "Click to set resume time", "plan"),
       hint: "right click to plan",
       click: "schedule.freeze.resume",
       right: "schedule.resume",
@@ -56,6 +66,8 @@ export function scheduleControls(s) {
       on: !!firstStop,
       color: "warning",
       label: firstStop ? describeEntry(firstStop) : stops.length ? "Stop at: frozen" : "Stop at: none",
+      shortLabel: firstStop?.at ? `Stop at ${whenText(firstStop.at)}` : firstStop?.guard ? `Stop · any limit ${firstStop.guard}%` : undefined,
+      action: scheduleAction(stops, "Click to plan a stop", "plan"),
       extra: firstStop?.at
         ? ` · ${untilText(firstStop.at)}${guard ? ` · any ${guard.guard}%` : ""}`
         : firstStop && !firstStop.guard && guard
@@ -75,6 +87,9 @@ export function scheduleControls(s) {
         ? `${pause.reason === "break" ? "On break" : pause.reason === "limit" || pause.reason === "stop" ? "Stopped" : "Paused"} · ${pause.until ? `until ${whenText(pause.until)}` : "until you resume"}`
         : "Break",
       extra: !pause && breakStop ? ` · ${whenText(breakStop.at)} → ${breakBack ? whenText(breakBack.at) : "until resumed"}` : "",
+      shortLabel: pause ? pause.until ? `Paused to ${whenText(pause.until)}` : "Paused · manual resume"
+        : breakStop ? `Break ${whenText(breakStop.at)}` : undefined,
+      action: pause ? "Left resume · Right plan" : "Left pause · Right plan",
       hint: "left click to pause or resume · right click to plan",
       click: "pause.toggle",
       ctrl: "schedule.freeze.break",
