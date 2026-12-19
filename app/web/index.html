@@ -101,7 +101,7 @@
           <div id="usage" class="facts"></div>
         </div>
         <div class="panel">
-          <div class="panel-title">Tasks</div>
+          <div class="panel-title" id="tasks-title">Tasks</div>
           <div id="tasks" class="facts"></div>
         </div>
         <div class="panel" id="checklist-panel" hidden>
@@ -226,6 +226,11 @@
       </form>
     </div>
 
+    <dialog id="worker-view" aria-labelledby="worker-title">
+      <header><strong id="worker-title"></strong><button id="worker-close" aria-label="Close worker" autofocus>×</button></header>
+      <div id="worker-status"></div>
+      <div id="worker-messages"></div>
+    </dialog>
     <div id="toast" class="toast hidden" role="status"></div>
     <script type="module" src="app.js"></script>
   </body>

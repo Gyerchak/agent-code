@@ -22,11 +22,11 @@ import { planDetails } from "./usage"
 /** models.dev's reasoning controls for a model: effort levels, an on/off toggle, a thinking-token budget. */
 
 
-// v3: + the DeepSeek provider's reasoning options (variants); older caches are refetched.
+// v4 includes OpenAI's own API prices for native Codex sessions.
 
 
-const CACHE_V = 3
-const DEV_PROVIDERS = ["anthropic", "deepseek", "opencode", "opencode-go", "ollama-cloud"]
+const CACHE_V = 4
+const DEV_PROVIDERS = ["anthropic", "openai", "deepseek", "opencode", "opencode-go", "ollama-cloud"]
 const file = path.join(stateDir, "catalog.json")
 
 export const [catalog, setCatalog] = createStore
@@ -153,6 +153,33 @@ export function codexContext(model, requested) {
   return { context, defaultContext, effectiveContext }
 }
 
+// Offline snapshot of standard USD per million tokens, 2026-12-19.
+// https://developers.openai.com/api/docs/pricing
+const standard = (input, cacheRead, output, longInput, longCacheRead, longOutput) => ({
+  cost: { input, cacheRead, output },
+  tiers: [{ above: 272_000, input: longInput, cacheRead: longCacheRead, output: longOutput }],
+})
+const codexRates = new Map([
+  ["gpt-6.3-astra", standard(8, 0.4, 40, 16, 0.8, 60)],
+  ["gpt-6.2-sol", standard(2, 0.1, 10, 4, 0.2, 15)],
+  ["gpt-6.1-terra", standard(1, 0.05, 5, 2, 0.1, 7.5)],
+  ["gpt-6-luna", standard(0.1, 0.01, 0.5, 0.2, 0.02, 0.75)],
+])
+
+export function codexPrice(value) {
+  const id = value?.replace(/^codex\//, "")
+  const direct = catalog.dev.openai?.[id]
+  const snapshot = codexRates.get(id)
+  const other = catalog.dev.opencode?.[id]
+  const source = direct?.cost ? direct : snapshot ?? other
+  if (!source?.cost) return
+  return {
+    price: source.cost,
+    tiers: source.tiers?.length ? source.tiers : snapshot?.tiers ?? [],
+    fallback: source === other,
+  }
+}
+
 /** Facts about a model value as stored in a session ("haiku", "opencode-go/kimi-k3", "ollama-local/qwen3:14b"). */
 export function modelMeta(value                    , resolvedId         )            {
   const kind = providerKind(value)
@@ -181,7 +208,10 @@ export function modelMeta(value                    , resolvedId         )       
     return { kind, billing: /free/.test(name) || listed?.free ? "free" : "api", price: /pro/.test(name) ? undefined : dev?.cost, context: dev?.context }
   }
   // Another harness: it bills through its own login or keys.
-  if (kind === "harness") return { kind, billing: "harness", ...(split.provider.id === "codex" ? codexContext(model) : {}) }
+  if (kind === "harness") return {
+    kind, billing: "harness",
+    ...(split.provider.id === "codex" ? { ...codexContext(model), ...codexPrice(model) } : {}),
+  }
   return { kind, billing: listed?.free ? "free" : "api" }
 }
 

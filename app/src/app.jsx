@@ -14,6 +14,7 @@ import { codexStats, deleteHarnessSession, renameHarnessSession } from "./contex
 import { knownSessionSpend, scanAllSpend } from "./context/spendhistory"
 import { otherWindows, sendTabs } from "./context/windows"
 import { billingLabel, catalog, CLAUDE_IDS, contextText, modelMeta, priceText, refreshCatalog, SUBAGENT_TIERS, tierModels } from "./context/catalog"
+import { apiAmount, apiLabel, apiValue } from "./context/apivalue"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { opencodeBinary } from "./context/acp"
 import { desktopState, onRemoteEvent, remoteDevices, remoteLoginQr, remotePairing, remoteSettings, remoteState, revokeAllDevices, revokeDevice, setRemoteSetting, setRemoteUsers, setSinglePassword, setupDesktop, startRemoteServer, stopDesktop, stopRemoteServer } from "./context/remote"
@@ -97,7 +98,7 @@ import { Prompt, setPromptText, usedText } from "./component/prompt"
 import { displayQuota } from "./context/codexusage"
 import { ModBand, ModStatus } from "./component/mods"
 import { cycleChild, openChild, Session, subagentParts, TASK_KINDS, taskEntries } from "./routes/session"
-import { dialog, DialogConfirm, DialogHost, DialogPrompt, DialogSelect, setDialogRefocus } from "./ui/dialog"
+import { dialog, DialogConfirm, DialogHost, DialogPrompt, DialogSelect, setDialogRefocus, truncate } from "./ui/dialog"
 import { toast, ToastHost } from "./ui/toast"
 import { TabBar, tabBarVisible } from "./component/tabs"
 import { nextSideTab } from "./routes/sidebar"
@@ -1152,7 +1153,8 @@ function DialogModels() {
       const window = context && model.value.startsWith("codex/")
         ? contextText(context) + " max" + (effectiveContext && effectiveContext < context ? " · ~" + effectiveContext.toLocaleString() + " usable" : "")
         : context ? contextText(context) + " ctx" : ""
-      const facts = [window, ...(price.meta.kind === "anthropic" ? price.facts : [])].filter(Boolean).join(" · ")
+      const rate = model.value.startsWith("codex/") && price.meta.price ? "API " + priceText(price.meta.price) : ""
+      const facts = [window, rate, ...(price.meta.kind === "anthropic" ? price.facts : [])].filter(Boolean).join(" · ")
       return {
         title: model.displayName,
         value: model.value,
@@ -1302,6 +1304,19 @@ function DialogHarness() {
     const ctx = store.context
     add("Context", ctx?.tokens != null ? (ctx.estimated ? "~" : "") + ctx.tokens.toLocaleString() + " / " + (ctx.maxEstimated ? "~" : "") + (ctx.max?.toLocaleString() ?? "unknown") : undefined)
     if (store.engine === "codex") add("Maximum context", (ctx?.fullMax ?? modelMeta(store.model).context)?.toLocaleString())
+    const api = apiValue(store)
+    if (api && (api.amount || api.tokens)) {
+      const group = "API equivalent · includes subagents"
+      const mark = api.streaming ? "~" : ""
+      add(api.estimated ? "Standard API estimate" : "Reported USD", apiLabel(api), group)
+      add("All requests", mark + api.tokens.toLocaleString() + " tokens", group)
+      add("Uncached input", mark + (api.input - api.cached).toLocaleString(), group)
+      add("Cached input", api.cached.toLocaleString(), group)
+      add("Output incl. reasoning", mark + api.output.toLocaleString(), group)
+      if (api.subTokens) add("Subagent share", api.subTokens.toLocaleString() + " tokens" + (api.sub ? " · " + apiAmount(api.sub) : ""), group)
+      if (api.missing) add("Excluded from price", api.missing.toLocaleString() + " tokens without rates or usage details", group)
+      if (api.fallback) add("Price source", "Includes matching OpenCode model rates", group)
+    }
     if (stats) {
       add("Thread tokens", stats.tokens_used?.toLocaleString(), "Codex index")
       const tokens = stats.children.reduce((sum, child) => sum + (child.tokens_used ?? 0), 0)
@@ -1808,34 +1823,42 @@ function DialogMessage(props                       ) {
  * rows filter by type: Enter adds or removes a type, "only" (or right-click) shows that type alone.
  */
 function DialogTasks() {
+  const dimensions = useTerminalDimensions()
+  const tasks = createMemo(() => taskEntries())
+  const activeCount = createMemo(() => tasks().filter((entry) => entry.running).length)
+  const present = createMemo(() => TASK_KINDS.filter((kind) => tasks().some((entry) => entry.kind === kind.id)))
   const [tick, setTick] = createSignal(0)
-  const shown = () => (tick(), configRevision(), config.taskKinds?.length ? config.taskKinds : undefined)
+  const shown = () => {
+    tick()
+    configRevision()
+    // A shell-only filter saved in another tab must not make a tab with
+    // only Codex workers appear empty, with no way to change the filter.
+    const kinds = present().map((kind) => kind.id).filter((kind) => config.taskKinds?.includes(kind))
+    return kinds.length ? kinds : undefined
+  }
   const setShown = (kinds) => {
     config.taskKinds = kinds && kinds.length && kinds.length < TASK_KINDS.length ? kinds : undefined
     saveConfig()
     setTick((value) => value + 1)
   }
   const options = createMemo(() => {
-    const entries = taskEntries()
-    const present = TASK_KINDS.filter((kind) => entries.some((entry) => entry.kind === kind.id))
+    const entries = tasks()
     const filter = shown()
     const visible = filter ? entries.filter((entry) => filter.includes(entry.kind)) : entries
-    const order = (entry           ) => TASK_KINDS.findIndex((kind) => kind.id === entry.kind) * 2 + (entry.running ? 0 : 1)
-    const rows = visible
-      .sort((a, b) => order(a) - order(b))
-      .map((entry) => ({
+    const detailWidth = Math.max(8, Math.min(42, Math.floor(dimensions().width / 3)))
+    const rows = visible.map((entry) => ({
         title: entry.title,
         value: entry.key,
-        category: `${TASK_KINDS.find((kind) => kind.id === entry.kind).title}${entry.running ? " · running" : entry.indexed ? " · saved" : " · finished"}`,
-        footer: entry.failed ? "failed" : entry.detail,
-        gutter: <text fg={entry.running ? theme.secondary : entry.failed ? theme.error : theme.textMuted}>{entry.running ? "●" : entry.indexed ? "◇" : entry.failed ? "✗" : "✓"}</text>,
+        category: `${TASK_KINDS.find((kind) => kind.id === entry.kind).title}${entry.running ? " · running" : entry.indexed && !entry.end ? " · saved" : " · finished"}`,
+        footer: entry.failed ? "failed" : entry.detail ? truncate(entry.detail, detailWidth) : undefined,
+        gutter: <text fg={entry.running ? theme.secondary : entry.failed ? theme.error : theme.textMuted}>{entry.running ? "●" : entry.failed ? "✗" : entry.indexed && !entry.end ? "◇" : "✓"}</text>,
         side: false,
       }))
     // The type filter, only when there is more than one type to choose from.
     const filters =
-      present.length > 1
+      present().length > 1
         ? [
-            ...present.map((kind) => {
+            ...present().map((kind) => {
               const items = entries.filter((entry) => entry.kind === kind.id)
               const on = !filter || filter.includes(kind.id)
               const running = items.filter((entry) => entry.running).length
@@ -1858,7 +1881,7 @@ function DialogTasks() {
   }
   return (
     <DialogSelect
-      title="Tasks"
+      title={activeCount() ? "Tasks · " + activeCount() + " running" : "Tasks"}
       memoryKey="tasks"
       options={options()}
       emptyText="No subagents, shells or other tasks in this session"
@@ -1867,22 +1890,22 @@ function DialogTasks() {
         if (option.value === "kind:all") return setShown(undefined)
         if (option.value.startsWith("kind:")) {
           const kind = option.value.slice(5)
-          const present = TASK_KINDS.filter((item) => taskEntries().some((entry) => entry.kind === item.id)).map((item) => item.id)
-          const now = shown() ?? present
+          const now = shown() ?? present().map((item) => item.id)
           const next = now.includes(kind) ? now.filter((item) => item !== kind) : [...now, kind]
           return setShown(next.length ? next : undefined)
         }
         dialog.clear()
         if (option.value.startsWith("agent:")) openChild(option.value.slice(6))
       }}
-      actions={[
+      actions={store.engine || !tasks().some((entry) => entry.task && entry.running) ? [] : [
         {
           keybind: "ctrl+s",
           label: "stop",
           run: (option) => {
-            if (!option.value.startsWith("task:")) return
+            const entry = tasks().find((item) => item.key === option.value)
+            if (!entry?.task || !entry.running) return
             void active()
-              .stopTask(option.value.slice(5))
+              .stopTask(entry.task)
               .then((ok) => toast.show({ variant: ok ? "success" : "warning", message: ok ? "Stopped task" : "Couldn't stop task" }))
           },
         },

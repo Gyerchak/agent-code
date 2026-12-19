@@ -147,6 +147,17 @@ textarea#input { width: 100%; resize: none; border: 0; outline: none; background
 .right { width: var(--right); flex: none; background: var(--panel); border-left: 1px solid var(--border); padding: 14px; overflow: auto; display: flex; flex-direction: column; gap: 16px; transition: margin-right .18s ease; }
 .app.right-hidden .right { margin-right: calc(-1 * var(--right)); }
 .panel-title { font-weight: 600; margin-bottom: 6px; font-size: 13px; }
+#tasks .task { border: 0; background: none; text-align: left; padding: 5px 0; overflow-wrap: anywhere; color: var(--text); }
+#tasks button.task:hover { color: var(--primary); }
+#tasks .task small, #worker-status { display: block; color: var(--muted); font: 12px/1.5 var(--mono); }
+#tasks .task b { color: var(--muted); }
+#tasks .task.running b { color: var(--success); }
+#tasks .task.failed b { color: var(--error); }
+#worker-view { width: min(720px, 94vw); max-height: 85dvh; padding: 18px; border: 1px solid var(--border); border-radius: 14px; color: var(--text); background: var(--panel); }
+#worker-view::backdrop { background: #000a; }
+#worker-view header { display: flex; justify-content: space-between; gap: 12px; align-items: center; overflow-wrap: anywhere; }
+#worker-close { background: var(--element); border: none; border-radius: 8px; padding: 3px 12px; font-size: 20px; }
+#worker-messages { overflow: auto; overflow-wrap: anywhere; max-height: 60dvh; margin-top: 16px; }
 .facts { color: var(--muted); font-size: 13px; font-family: var(--mono); display: flex; flex-direction: column; gap: 3px; }
 .bar { height: 6px; background: var(--element); border-radius: 4px; overflow: hidden; margin: 2px 0 4px; }
 .bar i { display: block; height: 100%; background: var(--success); }

@@ -6,6 +6,8 @@ import path from "node:path"
 import { dockedSidebarWidth } from "../context/app"
 import { isTodoTool, stripAnsi,               } from "../context/session"
 import { active, relative, store } from "../context/tabs"
+import { indexedChildren } from "../context/codexusage"
+import { codexChildKey } from "../context/codexworkers"
 import { syntax, theme } from "../context/theme"
 import { SplitBorder } from "../ui/border"
 import { dialog } from "../ui/dialog"
@@ -753,9 +755,18 @@ export function SubagentDialog(props                ) {
 }
 
 function Subagent(props                    ) {
-  const running = () => props.part.status === "running" || props.part.status === "pending"
-  const type = () => titlecase(str(props.part.input.subagent_type) ?? "General")
+  // A replayed ACP announcement may say "unknown". Prefer the worker's
+  // own activity to a stale tick in the parent's transcript.
+  const saved = createMemo(() => {
+    if (!props.part.workerUnknown || store.engine !== "codex") return
+    const key = codexChildKey(props.part.id)
+    return indexedChildren(store).find((row) => codexChildKey(row.id) === key)
+  })
+  const running = () => saved()?.running ?? (props.part.status === "running" || props.part.status === "pending" || !!props.part.background)
+  const type = () => titlecase(saved()?.agent_nickname || str(props.part.input.subagent_type) || "General")
   const description = () => str(props.part.input.description) ?? "Subagent"
+  const tools = () => Math.max(props.part.children || 0, saved()?.tools || 0)
+  const activity = () => props.part.childTitle || saved()?.activity
   return (
     <box>
       <InlineTool
@@ -763,19 +774,19 @@ function Subagent(props                    ) {
           // Like opencode: open the subagent's own transcript (parent/prev/next to navigate).
           active().openSubagent(props.part.id)
         }}
-        icon={props.part.status === "completed" ? "✓" : "│"}
+        icon={saved()?.failed ? "✗" : props.part.workerUnknown && !saved()?.end ? "◇" : props.part.status === "completed" ? "✓" : "│"}
         spinner={running()}
-        complete={props.part.input.description || props.part.input.subagent_type || !running()}
+        complete={saved()?.agent_nickname || props.part.input.description || props.part.input.subagent_type || !running()}
         pending="Delegating…"
         part={props.part}
         status={props.part.background || props.part.input.run_in_background ? <StatusBadge>Background</StatusBadge> : undefined}
       >
-        {`${type()} Subagent — ${description()}${props.part.children ? ` · ${props.part.children} tool${props.part.children === 1 ? "" : "s"}` : ""}`}
+        {`${type()} Subagent — ${description()}${tools() ? ` · ${tools()} tool${tools() === 1 ? "" : "s"}` : ""}`}
       </InlineTool>
-      <Show when={running() && props.part.childTitle}>
+      <Show when={running() && activity()}>
         <box paddingLeft={3 + INLINE_TOOL_ICON_WIDTH}>
           <text fg={theme.textMuted} wrapMode="none" truncate>
-            ↳ {props.part.childTitle}
+            ↳ {activity()}
           </text>
         </box>
       </Show>

@@ -1,5 +1,11 @@
 # Changelog
 
+## v5.46.0 — 2026-12-19
+
+- Show estimated Codex API value in the terminal and web app. Click the sidebar amount or open /harness for input, cache, output and worker totals. Estimates use standard API prices and include nested workers.
+- Open the running count above the prompt, /tasks, the Work sidebar or the web task list to check worker status and activity. Match Codex live and saved worker IDs to avoid duplicates after a restart.
+- Keep the terminal open when an unrelated harness closes its pipe during model discovery.
+
 ## v5.45.0 — 2026-12-19
 
 - Show the latest listed version of each Codex model family in /models, the web picker and Orchestrator. Keep saved conversations and their original model IDs. Count only available models in the worker selection.

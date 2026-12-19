@@ -1,4 +1,5 @@
 import { shownContext } from "../context/meter-motion"
+import { apiLabel, apiValue } from "../context/apivalue"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { displayQuota } from "../context/codexusage"
 import { isWindows } from "../context/platform"
@@ -696,13 +697,9 @@ export function Prompt(props                                         ) {
   // Claude Code prices every token at Claude rates, which is meaningless for other providers.
   // Live: what Claude Code has counted, plus the estimate for the turn that is running (subagents included).
   const cost = createMemo(() => {
+    if (store.engine === "codex") return apiLabel(apiValue(store))
     const total = (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0)
     return total > 0 && !splitModel(store.model) ? (total < 0.01 ? "<$0.01" : money.format(total)) : undefined
-  })
-
-  const subagents = createMemo(() => {
-    const count = Object.keys(store.tasks).length
-    return count ? `${count} task${count === 1 ? "" : "s"}` : undefined
   })
 
   // Match the chat column until the footer reports its measured width.
@@ -767,7 +764,6 @@ export function Prompt(props                                         ) {
     take(usageText.length)
     if (!props.home && warning()) take(warning().text.length)
     if (resumeText()) take(resumeText().length)
-    if (subagents()) take(subagents().length)
     const shown = {}
     let compact = false
     let mini = false
@@ -1099,11 +1095,6 @@ export function Prompt(props                                         ) {
               {/* One line: the key hints sit left of the plan meters instead of wrapping below them. */}
               <box flexDirection="row" justifyContent="flex-end" columnGap={2} flexShrink={0}>
                 {props.right}
-                <Show when={subagents()}>
-                  <text fg={theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.list")}>
-                    {subagents()}
-                  </text>
-                </Show>
                 <Show when={fit().agents}>
                   <text fg={theme.text} flexShrink={0} onMouseUp={() => runCommand("agent.list")}>
                     {shortcut("agent.cycle").replace("shift+tab", "tab")}{" "}

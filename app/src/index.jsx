@@ -134,6 +134,9 @@ const renderer = memory
   ? memory.renderer
   : await createCliRenderer({
       externalOutputMode: "passthrough",
+      // An ACP child exiting during discovery can close its input pipe.
+      // Its client handles EPIPE. Only terminal/session signals end the UI.
+      exitSignals: ["SIGINT", "SIGTERM", "SIGQUIT", "SIGABRT", "SIGHUP", "SIGBREAK", "SIGBUS"],
       targetFps: 60,
       gatherStats: false,
       exitOnCtrlC: false,

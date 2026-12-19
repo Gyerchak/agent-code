@@ -15,7 +15,10 @@ import { stateDir } from "./paths"
 import { findBinary, openCommand, spawnOptions } from "./platform"
 // tabs before session: tabs.js has to load first (it imports session.js, which reaches back to it).
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
-import { displayQuota } from "./codexusage"
+import { displayQuota, indexedChildren } from "./codexusage"
+import { apiValue } from "./apivalue"
+import { taskEntries } from "./tasklist"
+import { codexChildKey, workerTranscript } from "./codexworkers"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
 import { controlRows } from "./controls"
@@ -1642,8 +1645,8 @@ const WEB_SETTINGS = [
   { key: "smallSessions", title: "Claude Code auto-compaction", fallback: true },
 ]
 
-function webMessages(session) {
-  return session.store.messages.slice(-300).filter((message) => !message.repeat).map((message) => {
+function webMessages(session, messages = session.store.messages) {
+  return messages.slice(-300).filter((message) => !message.repeat).map((message) => {
     if (message.type === "user")
       return { type: "user", id: message.id, time: message.time, text: message.text, queued: !!message.queued, unsent: !!message.unsent, attachments: (message.attachments ?? []).map((item) => ({ name: item.name, kind: item.kind })) }
     if (message.type === "assistant")
@@ -1713,6 +1716,18 @@ function webTiming(s) {
   }
 }
 
+function webActivity(s) {
+  if (!s) return {}
+  const api = apiValue(s)
+  const tasks = taskEntries(s)
+    .filter((entry) => entry.running || entry.kind === "subagent" || entry.kind === "remote")
+    .map(({ key, kind, title, detail, running, failed, model, part, indexed, end }) => ({
+      key, kind, title, detail, running, failed, model, saved: !!indexed && !end && !running,
+      worker: !!part && (kind === "subagent" || kind === "remote"),
+    }))
+  return { tasks, api }
+}
+
 function webTab(session, full) {
   const s = session.store
   const quota = webQuota(s)
@@ -1731,7 +1746,7 @@ function webTab(session, full) {
     ...webTiming(s),
     // The sidebar's control rows (Schedules, Resume at, Stop at, Break, the switches, Access).
     controls: controlRows(s, phoneServerState()).map(({ color, ...row }) => row),
-    tasks: Object.values(s.tasks ?? {}).map((task) => ({ description: task.description, type: task.type })),
+    ...webActivity(s),
     ...(full
       ? {
           messages: webMessages(session),
@@ -1788,11 +1803,28 @@ async function webApi(request, response, url, parts, who) {
   const { app, closeTab, focusTab, openSession, refreshSessions, active } = await import("./tabs")
   const what = parts[2]
   if (request.method === "GET") {
+    if (what === "worker") {
+      const session = findSession(url.searchParams.get("tab"))
+      const s = session?.store
+      const entry = s && taskEntries(s).find((row) => row.key === url.searchParams.get("key"))
+      if (!entry?.part || !["remote", "subagent"].includes(entry.kind))
+        return json(response, 404, { error: "Worker is no longer available" })
+      let messages = s.children[entry.part]
+      if (!messages?.length && s.engine === "codex" && entry.part.startsWith("acp:")) {
+        const row = indexedChildren(s).find((row) => codexChildKey(row.id) === codexChildKey(entry.part))
+        if (row) messages = workerTranscript(row)
+      }
+      return json(response, 200, {
+        title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
+        saved: !!entry.indexed && !entry.end && !entry.running,
+        messages: webMessages(session, messages ?? []),
+      })
+    }
     // The plan meters alone (the page asks every few seconds while it is open): readings plus the live estimate.
     if (what === "limits") {
       const { limits, liveWindow } = await import("./session")
       const tab = findSession(url.searchParams.get("tab") ?? "")?.store
-      return json(response, 200, { release: webRelease(), ...webTiming(tab), quota: webQuota(tab), context: tab?.context, model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
+      return json(response, 200, { release: webRelease(), ...webTiming(tab), ...webActivity(tab), quota: webQuota(tab), context: tab?.context, model: tab?.model, fiveHour: liveWindow(limits.fiveHour, "fiveHour"), week: liveWindow(limits.week, "week"), scoped: limits.scoped })
     }
     if (what === "boot") {
       const { agentList, limits, liveWindow } = await import("./session")

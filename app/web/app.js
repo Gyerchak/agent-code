@@ -517,11 +517,66 @@ function renderContext() {
     context.push(mark + tokens.toLocaleString() + limit + " tokens")
     if (tokens && (max || percent != null)) context.push(mark + (max ? (100 * tokens / max).toFixed(2) : percent) + "% used")
   }
-  if (tab?.cost) context.push(`${money(tab.cost)} spent${tab.subCost ? ` · subagents ${money(tab.subCost)}` : ""}`)
+  if (codex && tab.api) {
+    const api = tab.api
+    const usd = (n) => n < 0.0001 ? "<$0.0001" : "$" + n.toFixed(n < 1 ? 4 : 2)
+    if (api.amount) context.push((api.estimated ? "~" : "") + usd(api.amount) + (api.missing ? " partial" : "") + (api.estimated ? " API equivalent" : " reported"))
+    if (api.sub) context.push("Includes ~" + usd(api.sub) + " for subagents")
+    if (api.tokens) context.push((api.streaming ? "~" : "") + api.tokens.toLocaleString() + " total tokens · " + api.cached.toLocaleString() + " cached")
+    if (api.missing) context.push(api.missing.toLocaleString() + " tokens without pricing")
+  } else if (!codex && tab?.cost) context.push(`${money(tab.cost)} spent${tab.subCost ? ` · subagents ${money(tab.subCost)}` : ""}`)
   // Thinking, all agents together (two subagents thinking a minute each are two minutes).
   const thought = (tab?.thinkingMs ?? 0) + (tab?.subThinkingMs ?? 0)
   if (thought >= 1000 || tab?.thinkingNow) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}${tab?.thinkingNow ? " · now" : ""}`)
   $("context").innerHTML = context.map((line) => `<div>${escape(line)}</div>`).join("") || "<div>—</div>"
+}
+
+const workerStatus = (task) => task.running ? "Running" : task.failed ? "Failed" : task.saved ? "Saved" : "Finished"
+function renderTasks() {
+  const tasks = state.tab?.tasks ?? []
+  const box = $("tasks")
+  const active = tasks.filter((task) => task.running)
+  const workers = active.filter((task) => task.worker).length
+  $("tasks-title").textContent = "Tasks" + (active.length ? " · " + active.length + " running" + (workers ? " · " + workers + (workers === 1 ? " agent" : " agents") : "") : "")
+  const html = tasks.map((task) => {
+    const tag = task.worker ? "button" : "div"
+    const detail = [task.detail?.startsWith(task.model) ? "" : task.model, task.detail].filter(Boolean).join(" · ")
+    const mark = task.running ? "●" : task.failed ? "×" : task.saved ? "◇" : "✓"
+    return `<${tag} class="task ${workerStatus(task).toLowerCase()}" data-key="${escape(task.key)}"><b>${mark}</b> ${escape(task.title)}${task.worker ? " ›" : ""}<small>${escape(detail)}</small></${tag}>`
+  }).join("") || "<div>none running</div>"
+  if (box.dataset.view !== html) {
+    box.dataset.view = html
+    box.innerHTML = html
+  }
+}
+
+let workerRequest
+async function showWorker(key) {
+  const dialog = $("worker-view")
+  const tab = state.active
+  const request = workerRequest = {}
+  const body = $("worker-messages")
+  if (!dialog.open) {
+    $("worker-title").textContent = "Worker"
+    $("worker-status").textContent = "Loading…"
+    body.replaceChildren()
+    dialog.showModal()
+  }
+  try {
+    const worker = await get("web/worker?" + new URLSearchParams({ tab, key }))
+    if (workerRequest !== request || !dialog.open || tab !== state.active) return
+    $("worker-title").textContent = worker.title
+    $("worker-status").textContent = [workerStatus(worker), worker.detail].filter(Boolean).join(" · ")
+    const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 48
+    const parts = worker.messages.flatMap((message) => (message.parts ?? []).map((part, i) => renderPart(part, key + ":" + message.id + ":" + i)))
+    body.replaceChildren(...(parts.length ? parts : ["No activity transcript available yet."]))
+    if (follow) body.scrollTop = body.scrollHeight
+    if (worker.running) setTimeout(() => {
+      if (workerRequest === request && dialog.open && tab === state.active) void showWorker(key)
+    }, 1400)
+  } catch (error) {
+    if (workerRequest === request) $("worker-status").textContent = error.message
+  }
 }
 
 function renderPanels() {
@@ -529,7 +584,7 @@ function renderPanels() {
   renderControls()
   renderContext()
   renderUsage()
-  $("tasks").innerHTML = (tab?.tasks ?? []).map((task) => `<div>● ${escape(task.description ?? task.type ?? "task")}</div>`).join("") || "<div>none running</div>"
+  renderTasks()
   const todos = tab?.todos ?? []
   $("checklist-panel").hidden = !todos.length
   $("checklist").innerHTML = todos.map((item) => {
@@ -656,6 +711,9 @@ setInterval(async () => {
     if (state.tab && state.tab.key === key && limits.model === state.tab.modelValue) {
       state.tab.quota = limits.quota
       state.tab.context = limits.context
+      state.tab.api = limits.api
+      state.tab.tasks = limits.tasks
+      renderTasks()
       state.tab.thinkingMs = limits.thinkingMs
       state.tab.subThinkingMs = limits.subThinkingMs
       state.tab.thinkingNow = limits.thinkingNow
@@ -1325,6 +1383,7 @@ function toggleTheme() {
 const drafts = new Map()
 function activate(key) {
   if (state.active === key) return
+  $("worker-view").close()
   const input = $("input")
   if (input.value || state.files.length) drafts.set(state.active, { text: input.value, files: state.files })
   else drafts.delete(state.active)
@@ -1348,6 +1407,13 @@ function layout(part, hidden) {
 }
 
 function wire() {
+  $("tasks").onclick = (event) => {
+    const button = event.target.closest("button.task")
+    if (button) void showWorker(button.dataset.key)
+  }
+  $("worker-close").onclick = () => $("worker-view").close()
+  $("worker-view").onclose = () => { workerRequest = undefined }
+  $("worker-view").onkeydown = (event) => event.stopPropagation()
   wireWorkspace()
   $("open-commands").onclick = () => void openCommands()
   $("cmds-close").onclick = () => $("cmds").classList.add("hidden")

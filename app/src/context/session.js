@@ -39,6 +39,10 @@ import { accessFor } from "./access"
 import { claimResetOffer, fetchPlanUsage, fetchResetOffer, isLimitError, limitResetTime, onSharedPlanUsage, planDetails, publishPlanUsage, spendRate, storeSpendRate } from "./usage"
 import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspend"
 import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
+import { codexChildKey, workerTranscript } from "./codexworkers"
+import { isSubagentTool } from "./tasklist"
+export { isSubagentTool } from "./tasklist"
+import { codexDollars, codexSpend } from "./codexcost"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
 // renames every Claude alias to that provider's model (and drops some), so those tabs use this list.
@@ -599,10 +603,6 @@ export function prettyModel(id        ) {
   if (!match) return id.replace(/-(?:acode|occ)\d+k$/, "")
   const family = match[1][0].toUpperCase() + match[1].slice(1)
   return `Claude ${family} ${match[2]}${match[3] && match[3].length < 3 ? "." + match[3] : ""}`
-}
-
-export function isSubagentTool(name        ) {
-  return name === "Task" || name === "Agent"
 }
 
 function toolResultText(content     )         {
@@ -2628,6 +2628,7 @@ export function createSession(seed             ) {
     key,
     store,
     setStore,
+    refreshIndexedChild,
     draft,
     saveDraft,
     get disposed() {
@@ -3115,6 +3116,7 @@ export function createSession(seed             ) {
     allSessions.delete(self)
     clearTimeout(mcpPoll)
     clearInterval(spendPoll)
+    clearInterval(codexSpendPoll)
     clearTimeout(spendTimer)
     clearTimeout(pauseTimer)
     clearTimeout(wakeTimer)
@@ -3168,7 +3170,7 @@ export function createSession(seed             ) {
     const resume = [options.resume, store.sessionID].find(own)
     const previous = store.engine !== harness.id ? handOver(harness.name) : undefined
     setStore("engine", harness.id)
-    if (harness.id === "codex") startCodexLedger(codexActivity)
+    if (harness.id === "codex") startCodexLedger(codexActivity, allSessions)
     setStore("commands", [])
     setStore("mcp", [])
     setStore("agents", [])
@@ -3427,6 +3429,7 @@ export function createSession(seed             ) {
       })
       loadThinking()
       rememberSessionModel(id, store.model)
+      if (harness.id === "codex") void readCodexSpend()
       rememberSessionEngine(id, harness.id)
       rememberSessionEffort(id, store.effort)
       markHarnessSession(harness.id, id)
@@ -3685,32 +3688,36 @@ export function createSession(seed             ) {
   function acpAgent(update, parent) {
     const id = update.sessionId
     if (!id || id === oc.id) return
-    const key = "acp:" + id
+    const key = oc.harness === "codex" ? codexChildKey(id) : "acp:" + id
     oc.agents.set(id, key)
     if (!findToolPart(key)) {
       if (!replaying) thinkingEnds()
       updateTurn((turn) => {
         settleLastPart(turn)
-        turn.parts.push({ type: "tool", name: "Agent", id: key, input: {}, raw: "", start: replaying ? 0 : Date.now(), status: "running", background: true })
+        const historic = replaying && oc.harness === "codex"
+        turn.parts.push({ type: "tool", name: "Agent", id: key, input: {}, raw: "", start: replaying ? 0 : Date.now(),
+          status: historic ? "completed" : "running", background: !historic, workerUnknown: historic })
       })
     }
-    const state = update.state?.state
-    if (state === "idle" || state === "requires_action") endWorkerThinking(key)
-    if (state === "idle") finishChild(key)
+    const state = update.state?.state === "idle" && update.state.background?.length ? "running" : update.state?.state
+    if (state === "idle" || state === "requires_action" || state === "unknown") endWorkerThinking(key)
+    if (state === "idle" || state === "unknown") finishChild(key)
     updateTool(key, (part) => {
       if (parent && parent !== oc.id) part.parentAgent = parent
       if (update.title) part.input.subagent_type = update.title
       if (update.description) part.input.description = update.description
-      if (state === "idle") {
+      if (state === "idle" || state === "unknown") {
         const reason = update.state.stopReason
         part.background = false
         part.childTitle = undefined
         part.end = replaying ? 0 : Date.now()
         part.status = update.state.error || reason === "error" || reason === "cancelled" ? "error" : "completed"
+        part.workerUnknown = state === "unknown"
         part.error = part.status === "error" ? update.state.error?.message ?? reason : undefined
         const messages = store.children[key] ?? []
         part.output = messages.at(-1)?.parts?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
       } else if (state === "running" || state === "requires_action") {
+        part.workerUnknown = false
         if (part.end !== undefined || !part.start && !replaying) part.start = replaying ? 0 : Date.now()
         if (state === "requires_action") part.childTitle = "Waiting for input"
         else if (part.childTitle === "Waiting for input") part.childTitle = undefined
@@ -3720,7 +3727,7 @@ export function createSession(seed             ) {
       }
     })
     const part = findToolPart(key)
-    if (state === "idle") setStore("tasks", produce((tasks) => { delete tasks[key] }))
+    if (state === "idle" || state === "unknown") setStore("tasks", produce((tasks) => { delete tasks[key] }))
     else if (part?.background && (!replaying || state === "running" || state === "requires_action")) {
       setStore("tasks", key, {
         toolUseId: key, type: "subagent", start: part.start, background: true,
@@ -3757,6 +3764,16 @@ export function createSession(seed             ) {
     const key = oc.agents.get(id)
     if (!key) return
     const kind = update.sessionUpdate
+    if (kind === "config_option_update") {
+      const current = acpModels(update)?.current ?? update.configOptions?.find(option => option.id === "model")?.currentValue
+      if (typeof current === "string") updateTool(key, part => { part.input.model = current })
+      return
+    }
+    if (indexedViews.has(key) && ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan_update"].includes(kind)) {
+      // The ACP stream owns the transcript as soon as it is available.
+      indexedViews.delete(key)
+      setStore("children", key, [])
+    }
     if (kind === "plan_update" && update.plan?.type === "markdown") return acpPlan(update.plan, key)
     if (kind === "plan" || kind === "plan_update" && update.plan?.type === "items") {
       const active = (update.plan?.entries ?? update.entries ?? []).find((item) => item.status === "in_progress")
@@ -3925,8 +3942,13 @@ export function createSession(seed             ) {
             }
             setStore("context", reconcile(reading))
           }
-          if (typeof update.cost?.amount === "number") setStore("cost", update.cost.amount)
+          if (Number.isFinite(update.cost?.amount) && update.cost.amount >= 0) {
+            if (oc?.harness !== "codex") setStore("cost", update.cost.amount)
+            else if (!replaying && update.cost.currency?.toUpperCase() === "USD")
+              setStore("codexCharge", { id: store.sessionID, amount: update.cost.amount })
+          }
         })
+        if (oc?.harness === "codex" && !replaying) void readCodexSpend()
         return
       case "available_commands_update":
         setStore(
@@ -5037,6 +5059,7 @@ export function createSession(seed             ) {
 
   function resetTranscript() {
     resetMemoryContext(api)
+    indexedViews.clear()
     // saveUnsent/restoreUnsent own each session's backlog across navigation.
     unsent.length = 0
     carryNote = undefined
@@ -5589,19 +5612,27 @@ export function createSession(seed             ) {
     return true
   }
 
+  const indexedViews = new Map()
+  function refreshIndexedChild(id = store.child) {
+    if (!id?.startsWith("acp:") || store.engine !== "codex" || (!indexedViews.has(id) && store.children[id]?.length)) return
+    const row = indexedChildren(store).find(child => codexChildKey(child.id) === codexChildKey(id))
+    if (!row) return
+    const stamp = [row.revision, row.running, row.failed, row.model].join("/")
+    if (indexedViews.get(id) === stamp && store.children[id]?.length) return
+    indexedViews.set(id, stamp)
+    const saved = workerTranscript(row)
+    setStore("children", id, reconcile(saved))
+    if (!findToolPart(id)) setStore("logParts", id, {
+      type: "tool", name: "Agent", id, input: { subagent_type: row.agent_role || "Codex", description: row.agent_nickname || row.model },
+      status: row.running ? "running" : row.failed ? "error" : "completed", childTitle: row.activity,
+      start: row.start, end: row.end, children: row.tools,
+      output: saved.length || row.running ? undefined : "No local transcript available.",
+    })
+  }
+
   /** Open a subagent in this tab's subagent view; one whose conversation isn't in memory comes from its saved log. */
   function openSubagent(id) {
-    if (id?.startsWith("acp:") && store.engine === "codex" && !store.children[id]?.length) {
-      const row = indexedChildren(store).find((child) => "acp:" + child.id === id)
-      if (row) {
-        const saved = nativeHistory("codex", row.id, store.cwd)
-        if (saved?.length) setStore("children", id, saved)
-        if (!findToolPart(id)) setStore("logParts", id, {
-          type: "tool", name: "Agent", id, input: { subagent_type: row.agent_role || "Codex", description: row.agent_nickname || row.model },
-          status: "completed", output: saved?.length ? undefined : "No local transcript available.",
-        })
-      }
-    }
+    if (id) refreshIndexedChild(id)
     if (id && !id.startsWith("acp:") && !store.children[id]?.length && store.sessionID) {
       const log = subagentLogs(store.cwd, store.sessionID).find((item) => item.toolUseId === id)
       if (log) return showSubagentLog(log)
@@ -5652,6 +5683,7 @@ export function createSession(seed             ) {
 
   function finishTurn(info                     = {}) {
     setStore("codexStream", undefined)
+    if (store.engine === "codex") void readCodexSpend()
     const atEnd = generation
     setTimeout(() => {
       if (atEnd === generation && !disposed && (current || oc)) saveHistory()
@@ -6212,6 +6244,40 @@ export function createSession(seed             ) {
   }, 2000)
   spendPoll.unref?.()
 
+  // Local reads only. A single scan per tab may be in flight, even when ACP
+  // sends several usage updates together. Give late transcript writes time.
+  let readingCost = false
+  let nextCostRead = 0
+  async function readCodexSpend() {
+    const id = store.sessionID
+    const gen = generation
+    if (!id || disposed || !store.ready || store.engine !== "codex") return
+    if (readingCost) {
+      nextCostRead = 0
+      return
+    }
+    readingCost = true
+    nextCostRead = Date.now() + 1000
+    try {
+      const sample = await codexSpend(id, store.cwd)
+      if (sample && !disposed && gen === generation && store.sessionID === id && store.engine === "codex")
+        setStore("codexSpend", reconcile({ ...sample, id }))
+    } catch (error) {
+      log("Codex API estimate", errorMessage(error))
+    } finally {
+      readingCost = false
+    }
+  }
+  const codexSpendPoll = setInterval(() => {
+    if (store.engine !== "codex" || !store.ready || readingCost || disposed) return
+    const busy = store.status === "running" || Object.keys(store.tasks).length || indexedChildren(store).some((row) => row.running)
+    if (busy || Date.now() >= nextCostRead) {
+      void readCodexSpend()
+      if (!busy) nextCostRead = Date.now() + 30_000
+    }
+  }, 1000)
+  codexSpendPoll.unref?.()
+
   function liveTokens(chars, input = false) {
     if (!chars) return
     if (input) liveInput += chars / 4
@@ -6221,7 +6287,12 @@ export function createSession(seed             ) {
     if (Date.now() - liveShown < (store.engine ? 80 : 250)) return
     liveShown = Date.now()
     if (store.engine === "codex" && !replaying && ocPrompting) {
-      setStore("codexStream", { since: store.codexStream?.since ?? liveShown, tokens: Math.round(liveInput + liveOutput), units: liveInput + liveOutput * 5 })
+      const incoming = Math.round(liveInput)
+      const outgoing = Math.round(liveOutput)
+      setStore("codexStream", {
+        since: store.codexStream?.since ?? liveShown, tokens: incoming + outgoing, units: liveInput + liveOutput * 5,
+        input: incoming, output: outgoing, dollars: codexDollars(store.model, incoming, 0, outgoing, liveBase + incoming),
+      })
     }
     if (!liveBase && !(store.engine === "codex" && ocPrompting)) return
     const tokens = Math.round(liveBase + liveInput + liveOutput)

@@ -21,6 +21,7 @@ import { dialog, truncate } from "../ui/dialog"
 import { Spinner } from "../component/spinner"
 import { UsageBar } from "../component/prompt"
 import { displayQuota } from "../context/codexusage"
+import { apiAmount, apiLabel, apiValue } from "../context/apivalue"
 import { FileTreeSection } from "../component/filetree"
 import { openChild, TASK_KINDS, taskEntries } from "./session"
 import { Slot } from "../plugin/slots"
@@ -98,8 +99,9 @@ function ThinkingTime() {
 }
 
 export function ContextSection() {
+  const api = createMemo(() => apiValue(store))
   return (
-    <Show when={store.context || (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0 || store.thinkingMs > 0 || store.subThinkingMs > 0 || store.thinkingSince !== undefined || store.subThinkingOpen?.length}>
+    <Show when={store.context || api()?.tokens || (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0 || store.thinkingMs > 0 || store.subThinkingMs > 0 || store.thinkingSince !== undefined || store.subThinkingOpen?.length}>
       <box>
         <text fg={theme.text}>
           <b>Context</b>
@@ -118,7 +120,15 @@ export function ContextSection() {
           )}
         </Show>
         <ThinkingTime />
-        <Show when={(store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0}>
+        <Show when={apiLabel(api())}>
+          <box onMouseUp={(event) => { if (event.button === 0) runCommand("harness.status") }}>
+            <text fg={theme.textMuted}>{apiLabel(api())}</text>
+            <Show when={api()?.sub > 0}>
+              <text fg={theme.textMuted}>{apiAmount(api().sub)} subagents</text>
+            </Show>
+          </box>
+        </Show>
+        <Show when={store.engine !== "codex" && (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0}>
           <text fg={theme.textMuted}>
             {(store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) < 0.01 ? "<$0.01" : money.format((store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0))} spent
             <Show when={(store.historySubCost ?? 0) + (store.subCost ?? 0) + (store.liveSubCost ?? 0) > 0}>
@@ -267,17 +277,24 @@ export function McpSection() {
   )
 }
 
-export function TasksSection() {
-  const entries = createMemo(() => taskEntries())
+export function TasksSection(props) {
+  const entries = createMemo(() => props.entries ?? taskEntries())
+  const running = createMemo(() => entries().filter((entry) => entry.running).length)
+  // Keep the session overview short even after dozens of worker launches.
+  const visible = createMemo(() => {
+    if (props.full || entries().length <= 4) return entries()
+    const active = entries().slice(0, running())
+    return active.length >= 4 ? active : [...active, ...entries().slice(-(4 - active.length))]
+  })
   const groups = createMemo(() =>
-    TASK_KINDS.map((kind) => ({ ...kind, items: entries().filter((entry) => entry.kind === kind.id) })).filter((group) => group.items.length),
+    TASK_KINDS.map((kind) => ({ ...kind, items: visible().filter((entry) => entry.kind === kind.id) })).filter((group) => group.items.length),
   )
   return (
     <Show when={entries().length}>
       <Section
         title="Tasks"
         collapsible={entries().length > 2}
-        right={<text fg={theme.textMuted}>{entries().filter((entry) => entry.running).length || ""}</text>}
+        right={<text fg={running() ? theme.secondary : theme.textMuted}>{running() ? running() + " running" : entries().length}</text>}
       >
         <For each={groups()}>
           {(group) => (
@@ -287,22 +304,27 @@ export function TasksSection() {
               </Show>
               <For each={group.items}>
                 {(entry) => (
-                  <box flexDirection="row" gap={1} onMouseUp={() => (entry.part ? openChild(entry.part) : runCommand("tasks.list"))}>
-                    <Show
-                      when={entry.running}
-                      fallback={<text flexShrink={0} fg={entry.failed ? theme.error : theme.textMuted}>{entry.indexed ? "◇" : entry.failed ? "✗" : "✓"}</text>}
-                    >
-                      <Spinner color={entry.kind === "subagent" || entry.kind === "remote" ? theme.secondary : theme.textMuted} />
+                  <box flexShrink={0} onMouseUp={() => (entry.part ? openChild(entry.part) : runCommand("tasks.list"))}>
+                    <box flexDirection="row" gap={1}>
+                      <Show when={entry.running} fallback={<text flexShrink={0} fg={entry.failed ? theme.error : theme.textMuted}>{entry.failed ? "✗" : entry.indexed && !entry.end ? "◇" : "✓"}</text>}>
+                        <Spinner color={entry.kind === "subagent" || entry.kind === "remote" ? theme.secondary : theme.textMuted} />
+                      </Show>
+                      <text fg={entry.part && entry.part === store.child ? theme.primary : entry.running ? theme.text : theme.textMuted} wrapMode="none" truncate flexShrink={1}>
+                        {entry.title.replace(" Subagent — ", ": ")}
+                      </text>
+                    </box>
+                    <Show when={entry.activity || (props.full && entry.detail)}>
+                      <text fg={theme.textMuted} wrapMode="none" truncate>{"  " + (entry.activity || entry.detail)}</text>
                     </Show>
-                    <text fg={entry.running ? theme.text : theme.textMuted} wrapMode="none" truncate flexShrink={1}>
-                      {entry.title.replace(" Subagent — ", ": ")}
-                    </text>
                   </box>
                 )}
               </For>
             </>
           )}
         </For>
+        <Show when={visible().length < entries().length}>
+          <text fg={theme.primary} onMouseUp={() => runCommand("tasks.list")}>All {entries().length} tasks ›</text>
+        </Show>
       </Section>
     </Show>
   )
@@ -683,13 +705,14 @@ const [sideTab, setSideTab] = createSignal("session")
 export const nextSideTab = () => setSideTab((id) => SIDE_TABS[(SIDE_TABS.findIndex((tab) => tab.id === id) + 1) % SIDE_TABS.length].id)
 
 function SideTabs(props) {
+  const running = createMemo(() => props.entries.filter((entry) => entry.running).length)
   return (
     <box flexShrink={0} flexDirection="row" gap={1} paddingBottom={props.compact ? 0 : 1}>
       <For each={SIDE_TABS}>
         {(tab) => (
           <box paddingLeft={1} paddingRight={1} backgroundColor={sideTab() === tab.id ? theme.backgroundElement : undefined} onMouseUp={() => setSideTab(tab.id)}>
             <text fg={sideTab() === tab.id ? theme.text : theme.textMuted} attributes={sideTab() === tab.id ? TextAttributes.BOLD : undefined}>
-              {tab.title}
+              {tab.title}{tab.id === "work" && running() ? " " + running() : ""}
             </text>
           </box>
         )}
@@ -708,7 +731,7 @@ function FooterSlot(props) {
   )
 }
 
-export function Sidebar() {
+export function Sidebar(props) {
   const dimensions = useTerminalDimensions()
   const layout = createMemo(() => sidebarLayout(dimensions().width))
   const compact = () => dimensions().height <= 32
@@ -731,7 +754,7 @@ export function Sidebar() {
           </text>
         </Slot>
       </box>
-      <SideTabs compact={compact()} />
+      <SideTabs compact={compact()} entries={props.entries} />
       <scrollbox flexGrow={1} minHeight={0} horizontalScrollbarOptions={{ visible: false }} verticalScrollbarOptions={{ visible: false }}>
         <box flexShrink={0} gap={compact() ? 0 : 1} paddingRight={1}>
           <Switch>
@@ -740,10 +763,10 @@ export function Sidebar() {
               <FileTreeSection />
             </Match>
             <Match when={sideTab() === "work"}>
-              <TasksSection />
+              <TasksSection entries={props.entries} full />
               <PlanSection />
               <TodoSection />
-              <Show when={!taskEntries().length && !store.todos?.length}>
+              <Show when={!props.entries.length && !store.todos?.length}>
                 <text fg={theme.textMuted}>No tasks, plan or checklist in this session yet.</text>
               </Show>
             </Match>

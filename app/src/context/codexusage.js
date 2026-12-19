@@ -4,6 +4,7 @@ import { atomicText } from "./conversations"
 import { stateDir } from "./paths"
 import { meterValue } from "./meter-motion"
 import { codexChildRows } from "./harnesssessions"
+import { descendants, workerRows } from "./codexworkers"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { createSignal } from "solid-js"
@@ -20,7 +21,7 @@ const [samples, publish] = createSignal(new Map())
 const [indexed, setIndexed] = createSignal([])
 export function indexedChildren(store) {
   if (store.engine !== "codex" || !store.sessionID) return []
-  return indexed().filter((child) => child.parent === store.sessionID && child.cwd === store.cwd)
+  return descendants(indexed(), [store])
 }
 
 // session/load may omit usage. Use only the most recent request's size
@@ -117,7 +118,6 @@ function discover() {
   let db
   try {
     db = new DatabaseSync(path.join(root, "state_5.sqlite"), { readOnly: true })
-    try { setIndexed(codexChildRows(db)) } catch {}
     // Include child threads and resumed conversations even in older date folders.
     const rows = db.prepare(`select rollout_path from threads where archived = 0
       and updated_at >= ? order by updated_at desc limit 64`).all(Math.floor(Date.now() / 1000) - 7 * 86400)
@@ -130,6 +130,7 @@ function discover() {
     active = [...paths]
     listed = Date.now()
     for (const file of files.keys()) if (!paths.has(file)) files.delete(file)
+    try { return codexChildRows(db, undefined, true) } catch { return [] }
   } finally { db?.close() }
 }
 
@@ -219,7 +220,7 @@ function calculate() {
 
 // One reader per process regardless of tab count. An idle window still follows
 // work in other windows using the same store. No API calls or generated text.
-export function startCodexLedger(activity) {
+export function startCodexLedger(activity, tabs) {
   if (started) return
   started = true
   async function tick() {
@@ -229,8 +230,15 @@ export function startCodexLedger(activity) {
       return
     }
     try {
-      const refresh = Date.now() - listed > (running ? 1200 : 8000)
-      if (refresh) discover()
+      const refresh = Date.now() - listed > (running || indexed().some(row => row.running) ? 1000 : 8000)
+      if (refresh) {
+        const rows = discover()
+        const workers = await workerRows(rows, [...tabs].map(tab => tab.store), sessions)
+        if (JSON.stringify(indexed()) !== JSON.stringify(workers)) {
+          setIndexed(workers)
+          for (const tab of tabs) if (tab.store.child) tab.refreshIndexedChild()
+        }
+      }
       let changed = false
       for (const file of refresh ? active : active.slice(0, 12)) {
         try { if (await ingest(file)) changed = true } catch {}

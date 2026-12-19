@@ -520,17 +520,18 @@ export async function deleteHarnessSession(id, engine = harnessSessionEngine(id)
 }
 
 /** Local snapshot only. Do not start a second writer or read prompt bodies for /codex. */
-export function codexChildRows(db, parent) {
+export function codexChildRows(db, parent, rollouts = false) {
   const columns = new Set(db.prepare("PRAGMA table_info(threads)").all().map((row) => row.name))
   const edges = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'").get()
   const attached = columns.has("attached_thread_parent_id")
   if (!edges && !attached) return []
   const parentId = edges && attached ? "coalesce(e.parent_thread_id,t.attached_thread_parent_id)" : edges ? "e.parent_thread_id" : "t.attached_thread_parent_id"
   const query = db.prepare(`SELECT t.id, t.cwd, t.model, t.agent_nickname, t.agent_role, t.tokens_used, ${parentId} AS parent,
+    ${rollouts ? "t.rollout_path, t.created_at, t.archived," : ""}
     ${edges ? "e.status" : "null"} AS status FROM threads t
     ${edges ? "LEFT JOIN thread_spawn_edges e ON t.id = e.child_thread_id" : ""}
     WHERE ${parentId} ${parent ? "= ?" : "IS NOT NULL"} AND coalesce(t.model, '') != 'codex-auto-review'
-    ORDER BY t.updated_at DESC LIMIT 256`)
+    ORDER BY t.updated_at DESC ${rollouts ? "" : "LIMIT 256"}`)
   return parent ? query.all(parent) : query.all()
 }
 

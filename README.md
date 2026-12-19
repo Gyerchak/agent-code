@@ -189,8 +189,16 @@ manual memory edits send no prompt. Model inference and content sent with a futu
   available sandbox and approval presets. Changing a preset requires confirmation. Syncing Agent
   Code preferences leaves the native preset alone. Install, download, test and question settings
   guide the agent. They cannot guarantee that the harness asks before each action.
-- **Tasks** shows live subagents reported by the harness. Codex children found only in the local
-  index appear as saved threads. Orchestrator limits are requests to native agents. Availability,
+- **Codex API value** shows what the session and its workers would cost at
+  [standard OpenAI API prices](https://developers.openai.com/api/docs/pricing). A tilde marks
+  estimates. The amount can differ from subscription charges. Click it in the sidebar or open
+  `/harness` to see cached and uncached input, output and the workers' share. Local usage records
+  replace streaming estimates. A partial price excludes tokens with missing rates or usage data.
+- **Tasks** shows the running count above the prompt. Click it or open `/tasks`, the Work tab or
+  the web task list to see worker activity and open a transcript. Codex live updates and local
+  thread records are merged. When the live transcript is missing, Agent Code shows up to 128
+  recent text and tool entries from the worker's local log. An open thread can be idle.
+  Orchestrator limits are requests to native agents. Availability,
   model choice and the permissions inherited by workers depend on the adapter and parent session.
 - **Preferences** in the sidebar switches all selected preferences off or on with a left click.
   Right-click to choose **Be aware** (background information, the default), **When best**,

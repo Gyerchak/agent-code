@@ -1,13 +1,14 @@
-import { indexedChildren } from "../context/codexusage"
+import { subagentTitle, taskEntries as collectTasks } from "../context/tasklist"
+export { TASK_KINDS, subagentTitle, titlecase } from "../context/tasklist"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { spawn } from "node:child_process"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, Match, on, Show, Switch } from "solid-js"
 import { actions, refs, dockedSidebarWidth, setSidebarOpen, showScrollbar, showThinking, sidebarShown, transcriptDetail } from "../context/app"
-import { shortcut } from "../context/keymap"
+import { runCommand, shortcut } from "../context/keymap"
 import { dialog } from "../ui/dialog"
 import { active, store } from "../context/tabs"
-import { agentIndex, isSubagentTool, prettyModel, agentName, subagentLogs } from "../context/session"
+import { agentIndex, isSubagentTool, prettyModel, agentName } from "../context/session"
 import { agentColor, alpha, mutedSyntax, syntax, theme } from "../context/theme"
 import { Prompt } from "../component/prompt"
 import { Elapsed, Spinner } from "../component/spinner"
@@ -41,111 +42,12 @@ export function duration(ms        ) {
   return `${minutes}m ${Math.round(seconds % 60)}s`
 }
 
-/** Subagent (Task/Agent) tool calls of the transcript, in order. */
-/** Kinds of work shown in Tasks, in display order. */
-export const TASK_KINDS = [
-  { id: "subagent", title: "Subagents" },
-  { id: "remote", title: "Remote agents" },
-  { id: "shell", title: "Shell processes" },
-  { id: "terminal", title: "Terminals (! commands)" },
-  { id: "monitor", title: "Monitors" },
-  { id: "workflow", title: "Workflows" },
-  { id: "other", title: "Other tasks" },
-]
+export const taskEntries = () => collectTasks(store)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-function kindOf(type                    )           {
-  const value = (type ?? "").toLowerCase()
-  if (/remote/.test(value)) return "remote"
-  if (/bash|shell|command/.test(value)) return "shell"
-  if (/monitor|watch/.test(value)) return "monitor"
-  if (/workflow/.test(value)) return "workflow"
-  if (/terminal|pty/.test(value)) return "terminal"
-  if (/agent/.test(value)) return "subagent"
-  return "other"
-}
-
-/** Every task of the focused tab, classified: subagents, shells, terminals, monitors, … */
-export function taskEntries()              {
-  const agents = subagentParts()
-  const isRunning = (part          ) => part.status === "running" || part.status === "pending" || !!part.background
-  const out              = agents.map((part) => ({
-    kind: /remote/i.test(String(part.input?.subagent_type ?? "")) ? "remote" : "subagent",
-    key: `agent:${part.id}`,
-    title: subagentTitle(part),
-    running: isRunning(part),
-    failed: part.status === "error",
-    detail: [isRunning(part) ? part.childTitle?.slice(0, 24) : part.children ? part.children + " tools" : "",
-      part.childTokens ? part.childTokens.toLocaleString() + " ctx" : ""].filter(Boolean).join(" · "),
-    part: part.id,
-  }))
-  for (const child of indexedChildren(store)) {
-    const id = "acp:" + child.id
-    if (agents.some((part) => part.id === id)) continue
-    // An indexed thread can be open but idle. Only adapter events establish
-    // that an agent is currently working.
-    out.push({
-      key: "agent:" + id, part: id, kind: "subagent", indexed: true, running: false,
-      title: child.agent_nickname || child.agent_role || "Codex " + child.id.slice(0, 8),
-      detail: [child.model, (child.tokens_used ?? 0).toLocaleString() + " tokens"].filter(Boolean).join(" · "),
-    })
-  }
-  // Background shells, monitors and workflows from the conversation itself, so they stay listed once finished.
-  const toolTasks = new Set()
-  for (const message of store.messages) {
-    if (message.type !== "assistant") continue
-    for (const part of message.parts) {
-      if (part.type !== "tool") continue
-      const kind = part.name === "Bash" && (part.input?.run_in_background || part.background) ? "shell" : part.name === "Monitor" ? "monitor" : /workflow/i.test(part.name) ? "workflow" : undefined
-      if (!kind) continue
-      toolTasks.add(part.id)
-      const running = part.status === "running" || part.status === "pending" || !!part.background
-      const title = kind === "shell" ? `$ ${String(part.input?.command ?? "").split("\n")[0]}` : String(part.input?.description ?? part.input?.name ?? part.name)
-      out.push({ kind, key: `tool:${part.id}`, title: title.slice(0, 120), running, failed: part.status === "error", detail: part.input?.description && kind === "shell" ? String(part.input.description).slice(0, 30) : undefined })
-    }
-  }
-  for (const [id, task] of Object.entries(store.tasks)) {
-    if (task.toolUseId && (agents.some((part) => part.id === task.toolUseId) || toolTasks.has(task.toolUseId))) continue
-    out.push({ kind: kindOf(task.type), key: `task:${id}`, title: task.description, running: true, detail: task.type, task: id })
-  }
-  for (const message of store.messages)
-    if (message.type === "shell") out.push({ kind: "terminal", key: `shell:${message.id}`, title: `! ${message.command}`, running: !!message.running })
-  return out
-}
-
-export function subagentParts()             {
-  const out             = []
-  for (const message of store.messages) {
-    if (message.type !== "assistant") continue
-    for (const part of message.parts) if (part.type === "tool" && isSubagentTool(part.name)) out.push(part)
-  }
-  return out
-}
-
-export function titlecase(text        ) {
-  return text
-    .split(/[-_\s]/)
-    .filter(Boolean)
-    .map((word) => word[0].toUpperCase() + word.slice(1))
-    .join(" ")
-}
-
-export function subagentTitle(part          ) {
-  const type = titlecase(typeof part.input.subagent_type === "string" ? part.input.subagent_type : "General")
-  return (part.parentAgent ? "↳ " : "") + type + " Subagent" + (part.input.description ? " — " + part.input.description : "")
+// Include indexed Codex threads even when the adapter replayed no Agent tool.
+// A worker changing state should not change its position while cycling.
+export function subagentParts(entries = taskEntries()) {
+  return entries.filter((entry) => entry.part).sort((a, b) => a.order - b.order).map((entry) => ({ id: entry.part }))
 }
 
 /** Subagent result text without Claude Code's hand-back framing and trailing agent id. */
@@ -183,6 +85,8 @@ const TRANSCRIPT_WINDOW = 60
 
 export function Session() {
   const dimensions = useTerminalDimensions()
+  const entries = createMemo(() => taskEntries())
+  const selectedWorker = createMemo(() => store.child && entries().find((entry) => entry.part === store.child))
   const dockWidth = createMemo(() => dockedSidebarWidth(dimensions().width))
   const dockMods = createMemo(() => modPanesVisible() && dimensions().width >= 120 &&
     dimensions().width - dockWidth() - MOD_PANE_WIDTH >= 50)
@@ -191,6 +95,17 @@ export function Session() {
   // A subagent opened from its saved log may have no row in the conversation any more: its stand-in then.
   const childPart = createMemo(() => (store.child ? (active().findToolPart(store.child) ?? store.logParts?.[store.child]) : undefined))
   const transcript = createMemo(() => (store.child ? (store.children[store.child] ?? []) : store.messages))
+  const childResult = createMemo(() => {
+    const part = childPart()
+    if (!part?.output || part.status !== "completed" || selectedWorker()?.running) return
+    // ACP echoes the last worker message as the tool result.
+    if (part.id.startsWith("acp:")) {
+      const last = transcript().at(-1)?.parts?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+      if (last === part.output) return
+      return part.output
+    }
+    return subagentResult(part.output)
+  })
   // Only the newest messages are drawn (see TRANSCRIPT_WINDOW); scrolling to the top draws more.
   const [shown, setShown] = createSignal(TRANSCRIPT_WINDOW)
   const windowStart = createMemo(() => Math.max(0, transcript().length - shown()))
@@ -293,7 +208,7 @@ export function Session() {
             onMouseScroll={updateAway}
           >
             <Show when={childPart()}>
-              {(part                ) => <ChildHeader part={part()} />}
+              {(part) => <ChildHeader part={part()} entry={selectedWorker()} />}
             </Show>
             <Show when={windowStart() > 0}>
               <box flexShrink={0} paddingBottom={1} onMouseUp={() => showEarlier()}>
@@ -320,13 +235,13 @@ export function Session() {
                 </Switch>
               )}
             </For>
-            <Show when={childPart() && childPart() .status === "completed" && childPart() .output}>
+            <Show when={childResult()}>
               <box marginTop={1} paddingLeft={3} flexShrink={0}>
                 <box border={["left"]} customBorderChars={SplitBorder.customBorderChars} borderColor={theme.success} paddingLeft={2}>
                   <text fg={theme.textMuted}>Result</text>
                   <markdown
                     syntaxStyle={syntax()}
-                    content={subagentResult(childPart() .output )}
+                    content={childResult()}
                     fg={theme.markdownText}
                     bg={theme.background}
                     conceal={true}
@@ -342,6 +257,7 @@ export function Session() {
           </scrollbox>
         </box>
         <box height={1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+          <TaskSummary entries={entries()} />
           <Show when={awayFromBottom()}>
             <box
               paddingLeft={1}
@@ -360,7 +276,7 @@ export function Session() {
             <Match when={store.elicitations[0]}>{(entry           ) => <ElicitationPrompt entry={entry()} />}</Match>
             <Match when={store.permissions[0]}>{(request           ) => <PermissionPrompt request={request()} />}</Match>
             <Match when={childPart()}>
-              {(part                ) => <SubagentFooter part={part()} />}
+              {(part) => <SubagentFooter part={part()} entries={entries()} entry={selectedWorker()} />}
             </Match>
             <Match when={true}>
               <Show when={modPanesVisible() && !dockMods()}>
@@ -384,7 +300,7 @@ export function Session() {
       </Show>
       <Show when={dockWidth() > 0}>
         <box flexShrink={0} width={dockWidth()}>
-          <Sidebar />
+          <Sidebar entries={entries()} />
         </box>
       </Show>
       <Show when={sidebarShown(dimensions().width) && !dockWidth()}>
@@ -398,46 +314,76 @@ export function Session() {
           backgroundColor={RGBA.fromInts(0, 0, 0, 70)}
           onMouseUp={() => setSidebarOpen(undefined)}
         >
-          <Sidebar />
+          <Sidebar entries={entries()} />
         </box>
       </Show>
     </box>
   )
 }
 
-function ChildHeader(props                    ) {
+// The jump-to-latest line stays visible even when the sidebar is hidden or
+// the footer has room only for context and cost.
+function TaskSummary(props) {
+  const running = createMemo(() => props.entries.filter((entry) => entry.running))
+  const label = createMemo(() => {
+    const agents = running().filter((entry) => entry.kind === "subagent" || entry.kind === "remote").length
+    const other = running().length - agents
+    const count = (n, kind) => n + " " + kind + (n === 1 ? "" : "s")
+    if (!running().length) return count(props.entries.length, "task")
+    return [agents && count(agents, "subagent"), other && count(other, "task")].filter(Boolean).join(" · ") + " running"
+  })
+  return (
+    <Show when={props.entries.length > 0}>
+      <box flexGrow={1} flexShrink={1} minWidth={0} flexDirection="row" gap={1} onMouseUp={() => runCommand("tasks.list")}>
+        <Show when={running().length > 0}><Spinner color={theme.secondary} /></Show>
+        <text fg={running().length ? theme.secondary : theme.textMuted} wrapMode="none" truncate flexShrink={1}>
+          {label()} <span style={{ fg: theme.textMuted }}>· /tasks</span>
+        </text>
+      </box>
+    </Show>
+  )
+}
+
+function ChildHeader(props) {
+  const status = () => {
+    const item = props.entry
+    if (!item) return props.part.background ? "running" : props.part.status
+    return item.running ? "running" : item.failed ? "failed" : item.indexed && !item.end ? "saved" : "completed"
+  }
   return (
     <box marginTop={1} flexShrink={0} border={["left"]} customBorderChars={SplitBorder.customBorderChars} borderColor={theme.secondary}>
       <box paddingLeft={2} paddingTop={1} paddingBottom={1} backgroundColor={theme.backgroundPanel}>
         <text fg={theme.text} attributes={TextAttributes.BOLD}>
-          {subagentTitle(props.part)}
+          {props.entry?.title ?? subagentTitle(props.part)}
         </text>
         <text fg={theme.textMuted}>
-          {props.part.status === "running" || props.part.status === "pending" || props.part.background ? "running" : props.part.status}
-          {props.part.children ? ` · ${props.part.children} tool${props.part.children === 1 ? "" : "s"}` : ""}
+          {[status(), props.entry?.activity && props.entry?.model, props.entry?.detail].filter(Boolean).join(" · ")}
         </text>
+        <Show when={props.part.error}><text fg={theme.error}>{props.part.error}</text></Show>
       </box>
     </box>
   )
 }
 
 /** Footer shown instead of the prompt while viewing a subagent (port of opencode's subagent-footer). */
-function SubagentFooter(props                    ) {
-  const list = createMemo(() => subagentParts())
+function SubagentFooter(props) {
+  const list = createMemo(() => subagentParts(props.entries))
   const index = createMemo(() => list().findIndex((part) => part.id === props.part.id))
-  const running = () => props.part.status === "running" || props.part.status === "pending" || !!props.part.background
+  const running = () => props.entry?.running ?? (props.part.status === "running" || props.part.status === "pending" || !!props.part.background)
+  const failed = () => props.entry?.failed ?? (props.part.status === "error")
+  const saved = () => props.entry?.indexed && !props.entry.end
   return (
     <box border={["left"]} borderColor={theme.secondary} customBorderChars={SplitBorder.customBorderChars}>
       <box paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1} backgroundColor={theme.backgroundElement} gap={1}>
         <box flexDirection="row" gap={1}>
-          <Show when={running()} fallback={<text fg={props.part.status === "error" ? theme.error : theme.success}>{props.part.status === "error" ? "✗" : "✓"}</text>}>
+          <Show when={running()} fallback={<text fg={failed() ? theme.error : saved() ? theme.textMuted : theme.success}>{failed() ? "✗" : saved() ? "◇" : "✓"}</text>}>
             <Spinner color={theme.secondary} />
           </Show>
           <text fg={theme.text} wrapMode="none" truncate flexShrink={1}>
-            {subagentTitle(props.part)}
+            {props.entry?.title ?? subagentTitle(props.part)}
           </text>
           <text fg={theme.textMuted} flexShrink={0}>
-            {index() + 1}/{list().length}
+            {index() >= 0 ? (index() + 1) + "/" + list().length : ""}
           </text>
         </box>
         <box flexDirection="row" gap={3}>

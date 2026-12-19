@@ -69,7 +69,7 @@ export async function codexUsage(file, start, end) {
   })
 }
 
-async function portableRead(file, start, end, tail, parse = parseLine) {
+export async function portableRead(file, start, end, tail, parse = parseLine) {
   const handle = await open(file, "r")
   let offset = start
   let rest = []
