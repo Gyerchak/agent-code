@@ -35,6 +35,7 @@ fi
 PATH="$(dirname "$NODE"):$PATH"
 export PATH
 bold "Node.js $("$NODE" --version) found."
+command -v npm >/dev/null 2>&1 || fail "Install npm alongside Node.js and run this installer again."
 
 # 2. The code: from this copy of the repository, or downloaded from GitHub.
 # Piped (curl … | sh) there is no script file: $0 is the shell, and the current folder is not this repository.
@@ -59,17 +60,21 @@ else
   cp -R "$TMP"/*/app "$HOME_DIR/app.new"
   rm -rf "$TMP"
 fi
-# An update keeps nothing but the code: settings and keys live in your config folders.
-rm -rf "$HOME_DIR/app"
-mv "$HOME_DIR/app.new" "$HOME_DIR/app"
-
-# 3. Dependencies and build.
+# 3. Finish the new build before replacing the current application.
 bold "Installing dependencies and building (a minute)"
-( cd "$HOME_DIR/app" && npm ci --no-audit --no-fund --loglevel=error && npm run build --silent )
+( cd "$HOME_DIR/app.new" && npm ci --no-audit --no-fund --loglevel=error && npm run build --silent )
+previous="$(mktemp -d "$HOME_DIR/.previous.XXXXXX")"
+if [ -d "$HOME_DIR/app" ]; then mv "$HOME_DIR/app" "$previous/app"; fi
+if ! mv "$HOME_DIR/app.new" "$HOME_DIR/app"; then
+  if [ -d "$previous/app" ]; then mv "$previous/app" "$HOME_DIR/app"; fi
+  fail "Could not activate the new build."
+fi
+rm -rf "$previous"
 
 # 4. The commands.
 mkdir -p "$BIN_DIR"
 ln -sf "$HOME_DIR/app/bin/acode" "$BIN_DIR/acode"
+ln -sf "$HOME_DIR/app/bin/acode-connect" "$BIN_DIR/acode-connect"
 if [ "$(uname)" = "Linux" ]; then
   ln -sf "$HOME_DIR/app/bin/acode-window" "$BIN_DIR/acode-window"
   ln -sf "$HOME_DIR/app/bin/acode-box" "$BIN_DIR/acode-box"

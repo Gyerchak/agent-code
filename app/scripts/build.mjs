@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import { transformSolidSource, resolveNodeSolidRuntimeImport } from "../node_modules/@opentui/solid/scripts/solid-transform.js"
 
 const nativeSources = ["native/Makefile", "native/launcher.cpp", "native/desktop.cpp", "native/transcripts.cpp", "native/spend.hpp"]
+const sharedViews = ["phone/workflow.js", "phone/workflow.css"]
 async function rebuildNative() {
   if (process.platform !== "linux" || process.env.ACODE_NATIVE === "0") return
   const targets = []
@@ -36,7 +37,7 @@ const solidPlugin = {
         resolvePath: resolveNodeSolidRuntimeImport,
       })
       const watchFiles = args.path === path.resolve("src/index.jsx")
-        ? ["package.json", "web/index.html", "web/app.js", "web/style.css", "web/icon.svg", ...nativeSources].map((file) => path.resolve(file))
+        ? ["package.json", "web/index.html", "web/app.js", "web/style.css", "web/icon.svg", ...sharedViews, ...nativeSources].map((file) => path.resolve(file))
         : []
       return { contents, loader: "js", watchFiles }
     })
@@ -72,7 +73,7 @@ const release = {
       const html = await readFile("web/index.html", "utf8")
       const icon = await readFile("web/icon.svg")
       const version = JSON.parse(await readFile("package.json", "utf8")).version
-      const page = digest(html, asset("app.js"), icon)
+      const page = digest(html, asset("app.js"), icon, ...await Promise.all(sharedViews.map(file => readFile(file))))
       const css = digest(asset("style.css"))
       const entry = result.outputFiles.find((file) => file.path.endsWith("index.js"))
       await rebuildNative()

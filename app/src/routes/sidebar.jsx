@@ -1,3 +1,4 @@
+import { thinkingText } from "../context/usagebreakdown.js"
 import { workCounts } from "../context/tasklist"
 import { ControlHint, PlanRow } from "../component/control-row"
 import { TextAttributes } from "@opentui/core"
@@ -21,7 +22,7 @@ import { dialog, truncate } from "../ui/dialog"
 import { Spinner } from "../component/spinner"
 import { UsageBar } from "../component/prompt"
 import { displayQuota } from "../context/codexusage"
-import { amountText, apiAmount, sessionUsage, tokenText } from "../context/apivalue"
+import { amountText, sessionUsage, tokenText } from "../context/apivalue"
 import { FileTreeSection } from "../component/filetree"
 import { TASK_KINDS, taskEntries } from "./session"
 import { Slot } from "../plugin/slots"
@@ -62,73 +63,67 @@ export function resetsIn(at         ) {
 // Built-in sections (registered as built-in plugins in src/feature-plugins)
 // ---------------------------------------------------------------------------
 
-const span = (ms) => {
-  const seconds = Math.floor(ms / 1000)
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`
-  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`
-}
+const abbreviated = new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 3 })
 
-/**
- * Thinking time so far, all agents together (live while one thinks): two subagents thinking a minute each are two
- * minutes. The subagents' share after it.
- */
-function ThinkingTime() {
-  const [now, setNow] = createSignal(Date.now())
-  const timer = setInterval(() => (store.thinkingSince !== undefined || store.subThinkingOpen?.length) && setNow(Date.now()), 1000)
-  onCleanup(() => clearInterval(timer))
-  const main = () => (store.thinkingMs ?? 0) + (store.thinkingSince !== undefined ? Math.max(0, now() - store.thinkingSince) : 0)
-  const sub = () => (store.subThinkingMs ?? 0) + (store.subThinkingOpen ?? []).reduce((sum, start) => sum + Math.max(0, now() - start), 0)
-  const thinkingNow = () => store.thinkingSince !== undefined || !!store.subThinkingOpen?.length
+// Keep costs, tokens and time on the same pair of columns. A click opens
+// the full numbers for both roles on every provider.
+function UsageTable(props) {
+  const dimensions = useTerminalDimensions()
+  const room = () => sidebarLayout(dimensions().width).content - 10
+  const width = () => Math.floor(room() / 2)
+  const subWidth = () => room() - width()
+  const tokens = item => {
+    const full = tokenText(item)
+    return full.length <= width() ? full : "~" + abbreviated.format(item.tokens)
+  }
+  const amount = item => {
+    const full = amountText(item)
+    return full.length <= width() ? full : (item.estimated ? "~" : "") + "$" + abbreviated.format(item.total) + (item.partial ? "*" : "")
+  }
+  const time = item => {
+    const full = thinkingText(item)
+    return full.length <= width() ? full : full.replaceAll(" ", "")
+  }
+  function Row(p) {
+    return (
+      <box flexDirection="row" gap={1} flexShrink={0}>
+        <text fg={theme.textMuted} width={8}>{p.title}</text>
+        <text fg={p.mainActive ? theme.warning : p.color ?? theme.textMuted} wrapMode="none">{p.main.padStart(width())}</text>
+        <text fg={p.subActive ? theme.warning : p.color ?? theme.textMuted} wrapMode="none">{p.sub.padStart(subWidth())}</text>
+      </box>
+    )
+  }
+  const main = () => props.item.mainUsage
+  const sub = () => props.item.subUsage
   return (
-    <Show when={thinkingNow() || main() + sub() >= 1000}>
-      <text fg={theme.textMuted}>
-        {span(main() + sub())} thinking
-        <Show when={sub() >= 1000}>
-          <span> · {span(sub())} of it subagents</span>
-        </Show>
-        <Show when={thinkingNow()}>
-          <span style={{ fg: theme.warning }}> · now</span>
-        </Show>
-      </text>
-    </Show>
+    <box flexShrink={0}>
+      <text fg={props.current ? theme.secondary : theme.text} wrapMode="none" truncate><b>{props.title}</b></text>
+      <Show when={!props.current}>
+        <Row title="" main="Main" sub={subWidth() < 9 ? "Agents" : "Subagents"} color={theme.text} />
+      </Show>
+      <Row title="Tokens" main={tokens(main())} sub={tokens(sub())} />
+      <Row title="API" main={amount(main())} sub={amount(sub())} />
+      <Row title="Thinking" main={time(main())} sub={time(sub())} mainActive={main().thinkingNow} subActive={sub().thinkingNow} />
+    </box>
   )
 }
 
 export function ContextSection() {
-  const view = createMemo(() => sessionUsage(store))
+  const [now, setNow] = createSignal(Date.now())
+  const timer = setInterval(() => (store.thinkingSince !== undefined || store.subThinkingOpen?.length) && setNow(Date.now()), 1000)
+  onCleanup(() => clearInterval(timer))
+  const view = createMemo(() => sessionUsage(store, now()))
   return (
-    <Show when={view()?.total.tokens || view()?.total.total || store.thinkingMs || store.subThinkingMs || store.thinkingSince !== undefined || store.subThinkingOpen?.length}>
-      <box onMouseUp={(event) => { if (event.button === 0) runCommand("session.spend") }}>
-        <text fg={theme.text}><b>Session total</b></text>
-        <Show when={view()}>
-          {(data) => (
-            <>
-              <text fg={theme.textMuted}>{tokenText(data().total)} tokens</text>
-              <text fg={theme.textMuted}>{amountText(data().total)} API</text>
-              <Show when={data().others.length > 0}>
-                <For each={[data().current, ...data().others]}>
-                  {(item) => (
-                    <box>
-                      <text fg={item.provider === data().current.provider ? theme.secondary : theme.textMuted} wrapMode="none" truncate>
-                        {item.label}{item.provider === data().current.provider ? " · current" : ""}
-                      </text>
-                      <text fg={theme.textMuted}>{tokenText(item)} · {amountText(item)}</text>
-                    </box>
-                  )}
-                </For>
-              </Show>
-              <Show when={data().total.subTokens > 0}>
-                <text fg={theme.textMuted}>Of which subagents</text>
-                <text fg={theme.textMuted}>{data().total.subTokens.toLocaleString()} · {data().total.sub ? apiAmount(data().total.sub) : data().total.partial ? "—" : "$0"}</text>
-              </Show>
-              <Show when={data().total.partial}><text fg={theme.warning}>* Partial · /spend</text></Show>
-            </>
-          )}
-        </Show>
-        <ThinkingTime />
-      </box>
+    <Show when={view()}>
+      {data => (
+        <box onMouseUp={(event) => { if (event.button === 0) runCommand("session.spend") }}>
+          <UsageTable item={data().total} title={"Session total" + (data().others.length ? "" : " · " + data().current.label) + " ›"} />
+          <Show when={data().others.length}>
+            <UsageTable current item={data().current} title={data().current.label + " · current"} />
+          </Show>
+          <Show when={data().total.partial}><text fg={theme.warning}>* Partial estimate</text></Show>
+        </box>
+      )}
     </Show>
   )
 }
@@ -663,6 +658,22 @@ function SideTabs(props) {
   )
 }
 
+function WorkflowButton(props) {
+  const [hover, setHover] = createSignal(false)
+  const workers = createMemo(() => workCounts(props.entries).workers)
+  return (
+    <box flexDirection="row" gap={1} paddingLeft={1} paddingRight={1} flexShrink={0}
+      backgroundColor={hover() ? theme.border : theme.backgroundElement}
+      onMouseOver={() => setHover(true)} onMouseOut={() => setHover(false)}
+      onMouseUp={e => { if (e.button === 0) runCommand("tasks.workflow") }}>
+      <text fg={theme.primary} flexGrow={1} wrapMode="none" truncate>⑂  Workflow</text>
+      <text fg={workers().running ? theme.secondary : theme.textMuted} flexShrink={0}>
+        {workers().total ? workers().running + "/" + workers().total + "  ›" : "›"}
+      </text>
+    </box>
+  )
+}
+
 function FooterSlot(props) {
   return (
     <box flexShrink={0} gap={props.compact ? 0 : 1} paddingTop={1}>
@@ -677,7 +688,7 @@ export function Sidebar(props) {
   const dimensions = useTerminalDimensions()
   const layout = createMemo(() => sidebarLayout(dimensions().width))
   const compact = () => dimensions().height <= 32
-  const scrollFooter = () => dimensions().height < 24
+  const scrollFooter = () => dimensions().height < 25
   const title = createMemo(() => store.title ?? "New session")
   return (
     <box
@@ -697,6 +708,7 @@ export function Sidebar(props) {
         </Slot>
       </box>
       <SideTabs compact={compact()} entries={props.entries} />
+      <WorkflowButton entries={props.entries} />
       <scrollbox flexGrow={1} minHeight={0} horizontalScrollbarOptions={{ visible: false }} verticalScrollbarOptions={{ visible: false }}>
         <box flexShrink={0} gap={compact() ? 0 : 1} paddingRight={1}>
           <Switch>

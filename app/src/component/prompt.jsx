@@ -160,7 +160,7 @@ export function Prompt(props                                         ) {
     const id = randomUUID()
     // Output keeps streaming into this tab even if the user switches away.
     const setSession = session.setStore
-    setSession("messages", (list) => [...list, { type: "shell", id, command, output: "", exitCode: null, running: true }])
+    setSession("messages", (list) => [...list, { type: "shell", id, command, output: "", exitCode: null, running: true, start: Date.now() }])
     setSession("view", "session")
     // Shell mode runs the user's shell (cmd.exe's /c on Windows).
     const [shell, flag] = isWindows ? [process.env.ComSpec || "cmd.exe", "/c"] : [process.env.SHELL || "bash", "-c"]
@@ -174,6 +174,7 @@ export function Prompt(props                                         ) {
     child.stdout.on("data", append)
     child.stderr.on("data", append)
     child.on("close", (code) => {
+      setSession("messages", (m) => m.id === id, "end", Date.now())
       setSession("messages", (m) => m.id === id, "running"       , false)
       setSession("messages", (m) => m.id === id, "exitCode"       , code)
       session.appendContext(

@@ -54,6 +54,7 @@ export function subagentTitle(part) {
 
 const working = (part) => part.status === "running" || part.status === "pending" || !!part.background
 const short = (value) => typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 120) : ""
+const isShell = part => !part.terminalInteraction && (!!part.shell || /^(bash|exec_command|shell|shell_command|run_command|powershell)$/i.test(part.name))
 
 function workerEntry(part, row, task, nested) {
   const name = short(row?.agent_nickname) || short(part?.input?.subagent_type) || short(row?.agent_role)
@@ -76,8 +77,8 @@ function workerEntry(part, row, task, nested) {
   ].filter(Boolean).join(" · ")
   return {
     key: "agent:" + id, part: id, title, kind: /remote/i.test(name) ? "remote" : "subagent",
-    running, failed, model, tools, tokens, activity, detail, indexed,
-    start: part?.start || row?.start, end: indexed ? row?.end : part.end,
+    running, failed, model, tools, tokens, cumulative: !!row?.tokens_used, activity, detail, indexed,
+    start: part?.start || row?.start, end: running ? undefined : part?.end || row?.end,
   }
 }
 
@@ -89,8 +90,29 @@ export function taskEntries(store, indexed = []) {
   const rows = new Map(indexed.map((row) => [codexChildKey(row.id), row]))
   const workers = new Map()
   const entries = []
+  const seen = new Set()
+  function addTool(part, owner = null, childId, finished) {
+    const kind = isShell(part) ? "shell"
+      : part.name === "Monitor" ? "monitor" : /workflow/i.test(part.name) ? "workflow" : undefined
+    if (!kind || !part.id) return
+    const key = owner ? "tool:child/" + encodeURIComponent(childId) + "/" + part.id : "tool:" + part.id
+    if (seen.has(key)) return
+    seen.add(key)
+    const command = part.input?.command || part.input?.cmd || part.title || part.name
+    const title = kind === "shell" ? "$ " + short(String(command)) : short(part.input?.description || part.input?.name || part.name)
+    const task = live.get(part.id)
+    const running = !!task || (working(part) && !finished)
+    entries.push({
+      kind, key, title, owner, childId, toolId: part.id, running,
+      failed: part.status === "error" || !!part.result?.exitCode,
+      detail: short(part.taskSummary || part.childTitle || part.input?.description) || (part.result?.exitCode != null ? "exit " + part.result.exitCode : undefined),
+      task: task?.id, start: part.start || task?.task.start, end: running ? undefined : part.end || (finished > 0 ? finished : undefined),
+    })
+    live.delete(part.id)
+  }
   for (const message of store.messages) {
     if (message.type === "shell") entries.push({ kind: "terminal", key: "shell:" + message.id, title: "! " + short(message.command),
+      start: message.start, end: message.end,
       running: !!message.running, failed: !message.running && !!message.exitCode, detail: message.exitCode != null ? "exit " + message.exitCode : undefined })
     if (message.type !== "assistant") continue
     for (const part of message.parts) {
@@ -99,29 +121,32 @@ export function taskEntries(store, indexed = []) {
         workers.set(keyOf(part.id), part)
         continue
       }
-      const kind = part.name === "Bash" && (part.input?.run_in_background || part.background || part.wasBackground || live.has(part.id)) ? "shell"
-        : part.name === "Monitor" ? "monitor" : /workflow/i.test(part.name) ? "workflow" : undefined
-      if (!kind) continue
-      const title = kind === "shell" ? "$ " + String(part.input?.command ?? "").split("\n")[0] : String(part.input?.description ?? part.input?.name ?? part.name)
-      entries.push({
-        kind, key: "tool:" + part.id, title: title.slice(0, 120), running: working(part) || live.has(part.id),
-        failed: part.status === "error" || !!part.result?.exitCode,
-        detail: short(part.taskSummary || part.childTitle || part.input?.description),
-        task: live.get(part.id)?.id,
-      })
-      live.delete(part.id)
+      addTool(part)
     }
   }
   for (const key of rows.keys()) if (!workers.has(key)) workers.set(key, undefined)
   for (const [key, part] of workers) {
     const row = rows.get(key)
     const entry = workerEntry(part, row, live.get(key)?.task, row?.parent && row.parent !== store.sessionID)
+    const parent = row?.parent && row.parent !== store.sessionID ? codexChildKey(row.parent) : part?.parentAgent
+    if (parent) {
+      const parentId = keyOf(parent.startsWith("acp:") || !store.engine ? parent : "acp:" + parent)
+      entry.parent = "agent:" + (workers.get(parentId)?.id ?? parentId)
+    }
     if (!store.engine) entry.task = live.get(key)?.id
     entries.push(entry)
     live.delete(key)
+    const childId = entry.part
+    const finished = !entry.running && (entry.end || -1)
+    for (const message of store.children?.[childId] ?? []) {
+      for (const item of message.parts ?? []) if (item.type === "tool") addTool(item, entry.key, childId, finished)
+    }
+    // Codex can publish a worker to the local thread index before ACP
+    // delivers its first event. A matching live call wins over the index.
+    for (const item of row?.shells ?? []) addTool(item, entry.key, childId, finished)
   }
   for (const { id, task } of live.values()) {
-    entries.push({ kind: task.worker ? "subagent" : kindOf(task.type), key: "task:" + id, title: task.description || task.type || "Task", running: true, detail: task.type, task: id })
+    entries.push({ kind: task.worker ? "subagent" : kindOf(task.type), key: "task:" + id, title: task.description || task.type || "Task", running: true, detail: task.type, task: id, start: task.start })
   }
   entries.forEach((entry, order) => { entry.order = order })
   return entries.sort((a, b) => Number(b.running) - Number(a.running))
@@ -134,12 +159,13 @@ export function taskOutput(store, entry) {
     const shell = store.messages.find(m => m.type === "shell" && m.id === entry.key.slice(6))
     return { command: shell?.command, output: shell?.output }
   }
-  const toolId = entry.key.startsWith("tool:") ? entry.key.slice(5) : store.tasks?.[entry.task]?.toolUseId
+  const toolId = entry.toolId ?? (entry.key.startsWith("tool:") ? entry.key.slice(5) : store.tasks?.[entry.task]?.toolUseId)
   if (toolId) {
-    for (const msg of store.messages) {
+    const messages = entry.childId ? store.children?.[entry.childId] ?? [] : store.messages
+    for (const msg of messages) {
       const part = msg.parts?.find(p => p.type === "tool" && p.id === toolId)
       if (part) return {
-        command: part.input?.command,
+        command: part.input?.command ?? part.input?.cmd,
         output: [...new Set([part.output, part.taskSummary, part.error].filter(Boolean))].join("\n"),
       }
     }

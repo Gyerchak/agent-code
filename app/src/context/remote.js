@@ -1,7 +1,8 @@
 import { claudeAvailable } from "./claudesdk"
 import { currentClaudeModels, modelOrder } from "./modelpicker"
 import { transcriptParts } from "./transcriptparts"
-import { followupNotes } from "./followups"
+import { workflowSnapshot } from "./workflow"
+import { followupNotes, followupMode, followupModes } from "./followups"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes, X509Certificate } from "node:crypto"
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -20,7 +21,7 @@ import { findBinary, openCommand, spawnOptions } from "./platform"
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
 import { displayQuota, indexedChildren } from "./codexusage"
 import { sessionUsage } from "./apivalue"
-import { isWorker, taskEntries, taskOutput, workCounts } from "./tasklist"
+import { isWorker, taskEntries, taskOutput } from "./tasklist"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
@@ -29,7 +30,7 @@ import { catalog } from "./catalog"
 import { allCommands, runCommand } from "./keymap"
 import { dialog as dialogStack, dialogMirror, mirrorAct } from "../ui/dialog"
 import { createEffect, createRoot, createSignal } from "solid-js"
-import { limits as planLimits, onSessionEvent } from "./session"
+import { limits as planLimits, liveWindow as planWindow, onSessionEvent } from "./session"
 import { machine, vc, whisperPython } from "./voice"
 import * as auth from "./remoteauth"
 
@@ -160,14 +161,14 @@ function qrText(text) {
 export function remotePairing(renew = false) {
   const { code, expires } = auth.pairingCode(renew)
   // The code is the one secret allowed in a link: short-lived, single use, and after "#" (never sent to a server).
-  const url = `${mainUrl()}#pair=${code}`
+  const url = `${mainUrl()}phone/#pair=${code}`
   return { code, expires, url, qr: qrText(url) }
 }
 
 /** "users" / "single": the page with the login filled in (the single account's, or the given user's). */
 export function remoteLoginQr(user) {
   const name = user ?? (auth.authMode() === "single" ? auth.singleAccount()?.user : undefined)
-  const url = `${mainUrl()}${name ? `#user=${encodeURIComponent(name)}` : ""}`
+  const url = `${mainUrl()}phone/${name ? `#user=${encodeURIComponent(name)}` : ""}`
   return { url, qr: qrText(url) }
 }
 
@@ -259,7 +260,7 @@ function plainMessages(session) {
       return {
         type: "user",
         id: message.id,
-        text: message.text,
+        text: message.text, queued: !!message.queued, unsent: !!message.unsent, followup: followupNotes[message.followup],
         attachments: (message.attachments ?? []).map((item) => ({ name: item.name, kind: item.kind, path: item.path, size: item.size })),
       }
     if (message.type === "assistant")
@@ -284,9 +285,45 @@ function plainMessages(session) {
   })
 }
 
+function workerResponse(session, url, response) {
+  const s = session?.store
+  const entry = s && taskEntries(s, indexedChildren(s)).find((row) => row.key === url.searchParams.get("key"))
+  if (!entry) return json(response, 404, { error: "This work is no longer available" })
+  if (!entry.part) {
+    const { command, output } = taskOutput(s, entry)
+    const text = String(output ?? "")
+    return json(response, 200, {
+      title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
+      command: command && String(command), output: text.slice(-32000), truncated: text.length > 32000, messages: [],
+    })
+  }
+  let messages = s.children[entry.part]
+  if (!messages?.length && s.engine === "codex" && entry.part.startsWith("acp:")) {
+    const row = indexedChildren(s).find((row) => codexChildKey(row.id) === codexChildKey(entry.part))
+    if (row) messages = workerTranscript(row)
+  }
+  const parent = session.findToolPart(entry.part) ?? s.logParts?.[entry.part]
+  return json(response, 200, {
+    title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
+    saved: !!entry.indexed && !entry.end && !entry.running,
+    output: !messages?.length ? String(parent?.error ?? parent?.output ?? "").slice(-32000) : undefined,
+    messages: webMessages(session, messages ?? []),
+  })
+}
+
+function tabActivity(session) {
+  const s = session.store
+  const claude = !s.engine && !s.model?.includes("/")
+  return {
+    ...tabSummary(session), sessionId: s.sessionID, modelValue: s.model, ready: s.ready,
+    context: s.context, quota: webQuota(s), ...webTiming(s), ...webActivity(s),
+    limits: claude ? { fiveHour: planWindow(planLimits.fiveHour, "fiveHour"), week: planWindow(planLimits.week, "week"), scoped: planLimits.scoped } : {},
+  }
+}
+
 function tabDetail(session) {
   return {
-    ...tabSummary(session),
+    ...tabActivity(session),
     messages: plainMessages(session),
     permissions: session.store.permissions.map((item) => ({ id: item.id, tool: item.tool, suppressOnce: item.suppressOnce, suppressAlways: item.suppressAlways, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
   }
@@ -648,10 +685,25 @@ async function handleApi(request, response, url, who) {
   if (parts[1] === "tabs" && parts[2]) {
     const session = findSession(parts[2])
     if (!session) return json(response, 404, { error: "no such tab" })
+    if (request.method === "GET" && parts[3] === "activity") return json(response, 200, tabActivity(session))
+    if (request.method === "GET" && parts[3] === "worker") return workerResponse(session, url, response)
     if (request.method === "GET" && !parts[3]) return json(response, 200, tabDetail(session))
     if (request.method !== "POST") return json(response, 405, { error: "method" })
     const body = await readBody(request)
     switch (parts[3]) {
+      case "queue": {
+        if (session.store.engine !== "codex") return json(response, 400, { error: "Select a Codex session first." })
+        if (body.action === "release") {
+          const released = session.queueHeld()
+          if (!released) return json(response, 409, { error: "No held messages ready. Resume the session or wait for it to connect." })
+          return json(response, 200, { ok: true, released })
+        }
+        if (!followupModes.some(mode => mode.value === body.mode)) return json(response, 400, { error: "Unknown queue mode" })
+        config.codexQueue = body.mode
+        saveConfig()
+        broadcast("tab", { key: session.key })
+        return json(response, 200, { ok: true, mode: body.mode })
+      }
       case "send": {
         const attachments = await saveUploads(body.attachments)
         const text = String(body.text ?? "").trim() || (attachments.length ? "See the attached files." : "")
@@ -1735,13 +1787,25 @@ function webActivity(s) {
   if (!s) return {}
   const spend = sessionUsage(s)
   const entries = taskEntries(s, indexedChildren(s))
+  const workflow = workflowSnapshot(entries)
+  // Keep the live snapshot small even for sessions with thousands of commands.
+  // The full list remains available in the Work dialog.
+  const recent = new Set(entries.filter(e => !isWorker(e) && !e.running).slice(-32))
   const tasks = entries
-    .filter((entry) => entry.running || entry.kind === "subagent" || entry.kind === "remote")
-    .map(({ key, kind, title, detail, running, failed, model, part, indexed, end }) => ({
-      key, kind, title, detail, running, failed, model, saved: !!indexed && !end && !running,
-      worker: isWorker({ kind }),
+    .filter(entry => entry.running || isWorker(entry) || recent.has(entry))
+    .map(({ key, kind, title, detail, running, failed, model, indexed, owner, start, end }) => ({
+      key, kind, title, detail, running, failed, model, owner: owner ?? null, start, end,
+      saved: !!indexed && !end && !running, worker: isWorker({ kind }),
     }))
-  return { tasks, counts: workCounts(entries), spend: spend && { ...spend, models: undefined } }
+  let heldCount = 0, queuedCount = 0
+  for (const msg of s.messages) {
+    if (msg.type !== "user") continue
+    if (msg.followup === "hold") heldCount++
+    else if (msg.queued) queuedCount++
+  }
+  return { tasks, counts: workflow.counts, workflow, spend: spend && { ...spend, models: undefined },
+    heldCount, queuedCount, canSteer: !!s.canSteer, followupMode: followupMode(config.codexQueue).value }
+
 }
 
 function webTab(session, full) {
@@ -1826,32 +1890,7 @@ async function webApi(request, response, url, parts, who) {
   const { app, closeTab, focusTab, openSession, refreshSessions, active } = await import("./tabs")
   const what = parts[2]
   if (request.method === "GET") {
-    if (what === "worker") {
-      const session = findSession(url.searchParams.get("tab"))
-      const s = session?.store
-      const entry = s && taskEntries(s, indexedChildren(s)).find((row) => row.key === url.searchParams.get("key"))
-      if (!entry) return json(response, 404, { error: "This work is no longer available" })
-      if (!entry.part) {
-        const { command, output } = taskOutput(s, entry)
-        const text = String(output ?? "")
-        return json(response, 200, {
-          title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
-          command: command && String(command), output: text.slice(-32000), truncated: text.length > 32000, messages: [],
-        })
-      }
-      let messages = s.children[entry.part]
-      if (!messages?.length && s.engine === "codex" && entry.part.startsWith("acp:")) {
-        const row = indexedChildren(s).find((row) => codexChildKey(row.id) === codexChildKey(entry.part))
-        if (row) messages = workerTranscript(row)
-      }
-      const parent = session.findToolPart(entry.part) ?? s.logParts?.[entry.part]
-      return json(response, 200, {
-        title: entry.title, detail: entry.detail, running: entry.running, failed: entry.failed,
-        saved: !!entry.indexed && !entry.end && !entry.running,
-        output: !messages?.length ? String(parent?.error ?? parent?.output ?? "").slice(-32000) : undefined,
-        messages: webMessages(session, messages ?? []),
-      })
-    }
+    if (what === "worker") return workerResponse(findSession(url.searchParams.get("tab")), url, response)
     // The plan meters alone (the page asks every few seconds while it is open): readings plus the live estimate.
     if (what === "limits") {
       const { limits, liveWindow } = await import("./session")

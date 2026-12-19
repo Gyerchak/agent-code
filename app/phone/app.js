@@ -1,3 +1,4 @@
+import { createWorkflow, createQueue, quotaWindows, quotaValue } from "./workflow.js"
 // Agent Code on a phone: shows the tabs and chats of Agent Code running on a computer, sends prompts and files, stops, pauses
 // and answers permission prompts. The computer does the work; this page only talks to Agent Code's phone server.
 
@@ -18,13 +19,11 @@ const prefs = {
   showThinking: (localStorage.getItem("acode.showThinking") ?? localStorage.getItem("acode.showTools")) !== "0",
 }
 
-// The pairing token comes in the link's #t=…, is kept on the phone and removed from the address bar.
-const fromLink = new URLSearchParams(location.hash.slice(1)).get("t")
-if (fromLink) {
-  localStorage.setItem("acode.token", fromLink)
-  history.replaceState(null, "", location.pathname)
-}
-state.token = localStorage.getItem("acode.token") ?? ""
+const REMOTE_KEY = "acode.remote.token"
+const link = new URLSearchParams(location.hash.slice(1))
+if (location.hash) history.replaceState(null, "", location.pathname)
+if (link.get("t")) localStorage.setItem("acode.token", link.get("t"))
+state.token = sessionStorage.getItem("acode.web.t") || sessionStorage.getItem(REMOTE_KEY) || localStorage.getItem(REMOTE_KEY) || localStorage.getItem("acode.token") || ""
 
 async function api(path, body) {
   const response = await fetch(`api/${path}`, {
@@ -33,6 +32,7 @@ async function api(path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await response.json().catch(() => ({}))
+  if (response.status === 401 && state.token && path !== "remote/login") signedOut(data.error)
   if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`)
   return data
 }
@@ -76,7 +76,7 @@ function renderTabs() {
 // A phone refresh replaces the transcript. Keep each explicitly changed
 // disclosure attached to the same part, including while its output grows.
 const openParts = new Map()
-$("chat").addEventListener("toggle", (event) => {
+document.addEventListener("toggle", (event) => {
   const { dataset, open } = event.target
   if (!dataset.part) return
   if (open === (dataset.expanded === "true")) openParts.delete(dataset.part)
@@ -135,15 +135,17 @@ function renderParts(message, level = "low") {
 function renderChat() {
   const chat = $("chat")
   const detail = state.detail
+  renderActivity()
   if (!detail) {
-    chat.innerHTML = `<div class="empty muted">${state.tabs.length ? "Pick a tab" : "No tabs open in Agent Code"}</div>`
+    $("permissions").hidden = true
+    chat.innerHTML = `<div class="empty muted">${state.newChat ? "Write the first message" : state.tabs.length ? "Pick a tab" : "No tabs open in Agent Code"}</div>`
     return
   }
   const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120
   chat.innerHTML = detail.messages
     .map((message) => {
       if (message.type === "user")
-        return `<div class="msg user">${escape(message.text)}${(message.attachments ?? []).map((item) => fileLink(item.path, item.name)).join("")}</div>`
+        return `<div class="msg user">${escape(message.text)}${message.followup || message.unsent || message.queued ? '<div class="queue-state">' + escape(message.followup || (message.unsent ? "Not sent" : "Queued")) + "</div>" : ""}${(message.attachments ?? []).map((item) => fileLink(item.path, item.name)).join("")}</div>`
       if (message.type === "assistant") {
         const parts = renderParts(message, detail.transcriptDetail)
         return `<div class="msg assistant">${parts}${message.error ? `<div class="notice error">${escape(message.error)}</div>` : ""}${message.done ? `<div class="meta">${escape(message.model ?? "")}</div>` : ""}</div>`
@@ -163,101 +165,272 @@ function renderChat() {
     .join("")
   for (const button of box.querySelectorAll("button"))
     button.onclick = () => api(`tabs/${state.current}/permission`, { id: button.dataset.id, decision: button.dataset.decision }).then(refreshTab).catch(showError)
-  const tab = state.tabs.find((item) => item.key === state.current)
-  $("status").textContent = tab ? `${tab.model} · ${tab.paused ? "paused" : tab.status}` : ""
-  $("pause").textContent = tab?.paused ? "▶ Resume" : "⏸ Pause"
-  $("interrupt").disabled = tab?.status !== "running"
 }
 
-async function refreshState() {
+const workflow = createWorkflow($("workflow"), showWorker)
+const updateQueue = createQueue($("queue-settings"), async body => {
+  const key = state.current
+  if (!key) return
+  try {
+    await api("tabs/" + encodeURIComponent(key) + "/queue", body)
+    if (state.current === key) await refreshTab()
+  } catch (error) { showError(error) }
+})
+
+function renderActivity() {
+  const tab = state.detail
+  workflow.update(tab)
+  updateQueue(tab)
+  $("activity").hidden = !tab
+  $("interrupt").disabled = tab?.status !== "running"
+  $("pause").disabled = !tab
+  $("pause").textContent = tab?.paused ? "▶ Resume" : "⏸ Pause"
+  $("status").textContent = tab ? [tab.model, tab.paused ? "paused" : tab.status].filter(Boolean).join(" · ") : ""
+  $("status").disabled = !tab
+  if (!tab) { $("prompt").placeholder = "Ask anything…"; return }
+  for (const [id, label, count] of [["agents", "Agents", tab.counts?.workers], ["processes", "Tasks", tab.counts?.tasks]]) {
+    $(id).textContent = label + " " + (count?.running ?? 0) + "/" + (count?.total ?? 0)
+    $(id).classList.toggle("live", !!count?.running)
+  }
+  $("usage").textContent = quotaWindows(tab).filter(m => m.primary !== false).slice(0, 2)
+    .map(m => (m.label || m.name) + " " + quotaValue(m).text).join(" · ") || "Usage ›"
+  const mode = tab.followupMode?.value ?? tab.followupMode
+  const codex = tab.engine === "codex" || tab.modelValue?.startsWith("codex/")
+  $("send").setAttribute("aria-label", tab.status === "running" && codex ? mode || "Queue" : "Send")
+  $("prompt").placeholder = tab.status === "running" && codex ? mode === "hold" ? "Hold for next send…" :
+    mode === "steer" && tab.canSteer ? "Steer this turn…" : mode === "steer" ? "Steering unavailable · hold…" : "Queue next message…" : "Ask anything…"
+}
+
+$("agents").onclick = () => workflow.open("agents")
+$("processes").onclick = () => workflow.open("tasks")
+$("usage").onclick = $("status").onclick = () => workflow.open("usage")
+let inspecting
+async function showWorker(key) {
+  const tab = state.current
+  const dialog = $("work-view")
+  const request = inspecting = {}
+  if (!dialog.open) {
+    $("work-name").textContent = "Activity"
+    $("work-status").textContent = "Loading…"
+    $("work-output").replaceChildren()
+    dialog.showModal()
+  }
+  try {
+    const work = await api("tabs/" + encodeURIComponent(tab) + "/worker?key=" + encodeURIComponent(key))
+    if (request !== inspecting || state.current !== tab || !dialog.open) return
+    $("work-name").textContent = work.title
+    $("work-status").textContent = [work.running ? "Running" : work.failed ? "Failed" : work.saved ? "Saved" : "Finished", work.detail].filter(Boolean).join(" · ")
+    const body = $("work-output")
+    const follow = body.scrollHeight - body.scrollTop - body.clientHeight < 60
+    const transcript = (work.messages ?? []).map(m => m.parts ? renderParts(m, state.detail?.transcriptDetail) : "").join("")
+    const output = [work.command && "$ " + work.command, work.truncated && "… earlier output omitted", work.output].filter(Boolean).join("\n")
+    body.innerHTML = transcript || output ? transcript + (output ? "<pre>" + escape(output) + "</pre>" : "") :
+      work.running ? "Waiting for output…" : "No recorded output"
+    if (follow) body.scrollTop = body.scrollHeight
+    if (work.running) setTimeout(() => {
+      if (request === inspecting && dialog.open && tab === state.current) void showWorker(key)
+    }, 1400)
+  } catch (error) { if (request === inspecting) $("work-status").textContent = error.message }
+}
+$("work-close").onclick = () => $("work-view").close()
+$("work-view").onclose = event => { if (!event.currentTarget.open) inspecting = undefined }
+
+let latestState = 0, latestTab = 0
+async function refreshState(full = false) {
+  const request = ++latestState
   const data = await api("state")
+  if (latestState !== request) return
   state.tabs = data.tabs
   state.serverFiles = data.files
   $("host").textContent = data.host
   $("desktop-button").hidden = data.desktop?.available === false
   $("paired").textContent = data.host
-  if (!state.tabs.some((tab) => tab.key === state.current)) state.current = state.tabs[0]?.key ?? ""
+  if (!state.newChat && !state.tabs.some(tab => tab.key === state.current)) switchTo(state.tabs[0]?.key ?? "")
   renderTabs()
-  if (state.current && !state.detail) await refreshTab()
-  else renderChat()
+  if (state.current && (!state.detail || full)) await refreshTab()
+  else if (state.detail) {
+    const summary = state.tabs.find(tab => tab.key === state.current)
+    if (summary) Object.assign(state.detail, summary, { permissions: state.detail.permissions })
+    renderActivity()
+  } else renderChat()
 }
 
 async function refreshTab() {
-  if (!state.current) {
-    state.detail = undefined
-    return renderChat()
+  const key = state.current
+  if (!key) return
+  const request = ++latestTab
+  const detail = await api("tabs/" + encodeURIComponent(key))
+  if (key !== state.current || latestTab !== request) return
+  state.detail = detail
+  renderChat()
+}
+
+// Usage events invalidate a small snapshot. Do not fetch the entire chat to
+// update a timer or request another read from a provider.
+let reading = false, pending = false
+async function refreshActivity() {
+  if (document.hidden || !state.current || !state.detail || !state.token || !events) return
+  if (reading) { pending = true; return }
+  const key = state.current, tab = state.detail
+  reading = true
+  try {
+    const fields = await api("tabs/" + encodeURIComponent(key) + "/activity")
+    if (state.current === key && state.detail === tab && (!fields.modelValue || fields.modelValue === tab.modelValue)) {
+      Object.assign(tab, fields, { permissions: tab.permissions })
+      renderActivity()
+    }
+  } catch (error) { if (key === state.current) showError(error) }
+  finally {
+    reading = false
+    if (pending) { pending = false; void refreshActivity() }
   }
-  state.detail = await api(`tabs/${state.current}`)
+}
+setInterval(() => {
+  if (state.detail?.status === "running" || state.detail?.counts?.workers?.running || workflow.visible()) void refreshActivity()
+}, 1100)
+
+const drafts = new Map()
+function renderFiles() {
+  $("attached").replaceChildren(...state.files.map((file, i) => {
+    const button = document.createElement("button")
+    button.textContent = file.name + " ×"
+    button.setAttribute("aria-label", "Remove " + file.name)
+    button.onclick = () => { state.files.splice(i, 1); renderFiles() }
+    return button
+  }))
+}
+function switchTo(key) {
+  if (key === state.current) return
+  drafts.set(state.current, { text: $("prompt").value, files: state.files })
+  state.current = key
+  localStorage.setItem("acode.tab", key)
+  state.detail = undefined
+  latestTab++
+  $("work-view").close()
+  workflow.close()
+  $("prompt").value = drafts.get(key)?.text || ""
+  $("prompt").style.height = "auto"
+  state.files = drafts.get(key)?.files || []
+  renderFiles()
+  $("chat").scrollTop = 0
   renderChat()
 }
 
 function selectTab(key) {
-  state.current = key
-  localStorage.setItem("acode.tab", key)
-  state.detail = undefined
+  state.newChat = !key
+  switchTo(key)
   renderTabs()
   void refreshTab().catch(showError)
 }
 
 function showError(error) {
   $("status").textContent = String(error?.message ?? error)
+  $("status").title = $("status").textContent
 }
 
-// Live updates from Agent Code (server-sent events); reconnects by itself.
+// Reconnect after mobile browsers suspend page timers and network streams.
 let events
 function connect() {
   events?.close()
-  events = new EventSource(`api/events?t=${encodeURIComponent(state.token)}`)
+  events = new EventSource("api/events?t=" + encodeURIComponent(state.token))
   events.onopen = () => {
     $("dot").classList.add("on")
-    void refreshState().catch(showError)
+    void refreshState(true).catch(showError)
   }
-  events.onerror = () => $("dot").classList.remove("on")
+  events.onerror = () => {
+    $("dot").classList.remove("on")
+    if (events?.readyState === EventSource.CLOSED) void refreshState().catch(showError)
+  }
+  events.addEventListener("kicked", () => signedOut("Please sign in again."))
+  events.addEventListener("usage", event => {
+    if (JSON.parse(event.data).key === state.current) void refreshActivity()
+  })
   events.addEventListener("tabs", () => void refreshState().catch(showError))
-  events.addEventListener("tab", (event) => {
+  events.addEventListener("tab", event => {
     const { key, attention } = JSON.parse(event.data)
     if (key === state.current) void refreshTab().catch(showError)
     if (attention && document.hidden && "Notification" in window && Notification.permission === "granted") new Notification("Agent Code needs you", { body: "A tab is asking for permission" })
   })
 }
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || !state.token) return
+  if (events?.readyState !== EventSource.OPEN) connect()
+  else void refreshState(true).catch(showError)
+})
 
-// Files picked on the phone go along with the next prompt.
-$("files").onchange = async (event) => {
-  for (const file of event.target.files) {
-    const data = await new Promise((resolve) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "")
-      reader.readAsDataURL(file)
-    })
-    state.files.push({ name: file.name, data })
-  }
+let uploading = 0
+$("files").onchange = async event => {
+  const files = state.files
+  const picked = Array.from(event.target.files)
   event.target.value = ""
-  $("attached").innerHTML = state.files.map((file) => `<span>📎 ${escape(file.name)}</span>`).join("")
+  uploading++
+  try {
+    for (const file of picked) {
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "")
+        reader.onerror = () => reject(new Error("Cannot read " + file.name))
+        reader.readAsDataURL(file)
+      })
+      files.push({ name: file.name, data })
+    }
+    if (files === state.files) renderFiles()
+  } catch (error) { showError(error) }
+  finally { uploading-- }
 }
 
 async function send() {
-  const text = $("prompt").value.trim()
-  if (!text && !state.files.length) return
-  $("send").disabled = true
-  try {
-    if (!state.current) {
-      const created = await api("new", { text, attachments: state.files })
-      state.current = created.key
-    } else await api(`tabs/${state.current}/send`, { text, attachments: state.files })
+  if ($("send").disabled || !state.token) return
+  if (uploading) return showError("Wait for files to finish loading")
+  const original = $("prompt").value
+  const text = original.trim()
+  const key = state.current
+  const files = state.files
+  if (!text && !files.length) return
+  if (!files.length && ["/workflow", "/tasks", "/spend", "/workers", "/background-tasks", "/queue"].includes(text)) {
+    if (!state.detail) return showError("Select a session first")
     $("prompt").value = ""
-    state.files = []
-    $("attached").innerHTML = ""
-    await refreshTab()
-  } catch (error) {
-    showError(error)
-  } finally {
-    $("send").disabled = false
+    if (text === "/queue") return $("settings-button").click()
+    workflow.open(text === "/spend" ? "usage" : ["/tasks", "/background-tasks"].includes(text) ? "tasks" : "agents")
+    return
   }
+  $("send").disabled = true
+  $("prompt").value = ""
+  $("prompt").style.height = "auto"
+  state.files = []
+  renderFiles()
+  let sent = false
+  try {
+    const response = await api(key ? "tabs/" + encodeURIComponent(key) + "/send" : "new",
+      { text: text || "See the attached files.", attachments: files })
+    sent = true
+    if (state.current !== key) return
+    if (!key) {
+      state.newChat = false
+      state.current = response.key
+      localStorage.setItem("acode.tab", response.key)
+      await refreshState(true)
+    } else await refreshTab()
+  } catch (error) {
+    if (!sent) {
+      const current = key === state.current
+      const next = current ? { text: $("prompt").value, files: state.files } : drafts.get(key)
+      const draft = { text: [original, next?.text].filter(Boolean).join("\n"), files: [...files, ...(next?.files ?? [])] }
+      if (current) { $("prompt").value = draft.text; state.files = draft.files; renderFiles() }
+      else drafts.set(key, draft)
+    }
+    showError(error)
+  } finally { $("send").disabled = false }
 }
 
 $("send").onclick = send
 $("prompt").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !matchMedia("(pointer: coarse)").matches) {
+  if (event.key === "ArrowDown" && !$("prompt").value && !event.isComposing && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    const first = state.detail?.tasks?.find(t => t.worker)
+    if (first) { event.preventDefault(); void showWorker(first.key) }
+    return
+  }
+  if (event.key === "Enter" && !event.isComposing && !event.shiftKey && !matchMedia("(pointer: coarse)").matches) {
     event.preventDefault()
     void send()
   }
@@ -279,13 +452,7 @@ for (const button of $("pause-dialog").querySelectorAll("button")) {
     void api(`tabs/${state.current}/pause`, { minutes: button.dataset.minutes ? Number(button.dataset.minutes) : undefined }).catch(showError)
   }
 }
-$("new").onclick = () => {
-  state.current = ""
-  state.detail = undefined
-  renderTabs()
-  $("chat").innerHTML = `<div class="empty muted">New tab: write the first prompt</div>`
-  $("prompt").focus()
-}
+$("new").onclick = () => { selectTab(""); renderChat(); $("prompt").focus() }
 $("settings-button").onclick = () => {
   $("show-files").checked = prefs.showFiles
   $("show-tools").checked = prefs.showTools
@@ -310,13 +477,72 @@ $("show-thinking").onchange = (event) => {
 }
 $("close-settings").onclick = () => $("settings").close()
 $("desktop-button").onclick = () => (state.token ? openDesktop(state.token) : showError("Pair this phone first"))
-$("unpair").onclick = () => {
+$("unpair").onclick = async () => {
+  await api("remote/logout", {}).catch(() => {})
+  signedOut()
+}
+
+function signedOut(reason) {
+  events?.close()
+  events = undefined
+  latestState++
+  latestTab++
+  for (const storage of [sessionStorage, localStorage]) {
+    if (storage.getItem(REMOTE_KEY) === state.token) storage.removeItem(REMOTE_KEY)
+  }
+  if (sessionStorage.getItem("acode.web.t") === state.token) sessionStorage.removeItem("acode.web.t")
   localStorage.removeItem("acode.token")
+  sessionStorage.setItem("acode.phone.notice", reason || "")
   location.reload()
 }
 
-if (!state.token) {
-  $("chat").innerHTML = `<div class="empty muted">Not paired. In Agent Code on your computer run <b>/phone</b> and scan the QR code (or open its link here).</div>`
-} else connect()
+async function pairing() {
+  $("pairing").hidden = false
+  document.body.classList.add("pairing")
+  $("login-error").textContent = sessionStorage.getItem("acode.phone.notice") ?? ""
+  sessionStorage.removeItem("acode.phone.notice")
+  let info
+  try { info = await api("remote/info") }
+  catch {
+    $("login-error").textContent = "Connect to the Agent Code server to sign in."
+    $("submit").textContent = "Retry"
+    $("signin").onsubmit = event => { event.preventDefault(); location.reload() }
+    return
+  }
+  const mode = info.auth || "code"
+  $("pair-server").textContent = [info.name, info.folder].filter(Boolean).join(" · ")
+  $("code-label").hidden = mode !== "code"
+  $("account").hidden = mode === "code"
+  $("code").value = link.get("pair") || ""
+  $("user").value = link.get("user") || ""
+  $("auth-note").textContent = (mode === "code" ? "Open Remote server on your computer to get a pairing code." :
+    mode === "users" ? "Your first sign-in sets the password." : "Signing in will sign out other devices.") +
+    (location.protocol === "http:" ? " This connection is unencrypted." : "")
+  $("signin").onsubmit = async event => {
+    event.preventDefault()
+    const remember = mode === "code" || $("remember").checked
+    const body = mode === "code" ? { mode, code: $("code").value.replace(/\D/g, "") } :
+      { mode, user: $("user").value.trim(), password: $("password").value, remember }
+    $("submit").disabled = true
+    try {
+      const result = await api("remote/login", { ...body, device: "Agent Code · Phone" })
+      state.token = result.token
+      ;(remember ? localStorage : sessionStorage).setItem(REMOTE_KEY, result.token)
+      $("password").value = $("code").value = ""
+      $("pairing").hidden = true
+      document.body.classList.remove("pairing")
+      await start()
+    } catch (error) { $("login-error").textContent = error.message }
+    finally { $("submit").disabled = false }
+  }
+}
+
+async function start() {
+  if (!state.token) return pairing()
+  try { await refreshState(true) }
+  catch (error) { showError(error) }
+  if (state.token) connect()
+}
+void start()
 
 if ("serviceWorker" in navigator && window.isSecureContext) void navigator.serviceWorker.register("sw.js").catch(() => {})

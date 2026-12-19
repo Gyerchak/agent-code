@@ -9,14 +9,32 @@
     <meta name="apple-mobile-web-app-title" content="Agent Code" />
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="icon" href="icon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="icon.svg" />
+    <link rel="apple-touch-icon" href="icon-180.png" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="workflow.css" />
     <title>Agent Code</title>
   </head>
   <body>
+    <section id="pairing" hidden>
+      <form id="signin">
+        <img src="icon.svg" width="48" height="48" alt="">
+        <h1>Agent Code</h1>
+        <p id="pair-server"></p>
+        <label id="code-label">Pairing code<input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 digits" /></label>
+        <div id="account" hidden>
+          <label>Username<input id="user" autocomplete="username" autocapitalize="off" /></label>
+          <label>Password<input id="password" type="password" autocomplete="current-password" /></label>
+          <label class="check"><input id="remember" type="checkbox" /> Remember this phone</label>
+        </div>
+        <p id="auth-note"></p>
+        <p id="login-error" role="alert"></p>
+        <button id="submit" class="primary">Connect</button>
+      </form>
+    </section>
     <header>
       <div class="brand"><span class="dot" id="dot"></span><b>Agent Code</b> <span id="host" class="muted"></span></div>
       <div class="row">
+        <button id="workflow" class="wf-launch" aria-haspopup="dialog">Workflow <span class="wf-count"></span></button>
         <button id="desktop-button" class="icon" aria-label="Remote desktop" title="The PC's screen">🖥</button>
         <button id="settings-button" class="icon" aria-label="Settings">⚙</button>
       </div>
@@ -25,6 +43,11 @@
     <main id="chat"><div class="empty muted" id="empty">Connecting…</div></main>
     <section id="permissions" hidden></section>
     <footer>
+      <div id="activity" hidden>
+        <button id="agents" aria-label="View subagents"></button>
+        <button id="processes" aria-label="View tasks"></button>
+        <button id="usage" aria-label="View usage"></button>
+      </div>
       <div id="attached" class="attached"></div>
       <div class="row">
         <label class="icon" aria-label="Attach files">＋<input id="files" type="file" multiple hidden /></label>
@@ -35,15 +58,22 @@
         <button id="interrupt">■ Stop</button>
         <button id="pause">⏸ Pause</button>
         <button id="new">＋ New tab</button>
-        <span id="status" class="muted"></span>
+        <button id="status" class="muted" aria-label="Session usage"></button>
       </div>
     </footer>
+    <dialog id="work-view" aria-labelledby="work-name">
+      <div class="row"><strong id="work-name">Activity</strong><button id="work-close" aria-label="Close activity" autofocus>×</button></div>
+      <div id="work-status" class="muted small"></div>
+      <div id="work-output" class="assistant"></div>
+    </dialog>
     <dialog id="settings">
       <h3>Agent Code on this phone</h3>
+      <div id="queue-settings" class="wf-queue" hidden></div>
+      <a href="../" class="full-client">Open full web app ↗</a>
       <label class="check"><input type="checkbox" id="show-files" /> Show files from the PC (download, open)</label>
       <label class="check"><input type="checkbox" id="show-tools" /> Show tool calls</label>
       <label class="check"><input type="checkbox" id="show-thinking" /> Show thinking summaries when available</label>
-      <p class="muted small">Paired with <span id="paired"></span>. The work runs on the PC; this phone only shows it and sends prompts.</p>
+      <p class="muted small">Paired with <span id="paired"></span>. Work runs on your computer. Use the full web app to change models and advanced settings.</p>
       <div class="row">
         <button id="unpair">Unpair</button>
         <button id="close-settings" class="primary">Done</button>
@@ -51,7 +81,7 @@
     </dialog>
     <dialog id="pause-dialog">
       <h3>Pause</h3>
-      <p class="muted small">The work stops at its next step; nothing is sent while paused.</p>
+      <p class="muted small">The active harness handles pausing. Some harnesses interrupt the turn and resume with a continuation.</p>
       <div class="grid">
         <button data-minutes="">Until I resume</button>
         <button data-minutes="15">15 min</button>

@@ -10,6 +10,7 @@ import { deepseekUsage, opencodeUsage } from "./nativeusage"
 import { stat } from "node:fs/promises"
 
 const names = new Map([
+  ["unattributed", "Unattributed"],
   ["anthropic", "Anthropic"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"],
   ["opencode", "OpenCode Zen"], ["opencode-go", "OpenCode Go"], ["ollama", "Ollama"], ["ollama-local", "Ollama local"],
 ])
@@ -58,7 +59,7 @@ function priceOf(card, {input, cached, output, write}) {
 const positive = (n) => Number.isSafeInteger(n) && n > 0 ? n : 0
 function empty() {
   return { tokens: 0, input: 0, cached: 0, write: 0, output: 0, total: 0, subTokens: 0, sub: 0,
-    latest: 0, missing: 0, partial: false, fallback: false }
+    latest: 0, missing: 0, subMissing: 0, mainPartial: false, subPartial: false, partial: false, fallback: false }
 }
 function bucket(groups, key, provider, model) {
   if (!groups.has(key)) groups.set(key, { ...empty(), provider, model })
@@ -75,7 +76,11 @@ function add(sum, row) {
     sum.subTokens += row.tokens
     sum.sub += row.amount ?? 0
   } else if (row.time > sum.latest) sum.latest = row.time
-  if (row.amount === undefined) sum.missing += row.tokens
+  if (row.amount === undefined) {
+    sum.missing += row.tokens
+    if (row.child) sum.subMissing += row.tokens
+  }
+  if (row.partial || row.amount === undefined) sum[row.child ? "subPartial" : "mainPartial"] = true
   if (row.partial || sum.missing) sum.partial = true
   if (row.fallback) sum.fallback = true
 }
@@ -142,6 +147,11 @@ export async function cumulativeSpend(id, cwd, engine, model, resolveEngine, pen
   const seen = new Set(), codex = new Set(), native = new Set()
   const counted = new Set(), wanted = new Set(pendingIds)
   const ids = [...new Set(sessionChain(id).filter((part) => part !== id)), id]
+  const codexTiming = {}
+  const onThinking = (child, ms) => {
+    const role = child ? "sub" : "main"
+    codexTiming[role] = (codexTiming[role] ?? 0) + ms
+  }
   let active
   for (const part of ids) {
     const valid = typeof part === "string" && /^[\w-]{1,160}$/.test(part)
@@ -174,13 +184,13 @@ export async function cumulativeSpend(id, cwd, engine, model, resolveEngine, pen
     }
     try {
       if (kind === "codex") {
-        if (!await codexSpend(part, cwd, { seen: codex, record, onActivity: part === id ? onActivity : undefined })) record({ partial: true })
+        if (!await codexSpend(part, cwd, { seen: codex, record, onThinking, onActivity: part === id ? onActivity : undefined })) record({ partial: true })
       } else if (kind === "dsh") await deepseekUsage(part, cwd, record, native)
       else if (kind === "opencode") opencodeUsage(part, cwd, record, native)
       else await claudeUsage(cwd, part, value, record, seen, wanted, counted)
     } catch { record({ partial: true }) }
     if (part === id) active = { ...segment, providers: [...groups.values()] }
   }
-  return { id, provider, current: bucket(providers, provider, provider), total, active,
+  return { id, provider, current: bucket(providers, provider, provider), total, active, codexTiming,
     providers: [...providers.values()], models: [...models.values()], segments: ids.length, countedIds: [...counted] }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## v5.51.0 — 2026-12-19
+
+- Open **Workflow** in the sidebar or type `/workflow` to see worker relationships, overlapping activity and peak concurrency. The monitor uses local events and sends no model prompts.
+- Count foreground commands, background shells and commands inside workers. Opening a task shows available output. Polling a terminal does not count as another launch.
+- Compare main and subagent tokens, API value and thinking time for the whole conversation and the active provider. Expand the session total for the full provider list.
+- Codex queues one turn per follow-up by default. Choose Hold, Steer or Queue in `/queue`. You can explicitly release previously held notes. Unconfirmed injections stay local.
+- The web and installable phone interfaces share the workflow and usage views, queue controls and task details. Remote QR codes open the phone sign-in page.
+- The installers build before switching versions and now install `acode-connect` alongside the terminal and browser commands.
+
 ## v5.50.0 — 2026-12-19
 
 - Click Subagents, Tasks or All below the prompt to browse work. Click the down arrow or press Down on an empty prompt to open a worker. Task rows open their available output. The same controls work across harnesses.

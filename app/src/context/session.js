@@ -45,7 +45,7 @@ import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspe
 import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { isSubagentTool } from "./tasklist"
-import { followupMode, steerText, supportsSteering } from "./followups"
+import { followupMode, nextPromptBatch, steerText, supportsSteering } from "./followups"
 export { isSubagentTool } from "./tasklist"
 import { codexDollars } from "./codexcost"
 import { reasoningActivity, reasoningForTurn } from "./transcriptparts"
@@ -2572,6 +2572,9 @@ export function createSession(seed             ) {
     historySubCost: 0,
     thinkingMs: 0,
     thinkingSince: undefined,
+    thinkingByProvider: {},
+    thinkingProvider: undefined,
+    subThinkingProviders: [],
     logParts: {},
     codeMode: false,
     subThinkingMs: 0,
@@ -3191,7 +3194,7 @@ export function createSession(seed             ) {
     }, 6000)
     wakeTimer.unref?.()
   }
-  /** Prompts typed while opencode works; sent together as the next turn, like Claude Code's queue. */
+  /** One ACP request in flight per session. Codex consumes follow-ups in FIFO order. */
   const ocQueue                                                                                          = []
   /** session/load replays the stored conversation as updates. */
   let replaying = false
@@ -3299,7 +3302,10 @@ export function createSession(seed             ) {
         handleAcp(update)
         // A turn the harness starts by itself (opencode 2.3: a background subagent or shell reporting in after
         // the prompt ended): shown as running, and ended once it goes quiet.
-        if (!replaying && !ocPrompting && /^(agent_message_chunk|agent_thought_chunk|tool_call|tool_call_update)$/.test(update.sessionUpdate ?? "")) wakeTurn()
+        if (!replaying && /^(agent_message_chunk|agent_thought_chunk|tool_call|tool_call_update)$/.test(update.sessionUpdate ?? "")) {
+          if (ocPrompting) oc.progress = true
+          else wakeTurn()
+        }
       },
       request: (method, params) => acpRequest(gen, method, params),
       exit: (error) => {
@@ -3746,8 +3752,10 @@ export function createSession(seed             ) {
     const start = subThinking.get(key)
     if (start === undefined) return
     subThinking.delete(key)
-    setStore("subThinkingMs", (value) => value + Math.max(0, Date.now() - start))
-    showSubThinking()
+    batch(() => {
+      noteThinking(start.provider, "sub", Date.now() - start.at)
+      showSubThinking()
+    })
     if (store.status === "idle") saveThinking()
   }
 
@@ -3859,7 +3867,7 @@ export function createSession(seed             ) {
       if (!replaying) {
         if (type === "text") endWorkerThinking(key)
         else if (!subThinking.has(key)) {
-          subThinking.set(key, Date.now())
+          subThinking.set(key, { at: Date.now(), provider: timingProvider(findToolPart(key)?.input?.model) })
           showSubThinking()
         }
       }
@@ -4153,19 +4161,34 @@ export function createSession(seed             ) {
     return true
   }
 
-  function takeFollowups(discard = false) {
-    if (!discard && unsent.some((item) => item.followup === "steering")) return
+  function takeFollowups(discard = false, merge = true) {
+    if (!discard && unsent.some((item) => item.followup === "steering")) return 0
     const items = unsent.filter((item) => item.followup === "hold" || (discard && item.followup === "unknown"))
-    if (!items.length) return
+    if (!items.length) return 0
     const ids = new Set(items.map((item) => item.id))
     for (let i = unsent.length - 1; i >= 0; i--) if (ids.has(unsent[i].id)) unsent.splice(i, 1)
     if (discard) setStore("messages", (list) => list.filter((m) => !ids.has(m.id)))
     else {
       for (const { id, text, extra } of items)
-        ocQueue.push({ id, text, merged: true, pastes: extra.pastes, images: extra.images ?? [], attachments: extra.attachments ?? [] })
+        ocQueue.push({ id, text, merged: merge, pastes: extra.pastes, images: extra.images ?? [], attachments: extra.attachments ?? [] })
       setStore("messages", (m) => ids.has(m.id), { unsent: false, queued: true, followup: undefined })
     }
     saveUnsent()
+    return items.length
+  }
+
+  // Only an explicit user action can promote held notes. Never resend an
+  // injection with a missing acknowledgement, even when changing queue mode.
+  function queueHeld() {
+    if (oc?.harness !== "codex" || !store.ready || store.pause || store.authRequired || store.fatal ||
+        store.resumeAt !== undefined || store.revert || unsent.some(item => !item.followup)) return 0
+    const count = takeFollowups(false, false)
+    if (count && !ocPrompting && store.status !== "running") {
+      setStore("status", "running")
+      emit("status", { status: "running" })
+      void promptOpencode()
+    }
+    return count
   }
 
   function sendOpencode(text        , extra           ) {
@@ -4245,6 +4268,7 @@ export function createSession(seed             ) {
       if (rule.enabled) {
         lines.push("When native subagents are available, coordinate independent subtasks and integrate the results.", ORCH_DELEGATION.find((item) => item.key === rule.delegation).text)
         if (rule.maxAtOnce) lines.push("Maximum concurrent agents: " + rule.maxAtOnce + ".")
+        if (rule.maxAtOnce !== 1) lines.push("Run independent tasks in parallel when useful. Reuse available worker slots for later tasks, respecting the harness limits.")
         if (rule.strategy === "model") lines.push("Keep the session reasoning level for native workers.")
         if (rule.strategy === "effort") lines.push("Keep the session model for native workers.")
         else if (policy.models && policy.pick && store.ready) {
@@ -4312,7 +4336,7 @@ export function createSession(seed             ) {
         // dsh rejects this specific request before admission while a previous
         // turn drains. Keep the queue locked and reuse the exact same prompt.
         const busy = /^(?:invalid params:\s*)?a prompt is already in flight for this session\.?$/i
-        if (session.harness !== "dsh" || failure?.code !== -32602 ||
+        if (session.progress || session.harness !== "dsh" || failure?.code !== -32602 ||
             ![failure.message, failure.data].some((text) => typeof text === "string" && busy.test(text.trim()))) throw failure
         if (stopped()) return { stopReason: "cancelled", notAdmitted: true }
         const delay = delays[attempt]
@@ -4343,12 +4367,29 @@ export function createSession(seed             ) {
     if (!session || ocPrompting || !ocQueue.length) return
     // Keep native commands separate from neighbouring messages and deferred
     // instructions. Codex recognizes /compact before its command list arrives.
-    const boundary = ocQueue.findIndex(({ text, merged }) => !merged && nativeCommand(text))
-    const native = boundary === 0
+    const { native, count } = nextPromptBatch(ocQueue, session.harness, nativeCommand)
     session.command = native
     const compact = ocQueue[0].text === "/compact"
-    const items = ocQueue.splice(0, native ? 1 : boundary < 0 ? ocQueue.length : boundary)
+    const items = ocQueue.splice(0, count)
     session.manualCompact = compact
+    session.progress = false
+    ocPrompting = true
+    const dispatch = { submitted: false }
+    try {
+      await dispatchAcp(session, items, native, compact, dispatch)
+    } catch (failure) {
+      if (oc !== session) return
+      // Attachment decoding, prompt preparation or a local hook may throw
+      // before ACP sees the request. Release the lock and preserve the batch.
+      ocPrompting = session.manualCompact = false
+      setStore("compacting", false)
+      const waiting = [...(dispatch.submitted ? [] : items), ...ocQueue.splice(0)]
+      if (waiting.length) holdRefused(waiting, false)
+      finishTurn({ error: errorMessage(failure) })
+    }
+  }
+
+  async function dispatchAcp(session, items, native, compact, dispatch) {
     const prompt        = []
     const harnessName = harnessById(session.harness)?.name ?? "This harness"
     for (const item of items) {
@@ -4384,8 +4425,8 @@ export function createSession(seed             ) {
     let error
     let refused
     try {
-      ocPrompting = true
       if (!native && (liveBase || session.harness === "codex")) liveTokens(prompt.reduce((n, item) => n + (item.type === "text" ? item.text?.length ?? 0 : 0), 0), true)
+      dispatch.submitted = true
       result = await requestAcpPrompt(session, items, prompt, turn.id)
       if (gen !== generation || session !== oc) return
       const accepted = result?.stopReason !== "refusal" && result?.stopReason !== "cancelled"
@@ -4398,8 +4439,8 @@ export function createSession(seed             ) {
     } catch (failure) {
       error = errorMessage(failure)
       // Refused before the harness took it (JSON-RPC invalid request/params, unknown method) or for want of a login.
-      if (HARNESS_AUTH_ERROR.test(error)) refused = "auth"
-      else if ([-32600, -32601, -32602].includes(failure?.code)) refused = "params"
+      if (!session.progress && HARNESS_AUTH_ERROR.test(error)) refused = "auth"
+      else if (!dispatch.submitted || (!session.progress && [-32600, -32601, -32602].includes(failure?.code))) refused = "params"
     } finally {
       session.manualCompact = false
       if (gen === generation) ocPrompting = false
@@ -4419,7 +4460,10 @@ export function createSession(seed             ) {
     }
     const interrupted = lastTurn()?.interrupted
     if (compact || interrupted || error) setStore("compacting", false)
-    if (store.pause && ocQueue.length) holdRefused(ocQueue.splice(0), false)
+    // A disconnected or rate-limited harness would immediately reject every
+    // waiting turn. Only keep requests that have not yet been submitted.
+    const backoff = error && !interrupted && (isLimitError(error) || isNetworkError(error))
+    if ((store.pause || backoff) && ocQueue.length) holdRefused(ocQueue.splice(0), false)
     finishTurn({ error: error && !interrupted ? error : undefined })
     // A retry prompt such as "continue" cannot reproduce a native command.
     if (!native && isLimitError(error) && !interrupted) armAutoResume(api, limitResetTime(error))
@@ -4623,7 +4667,7 @@ export function createSession(seed             ) {
 
   /** Let a paused turn go on (or, for a harness that was stopped, continue it with one short message). */
   /** `auto`: the pause's own end (its time, a limit's reset), not the user nor a planned resume. */
-  function resume(auto = false) {
+  function resume(auto = false, sending = false) {
     clearTimeout(pauseTimer)
     const was = store.pause
     if (!was) return
@@ -4649,7 +4693,7 @@ export function createSession(seed             ) {
     for (const release of pauseWaiters.splice(0)) release()
     emit("pause", { resumed: true })
     if (oc && unsent.some((item) => !item.followup)) flushUnsent()
-    else if (was.interrupted && oc) send("Continue where you stopped.")
+    else if (!sending && was.interrupted && oc && !ocQueue.length) send("Continue where you stopped.")
   }
 
   // A pause outlives Agent Code: kept per session in the config, put back when the session opens again.
@@ -4752,7 +4796,7 @@ export function createSession(seed             ) {
       if (compactFailed) compactRequested = compactFailed = false
     }
     // Writing to a paused tab means: go on.
-    if (store.pause && !(store.pause.interrupted && text === "Continue where you stopped.")) resume()
+    if (store.pause && !(store.pause.interrupted && text === "Continue where you stopped.")) resume(false, true)
     // Like opencode: a new prompt deletes the reverted messages for good.
     if (store.revert) {
       void commitRevert().then(() => send(text, extra))
@@ -4760,7 +4804,10 @@ export function createSession(seed             ) {
     }
     if (oc && store.ready && !store.fatal) {
       // Prompts the harness refused earlier (holdRefused) go first, with their attachments.
-      if (unsent.length) flushUnsent()
+      if (unsent.some(item => !item.followup)) {
+        flushUnsent()
+        if (text === NETWORK_PROMPT || text === RESUME_PROMPT) return
+      }
       return sendOpencode(text, extra)
     }
     // A harness tab that is still starting, or whose process died or never came up: hold the message, bring the
@@ -5707,7 +5754,9 @@ export function createSession(seed             ) {
 
   function ensureTurn(delivered) {
     const existing = lastTurn()
-    if (existing && !existing.end) return existing
+    // A replayed ACP turn ends at zero. A held message released after
+    // restore must get a new turn and clear its queued flag.
+    if (existing && existing.end === undefined) return existing
     // The level this conversation runs on stays its own from here on.
     rememberSessionEffort(store.sessionID, store.effort)
     const last = store.messages.findLast((m) => m.type === "user" || m.type === "assistant")
@@ -5728,7 +5777,14 @@ export function createSession(seed             ) {
         m.queued = false
         m.time = Date.now()
       }))
-      setStore("messages", (list) => [...list, turn])
+      // Keep later queued messages below the reply that precedes them. This
+      // also preserves the transcript order when several FIFO turns finish.
+      setStore("messages", (list) => {
+        if (!delivered) return [...list, turn]
+        const waiting = list.filter(m => m.type === "user" && m.queued)
+        if (!waiting.length) return [...list, turn]
+        return [...list.filter(m => m.type !== "user" || !m.queued), turn, ...waiting]
+      })
     })
     return turn
   }
@@ -5844,8 +5900,7 @@ export function createSession(seed             ) {
     }, 0)
     thinkingEnds()
     // A worker can still be active when its parent returns.
-    for (const key of subThinking.keys()) if (!oc || !key.startsWith("acp:")) subThinking.delete(key)
-    showSubThinking()
+    for (const key of subThinking.keys()) if (!oc || !key.startsWith("acp:")) endWorkerThinking(key)
     saveThinking()
     const turn = lastTurn()
     batch(() => {
@@ -5873,7 +5928,7 @@ export function createSession(seed             ) {
           { type: "notice", id: randomUUID(), text: info.error , variant: "error" }                        ,
         ])
       }
-      const queued = store.messages.some((m) => m.type === "user" && m.queued)
+      const queued = store.engine ? ocQueue.length > 0 : store.messages.some((m) => m.type === "user" && m.queued)
       setStore("status", queued ? "running" : "idle")
     })
     if (store.status === "idle") {
@@ -6316,15 +6371,12 @@ export function createSession(seed             ) {
     const now = childStreams.get(parent)
     if (!now) return
     if (event.type === "content_block_start" && /thinking/.test(event.content_block?.type ?? "")) {
-      subThinking.set(`${parent}:${event.index}`, Date.now())
+      subThinking.set(`${parent}:${event.index}`, { at: Date.now(), provider: timingProvider(now.model) })
       showSubThinking()
       return
     }
     if (event.type === "content_block_stop" && subThinking.has(`${parent}:${event.index}`)) {
-      const start = subThinking.get(`${parent}:${event.index}`)
-      subThinking.delete(`${parent}:${event.index}`)
-      setStore("subThinkingMs", (value) => value + (Date.now() - start))
-      showSubThinking()
+      endWorkerThinking(`${parent}:${event.index}`)
       return
     }
     if (event.type === "content_block_delta") {
@@ -6335,41 +6387,60 @@ export function createSession(seed             ) {
     else if (event.type === "message_stop") {
       childStreams.delete(parent)
       // A block left open (an interrupted subagent) ends with its message.
-      for (const [key, start] of subThinking)
-        if (key.startsWith(`${parent}:`)) {
-          subThinking.delete(key)
-          setStore("subThinkingMs", (value) => value + (Date.now() - start))
-        }
-      showSubThinking()
+      for (const key of subThinking.keys()) if (key.startsWith(`${parent}:`)) endWorkerThinking(key)
     }
   }
 
   // Thinking time, live (sidebar → Context): the main agent's blocks and, apart, the subagents' (those that stream;
   // background subagents don't). Kept per session in the config, so it survives restarts.
   const subThinking = new Map()
+  function timingProvider(model) {
+    if (store.engine === "codex") return ":codex"
+    if (!model || model === store.modelId) return providerKey(store.engine, store.model)
+    if (store.engine === "opencode" && !model.includes("/")) return providerKey(store.engine, store.model)
+    return providerKey(store.engine, model)
+  }
+  function noteThinking(provider, role, ms, estimated = false) {
+    if (!(ms > 0)) return
+    const key = provider ?? "unattributed"
+    batch(() => {
+      setStore(role === "main" ? "thinkingMs" : "subThinkingMs", value => value + ms)
+      setStore("thinkingByProvider", key, prior => ({
+        ...prior, [role]: (prior?.[role] ?? 0) + ms, ...(estimated ? { [role + "Estimated"]: true } : {}),
+      }))
+    })
+  }
   function showSubThinking() {
-    setStore("subThinkingOpen", [...subThinking.values()])
+    const entries = [...subThinking.values()]
+    batch(() => {
+      setStore("subThinkingOpen", entries.map(item => item.at))
+      setStore("subThinkingProviders", entries.map(item => item.provider))
+    })
   }
   function thinkingStarts() {
-    if (store.thinkingSince === undefined) setStore("thinkingSince", Date.now())
+    if (store.thinkingSince === undefined) batch(() => {
+      setStore("thinkingProvider", timingProvider())
+      setStore("thinkingSince", Date.now())
+    })
   }
   function thinkingEnds() {
     const since = store.thinkingSince
     if (since === undefined) return
     batch(() => {
-      setStore("thinkingMs", (value) => value + (Date.now() - since))
+      noteThinking(store.thinkingProvider, "main", Date.now() - since)
       setStore("thinkingSince", undefined)
+      setStore("thinkingProvider", undefined)
     })
   }
   let thinkingSaved = ""
   function saveThinking() {
     const id = store.sessionID
     if (!id || (!store.thinkingMs && !store.subThinkingMs)) return
-    const value = { main: Math.round(store.thinkingMs), sub: Math.round(store.subThinkingMs) }
+    const value = { main: Math.round(store.thinkingMs), sub: Math.round(store.subThinkingMs), providers: store.thinkingByProvider }
     const text = JSON.stringify(value)
     if (text === thinkingSaved) return
     thinkingSaved = text
-    const all = { ...(config.sessionThinking ?? {}), [id]: value }
+    const all = { ...(config.sessionThinking ?? {}), [id]: JSON.parse(text) }
     const keys = Object.keys(all)
     for (const old of keys.slice(0, Math.max(0, keys.length - 300))) delete all[old]
     config.sessionThinking = all
@@ -6379,6 +6450,10 @@ export function createSession(seed             ) {
     const saved = store.sessionID ? config.sessionThinking?.[store.sessionID] : undefined
     thinkingSaved = saved ? JSON.stringify(saved) : ""
     batch(() => {
+      subThinking.clear()
+      showSubThinking()
+      setStore("thinkingProvider", undefined)
+      setStore("thinkingByProvider", reconcile(structuredClone(saved?.providers ?? {})))
       setStore("thinkingMs", saved?.main ?? 0)
       setStore("subThinkingMs", saved?.sub ?? 0)
       setStore("thinkingSince", undefined)
@@ -6422,7 +6497,8 @@ export function createSession(seed             ) {
             const before = subagentLastAt.get(file)
             subagentLastAt.set(file, at)
             const thought = entry.type === "assistant" && !streamedMessages.has(message?.id) && Array.isArray(message?.content) && message.content.some((block) => /thinking/.test(block?.type ?? ""))
-            if (thought && before && at > before) setStore("subThinkingMs", (value) => value + Math.min(at - before, 15 * 60_000))
+            if (thought && before && at > before)
+              noteThinking(timingProvider(message?.model), "sub", Math.min(at - before, 15 * 60_000), true)
           } catch {}
         }
       } catch {}
@@ -6986,6 +7062,7 @@ export function createSession(seed             ) {
     },
     notice: pushNotice,
     discardFollowups: () => takeFollowups(true),
+    queueHeld,
     start,
     stop,
     ensureStarted,

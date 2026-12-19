@@ -1,5 +1,6 @@
 import { isWorker, workCounts, taskOutput } from "./context/tasklist"
 import { openWeekly } from "./component/weekly"
+import { Workflow } from "./component/workflow"
 import { followupMode, followupModes } from "./context/followups"
 import { freezeEntry, weeklyLabel } from "./context/weekly"
 import { copyText } from "./context/clipboard"
@@ -1323,6 +1324,11 @@ function DialogSpeed() {
 // Local inspection only. Selecting a detail copies it without sending a chat message.
 function DialogHarness(props) {
   const renderer = useRenderer()
+  const [now, setNow] = createSignal(Date.now())
+  const timer = setInterval(() => {
+    if (store.thinkingSince != null || store.subThinkingOpen?.length) setNow(Date.now())
+  }, 1000)
+  onCleanup(() => clearInterval(timer))
   const snapshot = createMemo(() => store.engine === "codex" ? codexStats(store.sessionID, store.cwd) : undefined)
   const options = createMemo(() => {
     const stats = snapshot()
@@ -1333,7 +1339,7 @@ function DialogHarness(props) {
       if (value == null || value === "") return
       rows.push({ title, value: String(rows.length), description: String(value), category })
     }
-    const view = sessionUsage(store)
+    const view = sessionUsage(store, now())
     if (props.spend) {
       spendDetails(view, add)
       if (!rows.length) add("Usage", "No recorded requests in this conversation yet.")
@@ -2792,6 +2798,7 @@ function DialogCodexQueue() {
   const tab = active()
   const current = followupMode(config.codexQueue).value
   const unavailable = () => tab.store.engine === "codex" && tab.store.ready && !tab.store.canSteer
+  const ready = () => tab.store.messages.filter(m => m.followup === "hold").length
   const held = () => tab.store.messages.filter((m) => m.followup === "hold" || m.followup === "unknown").length
   return (
     <DialogSelect
@@ -2803,9 +2810,16 @@ function DialogCodexQueue() {
           gutter: <text fg={mode.value === current ? theme.success : theme.textMuted}>{mode.value === current ? "[x]" : "[ ]"}</text>,
           footer: mode.value === "steer" && unavailable() ? "unavailable · holds" : undefined,
         })),
+        ...(ready() ? [{ value: "release", title: "Queue held messages", footer: String(ready()), description: "Send in order, starting when free. Uses tokens." }] : []),
         ...(held() ? [{ value: "discard", title: "Discard local notes…", footer: String(held()), description: "this session only" }] : []),
       ]}
       onSelect={(option) => {
+        if (option.value === "release") {
+          const count = tab.queueHeld()
+          if (!count) return toast.show({ variant: "warning", message: "Wait until the session is ready or resume it first." })
+          dialog.pop()
+          return toast.show({ variant: "success", message: `Queued ${count} held message${count === 1 ? "" : "s"}` })
+        }
         if (option.value === "discard") return dialog.push(() => (
           <DialogConfirm
             title="Discard local notes"
@@ -4152,6 +4166,8 @@ export function App() {
     { id: "session.child.next", title: "Next subagent", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => cycleChild(1) },
     { id: "session.child.prev", title: "Previous subagent", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => cycleChild(-1) },
     { id: "session.parent", title: "Go to parent session", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => openChild(undefined) },
+    { id: "tasks.workflow", title: "Subagent workflow", slash: "workflow", slashAliases: ["workflows"], category: "Session",
+      run: () => dialog.replace(() => <Workflow entries={taskEntries()} />, undefined, "xlarge") },
     { id: "tasks.all", title: "All session work", palette: false, category: "Session", run: () => dialog.replace(() => <DialogTasks section="all" />, undefined, "large") },
     { id: "tasks.workers", title: "Subagents", slash: "workers", category: "Session", run: () => dialog.replace(() => <DialogTasks section="workers" />, undefined, "large") },
     { id: "tasks.other", title: "Background tasks", slash: "background-tasks", category: "Session", run: () => dialog.replace(() => <DialogTasks section="other" />, undefined, "large") },

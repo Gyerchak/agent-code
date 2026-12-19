@@ -261,6 +261,12 @@ export function acpContentText(content                   ) {
 // The final event can contain just an exit code, including during session replay.
 const outputLimit = 64 * 1024
 export function acpToolProgress(part, update) {
+  // Some adapters classify exec_command as a read/search for the transcript.
+  // Its process still belongs in Tasks, unlike a direct file API call.
+  // Polling an existing terminal is not another process launch.
+  if (update.name === "write_stdin") part.terminalInteraction = true
+  if (!part.terminalInteraction && (update.kind === "execute" || update.name === "exec_command" || update._meta?.terminal_output_delta || update._meta?.terminal_exit))
+    part.shell = true
   if (update.title) part.title = update.title
   if (update.rawInput && Object.keys(update.rawInput).length)
     part.input = acpToolInput(part.name, { ...part.input, ...update.rawInput })

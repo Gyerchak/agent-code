@@ -1,13 +1,16 @@
 import { providerKey, providerLabel } from "./cumulative"
+import { attachTiming, splitUsage, thinkingText } from "./usagebreakdown.js"
 
 // One view for the terminal, /spend and web. Context occupancy is a different
 // metric: summing context sizes double counts earlier turns after compaction.
-const empty = () => ({ tokens: 0, input: 0, cached: 0, write: 0, output: 0, total: 0, sub: 0, subTokens: 0, missing: 0 })
+const empty = () => ({ tokens: 0, input: 0, cached: 0, write: 0, output: 0, total: 0, sub: 0, subTokens: 0, missing: 0, subMissing: 0 })
 const fields = Object.keys(empty())
 function row(base) {
   const view = empty()
   for (const key of fields) view[key] = base?.[key] ?? 0
   view.partial = !!base?.partial || view.missing > 0
+  view.mainPartial = base?.mainPartial ?? (view.partial && !base?.subPartial)
+  view.subPartial = !!base?.subPartial
   view.fallback = !!base?.fallback
   view.streaming = false
   view.estimated = true
@@ -17,10 +20,11 @@ function row(base) {
 function add(target, item) {
   for (const key of fields) target[key] += item[key] ?? 0
   target.streaming = true
+  target[item.subTokens ? "subStreaming" : "mainStreaming"] = true
   target.partial ||= !!item.missing
 }
 
-export function sessionUsage(store) {
+export function sessionUsage(store, now = Date.now()) {
   if (!store?.sessionID) return
   const saved = store.ledger?.id === store.sessionID ? store.ledger : undefined
   const key = providerKey(store.engine, store.model)
@@ -36,7 +40,8 @@ export function sessionUsage(store) {
     const tokens = input + output
     if (!tokens) return
     const item = { tokens, input, cached, write, output, total: cost ?? 0,
-      missing: cost == null ? tokens : 0, subTokens: sub ? tokens : 0, sub: sub ? cost ?? 0 : 0 }
+      missing: cost == null ? tokens : 0, subMissing: sub && cost == null ? tokens : 0,
+      subTokens: sub ? tokens : 0, sub: sub ? cost ?? 0 : 0 }
     add(total, item)
     add(provider(id), item)
   }
@@ -69,19 +74,23 @@ export function sessionUsage(store) {
       saved.active.providers.every((p) => p.provider === key))) {
     // Replace only the active segment, leaving older providers intact.
     // Claude's result may precede the last background worker's bill.
-    const delta = reported - (saved?.active?.total ?? 0)
+    const delta = Math.max(reported, saved?.active?.sub ?? 0) - (saved?.active?.total ?? 0)
     if (store.engine || delta >= 0 || !saved?.active?.subTokens) {
       current.total = Math.max(0, current.total + delta)
       total.total = Math.max(0, total.total + delta)
-      if (store.engine && (saved?.segments ?? 1) === 1) {
+      if (store.engine && (saved?.segments ?? 1) === 1 && !total.subTokens) {
         current.estimated = total.estimated = false
-        current.missing = total.missing = 0
-        current.partial = total.partial = false
+        current.missing = total.missing = current.subMissing = total.subMissing = 0
+        current.partial = total.partial = current.mainPartial = total.mainPartial = false
       }
     }
   }
-  if (!total.tokens && !total.total) return
-  const others = [...providers.values()].filter((item) => item !== current && (item.tokens || item.total))
+  splitUsage(total)
+  for (const item of providers.values()) splitUsage(item)
+  attachTiming(store, saved?.codexTiming, total, providers, provider, now)
+  const visible = item => item.tokens || item.total || item.mainUsage.thinkingMs != null || item.subUsage.thinkingMs != null
+  if (!visible(total)) return
+  const others = [...providers.values()].filter(item => item !== current && visible(item))
   return { current, total, others, segments: saved?.segments ?? 1, models: saved?.models ?? [] }
 }
 
@@ -105,20 +114,25 @@ export function spendDetails(view, add) {
   const { current, total, others, models } = view
   const summary = (item) => tokenText(item) + " tokens · " + amountText(item)
   const section = "Whole session · " + view.segments + (view.segments === 1 ? " thread" : " linked threads")
+  const breakdown = (item, group) => {
+    add("Main chat", summary(item.mainUsage), group)
+    add("Subagents", summary(item.subUsage), group)
+    add("Thinking", "Main " + thinkingText(item.mainUsage) + " · Subagents " + thinkingText(item.subUsage), group)
+  }
+  breakdown(total, section)
   add("Total API value", summary(total), section)
-  add("Main chat", summary({ ...total, tokens: total.tokens - total.subTokens, total: Math.max(0, total.total - total.sub) }), section)
-  add("Subagents included", summary({ ...total, tokens: total.subTokens, total: total.sub, estimated: true }), section)
-  add("Uncached input", Math.max(0, total.input - total.cached - total.write).toLocaleString(), section)
-  add("Cache reads", total.cached.toLocaleString(), section)
-  if (total.write) add("Cache writes", total.write.toLocaleString(), section)
-  add("Output", total.output.toLocaleString(), section)
-  if (total.partial) add("* Partial estimate", total.missing ? total.missing.toLocaleString() + " tokens without rates or detail" : "Some usage records are unavailable", section)
-  if (total.fallback) add("Estimated rates", "Some requests use a fallback model or price.", section)
   for (const item of [current, ...others]) {
     const group = item.label + (item === current ? " · current provider" : "")
-    add("Total", summary(item), group)
-    if (item.subTokens) add("Subagents included", summary({ ...item, tokens: item.subTokens, total: item.sub, estimated: true }), group)
+    breakdown(item, group)
     for (const model of models) if (model.provider === item.provider && model.model)
       add(model.model, summary(row(model)), group)
   }
+  const details = "Token details · all providers"
+  add("Thinking time", "— unavailable · ~ estimated · • active", details)
+  add("Uncached input", Math.max(0, total.input - total.cached - total.write).toLocaleString(), details)
+  add("Cache reads", total.cached.toLocaleString(), details)
+  if (total.write) add("Cache writes", total.write.toLocaleString(), details)
+  add("Output", total.output.toLocaleString(), details)
+  if (total.partial) add("* Partial estimate", total.missing ? total.missing.toLocaleString() + " tokens without rates or detail" : "Some usage records are unavailable", section)
+  if (total.fallback) add("Estimated rates", "Some requests use a fallback model or price.", section)
 }

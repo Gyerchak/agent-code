@@ -45,25 +45,33 @@ if ($here -and (Test-Path (Join-Path $here "app\package.json"))) {
   Remove-Item -Recurse -Force $tmp
 }
 $app = Join-Path $HomeDir "app"
-if (Test-Path $app) { Remove-Item -Recurse -Force $app }
-Move-Item $staging $app
 
 # 3. Dependencies and build.
 Say "Installing dependencies and building (a minute)"
-Push-Location $app
+Push-Location $staging
 try {
   npm ci --no-audit --no-fund --loglevel=error
   if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
   npm run build --silent
   if ($LASTEXITCODE -ne 0) { throw "the build failed" }
 } finally { Pop-Location }
+$previous = Join-Path $HomeDir (".previous-" + [Guid]::NewGuid())
+if (Test-Path $app) { Move-Item $app $previous }
+try {
+  Move-Item $staging $app
+} catch {
+  if (Test-Path $previous) { Move-Item $previous $app }
+  throw
+}
+if (Test-Path $previous) { Remove-Item -Recurse -Force $previous }
 
 # 4. The command: a small acode.cmd in a folder on the user's PATH.
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 Set-Content -Encoding Oem -Path (Join-Path $BinDir "acode.cmd") -Value "@echo off`r`ncall `"$app\bin\acode.cmd`" %*"
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+Set-Content -Encoding Oem -Path (Join-Path $BinDir "acode-connect.cmd") -Value "@echo off`r`ncall `"$app\bin\acode-connect.cmd`" %*"
+$userPath = [string][Environment]::GetEnvironmentVariable("Path", "User")
 if (-not ($userPath -split ";" | Where-Object { $_ -eq $BinDir })) {
-  [Environment]::SetEnvironmentVariable("Path", ($userPath.TrimEnd(";") + ";" + $BinDir), "User")
+  [Environment]::SetEnvironmentVariable("Path", (($userPath.TrimEnd(";") + ";" + $BinDir).TrimStart(";")), "User")
   Warn "Added $BinDir to your PATH: open a new terminal to use acode."
 }
 Say "Installed: $BinDir\acode.cmd"

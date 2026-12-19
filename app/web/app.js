@@ -1,3 +1,4 @@
+import { createWorkflow, createQueue, quotaValue, renderSpend } from "./phone/workflow.js"
 // Agent Code web app: the browser side. It talks to an Agent Code window: the one on this computer (acode-web's
 // server on 127.0.0.1, with the launcher's one-time code in the address, #c=…), or any window's Remote server from
 // another device (signed in with a pairing code or a login; #pair=… / #user=… fill the sign-in in). Chats live in
@@ -543,11 +544,23 @@ const span = (ms) => {
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, "0")}m`
 }
 
+const workflow = createWorkflow($("workflow"), showWorker)
+const updateQueue = createQueue($("queue-settings"), async body => {
+  const key = state.active
+  if (!key) return
+  try {
+    await post("tabs/" + encodeURIComponent(key) + "/queue", body)
+    if (key === state.active) await refreshTab()
+  } catch (error) { toast(error.message) }
+})
+
 function renderContext() {
   const tab = state.tab
   const context = []
   const codex = tab?.modelValue?.startsWith("codex/")
-  document.querySelector('[data-command="queue"]')?.classList.toggle("hidden", !codex)
+  renderSpend($("spending"), tab)
+  updateQueue(tab)
+  workflow.update(tab && { ...tab, limits: state.boot?.limits })
   if (tab?.context?.tokens || (codex && tab?.context?.max)) {
     const { tokens, max, percent, estimated, maxEstimated } = tab.context
     const mark = estimated ? "~" : ""
@@ -555,25 +568,6 @@ function renderContext() {
     context.push(mark + tokens.toLocaleString() + limit + " tokens")
     if (tokens && (max || percent != null)) context.push(mark + (max ? (100 * tokens / max).toFixed(2) : percent) + "% used")
   }
-  if (tab?.spend) {
-    const { total, current, others } = tab.spend
-    const amount = (n, estimated = true) => (estimated ? "~" : "") + (n > 0 && n < 0.0001 ? "<$0.0001" : "$" + n.toFixed(n < 1 ? 4 : 2))
-    const line = (label, data) => {
-      const price = data.partial && !data.total ? "price unavailable" : amount(data.total, data.estimated) + (data.estimated ? " API equivalent" : " reported")
-      return label + " · " + (data.streaming ? "~" : "") + data.tokens.toLocaleString() + " tokens · " + price + (data.partial ? " (partial)" : "")
-    }
-    context.push(line("Session", total))
-    if (others.length) {
-      context.push(line(current.label + " (current)", current))
-      for (const item of others) context.push(line(item.label, item))
-    }
-    if (total.subTokens) context.push(line("Includes subagents", { tokens: total.subTokens, total: total.sub, estimated: true, partial: total.partial }))
-    if (total.cached) context.push(total.cached.toLocaleString() + " cached input tokens")
-    if (total.missing) context.push(total.missing.toLocaleString() + " tokens without rates or detail")
-  }
-  // Thinking, all agents together (two subagents thinking a minute each are two minutes).
-  const thought = (tab?.thinkingMs ?? 0) + (tab?.subThinkingMs ?? 0)
-  if (thought >= 1000 || tab?.thinkingNow) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}${tab?.thinkingNow ? " · now" : ""}`)
   $("context").innerHTML = context.map((line) => `<div>${escape(line)}</div>`).join("") || "<div>—</div>"
 }
 
@@ -664,9 +658,8 @@ function renderUsage() {
   const bar = (label, window) => {
     if (!window) return ""
     const expired = window.resetsAt && window.resetsAt <= Date.now()
-    const used = expired ? 0 : window.hit ? 100 : (window.utilization ?? 0)
-    const value = Math.min(99.99, used).toFixed(2)
-    const percent = used >= 100 ? "100" : !expired && window.estimated ? "~" + value : value.replace(/0$/, "")
+    const { used, text } = quotaValue(window)
+    const percent = text.slice(0, -1)
     const color = used >= 90 ? "bad" : used >= 75 ? "warn" : ""
     if (compact.length < 2 && window.primary !== false) {
       const short = window.label || (label === "5-hour" ? "5h" : label === "Weekly" ? "wk" : label)
@@ -778,7 +771,7 @@ let nextLimits = 0
 let pendingLimits = false
 async function refreshLimits() {
   if (readingLimits || !state.boot || document.visibilityState !== "visible") return
-  if (state.tab?.status !== "running" && !state.tab?.thinkingNow && Date.now() < nextLimits) return
+  if (!workflow.visible() && state.tab?.status !== "running" && !state.tab?.thinkingNow && Date.now() < nextLimits) return
   const key = state.active
   readingLimits = true
   try {
@@ -791,6 +784,8 @@ async function refreshLimits() {
       state.tab.spend = limits.spend
       state.tab.counts = limits.counts
       state.tab.tasks = limits.tasks
+      for (const key of ["workflow", "followupMode", "canSteer", "heldCount", "queuedCount"])
+        if (key in limits) state.tab[key] = limits[key]
       renderTasks()
       state.tab.thinkingMs = limits.thinkingMs
       state.tab.subThinkingMs = limits.subThinkingMs
@@ -838,6 +833,7 @@ function renderControls() {
 }
 
 async function runCommandId(id) {
+  if (id === "tasks.workflow") return workflow.open()
   if (!id) return
   try {
     // The page's tab: the server focuses it first, so the command acts on the chat shown here.
@@ -1145,6 +1141,12 @@ async function sendMessage() {
   if (state.uploads) return toast("Wait for the attachments to finish loading")
   const input = $("input")
   const text = input.value.trim()
+  if (text.toLowerCase() === "/workflow" && !state.files.length && state.tab) {
+    input.value = ""
+    autosize()
+    workflow.open()
+    return
+  }
   if (state.tab?.status === "running" && !text && !state.files.length) return void post(`tabs/${state.active}/interrupt`)
   if (!text && !state.files.length) return
   state.sending = true
@@ -1714,11 +1716,8 @@ function wire() {
     sessionStorage.removeItem(REMOTE_KEY)
     location.reload()
   }
-  // The phone app's remote desktop (same server, under /phone/): it reads its key from its own storage.
-  $("open-desktop").onclick = () => {
-    localStorage.setItem("acode.token", token)
-    window.open("phone/", "_blank", "noopener")
-  }
+  // Stay in this tab so a session-only login keeps its original lifetime.
+  $("open-desktop").onclick = () => location.assign("phone/")
   $("quit").onclick = () => confirm("Quit Agent Code?") && void post("web/quit").then(() => window.close())
   document.addEventListener("keydown", (event) => {
     if (term.open) return

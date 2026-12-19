@@ -1,13 +1,28 @@
 // Native slash commands always have their own queue boundaries. This policy
 // applies only to messages a person submits from a composer or dictation.
 export const followupModes = [
+  { value: "queue", title: "Queue in order", description: "Default · one turn per message when ready. Uses tokens." },
   { value: "hold", title: "Hold for my next message", description: "Save locally until your next idle send." },
   { value: "steer", title: "Steer active turn", description: "Text only. Uses tokens." },
-  { value: "queue", title: "Start the next turn", description: "Auto-send when idle. Uses tokens." },
 ]
 
 export function followupMode(value) {
-  return followupModes.find((mode) => mode.value === value) ?? followupModes[2]
+  return followupModes.find((mode) => mode.value === value) ?? followupModes[0]
+}
+
+// A held note can join the next manual send. A slash command, including
+// /compact, must run alone. Other ACP adapters retain their batching policy.
+export function nextPromptBatch(queue, engine, isCommand) {
+  if (!queue.length) return { native: false, count: 0 }
+  const command = item => !item.merged && isCommand(item.text)
+  if (command(queue[0])) return { native: true, count: 1 }
+  if (engine === "codex") {
+    const manual = queue.findIndex(item => !item.merged)
+    if (manual < 0) return { native: false, count: queue.length }
+    return { native: false, count: command(queue[manual]) ? manual : manual + 1 }
+  }
+  const boundary = queue.findIndex(command)
+  return { native: false, count: boundary < 0 ? queue.length : boundary }
 }
 
 export function supportsSteering(hello) {

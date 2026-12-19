@@ -119,3 +119,69 @@ body.desk-open > :not(#desk):not(dialog):not(script) { display: none !important;
 .game-tools { position: absolute; left: calc(10px + env(safe-area-inset-left)); top: calc(10px + env(safe-area-inset-top)); display: flex; gap: 8px; align-items: center; font-size: 13px; }
 .game-tools button { padding: 5px 10px; background: rgba(30, 30, 30, 0.75); }
 #desk [hidden] { display: none !important; }
+
+/* Phone layouts use a single scrolling transcript and safe touch targets. */
+:root { --muted: #a3a3aa; --sans: system-ui, -apple-system, sans-serif; --mono: ui-monospace, Menlo, monospace; }
+body > [hidden], body > :not(#desk) [hidden] { display: none !important; }
+body { font-family: var(--sans); overflow: hidden; }
+body > header, #tabs, body > footer { flex: none; }
+body > header { padding: 5px 10px; gap: 6px; }
+.brand { min-width: 0; white-space: nowrap; overflow: hidden; }
+#host { overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+.dot { flex: none; }
+#tabs { padding: 5px 10px; }
+#tabs:empty { display: none; }
+#tabs button { flex-shrink: 0; min-height: 38px; }
+body > header .row { align-items: center; gap: 3px; }
+body > header .wf-launch { padding: 6px 9px; gap: 5px; font-size: 13px; min-height: 40px; }
+body > header .icon { width: 40px; height: 42px; padding: 4px; }
+#chat { min-height: 0; overflow-wrap: anywhere; overscroll-behavior: contain; }
+#chat .assistant code, .tool pre { font-family: var(--mono); }
+#permissions { max-height: 35vh; overflow-y: auto; }
+#permissions .row { flex-wrap: wrap; }
+#prompt { font: 16px/1.35 var(--sans); min-width: 0; max-height: 25dvh; }
+#send { min-width: 44px; height: 44px; font-size: 19px; }
+#activity { display: flex; align-items: center; flex-wrap: wrap; column-gap: 6px; margin: -4px 0 2px; }
+#activity button, #status { background: transparent; padding: 3px; border: 0; color: var(--muted); min-height: 38px; font-size: 13px; font-variant-numeric: tabular-nums; }
+#activity button.live { color: var(--blue); }
+#usage { margin-left: auto; overflow-wrap: anywhere; }
+#status { flex: 1 1 70px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+footer .actions { margin-top: 3px; gap: 5px; }
+footer .actions button { padding: 6px 8px; min-height: 38px; }
+.attached { max-height: 15vh; overflow-y: auto; }
+.attached button { font: 13px var(--sans); padding: 7px; max-width: 100%; overflow-wrap: anywhere; }
+.queue-state { color: var(--accent); font-size: 12px; }
+#settings .check { min-height: 40px; }
+#settings .wf-queue select { font-size: 16px; }
+.full-client { color: var(--accent); display: inline-block; padding-block: 10px; }
+#work-view { width: min(94vw, 650px); max-height: 90dvh; color: var(--text); overflow: hidden; }
+#work-view[open] { display: flex; flex-direction: column; }
+#work-view .row { align-items: center; justify-content: space-between; }
+#work-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#work-output { overflow: auto; overflow-wrap: anywhere; overscroll-behavior: contain; min-height: 0; }
+#work-output > pre { white-space: pre-wrap; }
+#work-close { width: 44px; height: 44px; font-size: 21px; padding: 0; flex-shrink: 0; }
+#pairing { position: fixed; inset: 0; overflow-y: auto; z-index: 20; background: var(--bg); padding: 22px; }
+body.pairing > :not(#pairing) { display: none !important; }
+#signin { margin: 8vh auto 0; max-width: 390px; }
+#signin h1 { margin: 10px 0; }
+#signin p { color: var(--muted); overflow-wrap: anywhere; }
+#signin input:not([type="checkbox"]) { display: block; width: 100%; font-size: 16px; margin: 6px 0 14px; padding: 12px; background: var(--element); border: 1px solid var(--border); border-radius: 9px; }
+#signin #code { letter-spacing: .14em; }
+#signin #login-error { color: var(--red); }
+#submit { width: 100%; min-height: 46px; }
+@media (max-width: 480px) { #host { display: none; } }
+@media (max-width: 370px) {
+  #activity button { font-size: 12px; padding: 2px; }
+  #workflow .wf-count, body > header .wf-launch::before { display: none; }
+  #status { flex-basis: 55px; }
+  .actions button { font-size: 12px; }
+}
+@media (max-height: 470px) {
+  #tabs { padding-block: 1px; }
+  #tabs button, footer .actions button, #status, #activity button { min-height: 30px; padding-block: 2px; }
+  #activity { margin-block: 0; }
+  body > header { padding-block: 0; }
+  #permissions { max-height: 25vh; }
+  footer { padding-block: 3px; }
+}

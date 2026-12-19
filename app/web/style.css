@@ -439,3 +439,5 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: .9; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+#workflow { width: 100%; margin-bottom: 8px; }
+#spending { margin-bottom: 8px; }

@@ -49,10 +49,18 @@ function threads(id, cwd) {
 function parseUsage(bytes, rows) {
   const tool = bytes.includes('"function_call"') || bytes.includes('"custom_tool_call"')
   if (!tool && !bytes.includes('"token_count"') && !bytes.includes('"turn_context"') && !bytes.includes('"session_meta"')
-    && !bytes.includes('"task_started"') && !bytes.includes('"token_usage_record"')) return
+    && !bytes.includes('"task_started"') && !bytes.includes('"token_usage_record"') && !bytes.includes('"Reasoning"')) return
   let entry
   try { entry = JSON.parse(bytes.toString("utf8")) } catch { return }
   const p = entry?.payload
+  if (entry?.type === "event_msg" && p?.type === "item_completed" && p.item?.type === "Reasoning") {
+    // Codex exposes item timings even when there is no public summary.
+    // Keep only identifiers and the elapsed duration.
+    const start = p.started_at_ms, end = p.completed_at_ms
+    if (p.item.id && Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start)
+      rows.push({ timing: p.item.id, thread: p.thread_id, ms: end - start })
+    return
+  }
   if (entry?.type === "event_msg" && p?.type === "task_started" && p.turn_id)
     rows.push({ started: p.turn_id, time: Date.parse(entry.timestamp) })
   if (entry?.type === "response_item" && (p?.type === "function_call" || p?.type === "custom_tool_call"))
@@ -64,12 +72,16 @@ function parseUsage(bytes, rows) {
   if (entry?.type === "session_meta") rows.push({ id: p?.id, start: Date.parse(p?.timestamp) })
   if (entry?.type === "turn_context" && typeof p?.model === "string")
     rows.push({ model: p.model, time: Date.parse(entry.timestamp) })
-  if (entry?.type !== "event_msg" || p?.type !== "token_count") return
-  const last = p.info?.last_token_usage
-  const total = p.info?.total_token_usage?.total_tokens
+  // The thread's usage record precedes token_count, which sometimes arrives
+  // only at the next prompt. Both carry the same cumulative total.
+  const direct = entry?.type === "token_usage_record"
+  if (!direct && (entry?.type !== "event_msg" || p?.type !== "token_count")) return
+  const last = direct ? p?.usage : p.info?.last_token_usage
+  const total = direct ? p?.thread_token_usage?.total_tokens : p.info?.total_token_usage?.total_tokens
   if (!Number.isSafeInteger(total) || !last) return
   rows.push({
     time: Date.parse(entry.timestamp), total,
+    owner: direct ? p.thread_id : undefined, requestModel: direct ? p.model : undefined,
     input: last.input_tokens ?? 0, cached: last.cached_input_tokens ?? 0, output: last.output_tokens ?? 0,
   })
 }
@@ -78,10 +90,18 @@ async function ingest(file, thread) {
   const { size, ino, mtimeMs } = await stat(file)
   let state = cache.get(file)
   if (state?.ino !== ino || size < state.size || (state.size === size && mtimeMs !== state.mtimeMs))
-    state = { offset: 0, model: thread.model, requests: [], lastTotal: 0, calls: [], turns: new Map(), byCall: new Map() }
+    state = { offset: 0, model: thread.model, requests: [], lastTotal: 0, calls: [], turns: new Map(), byCall: new Map(), timed: new Set(), thinkingMs: 0 }
   if (size === state.size) return state
   const { rows, offset } = await portableRead(file, state.offset, size, false, parseUsage)
   for (const row of rows) {
+    if (row.timing) {
+      if (row.thread === thread.id && !state.timed.has(row.timing)) {
+        state.timed.add(row.timing)
+        state.thinkingMs += row.ms
+      }
+      continue
+    }
+    if (row.owner && row.owner !== thread.id) continue
     if (row.started) {
       state.calls = []
       state.started = row
@@ -107,7 +127,7 @@ async function ingest(file, thread) {
     if (!(row.total > state.lastTotal)) continue
     state.lastTotal = row.total
     if (![row.input, row.cached, row.output].every((n) => Number.isSafeInteger(n) && n >= 0)) continue
-    if (row.input + row.output) state.requests.push({ ...row, model: state.model })
+    if (row.input + row.output) state.requests.push({ ...row, model: row.requestModel || state.model })
   }
   Object.assign(state, { offset, ino, size, mtimeMs })
   cache.set(file, state)
@@ -124,7 +144,7 @@ function requests(thread) {
   return pending.get(file)
 }
 
-export async function codexSpend(id, cwd, { seen, record, onActivity } = {}) {
+export async function codexSpend(id, cwd, { seen, record, onActivity, onThinking } = {}) {
   if (!id || !cwd) return
   let family
   try { family = threads(id, cwd) } catch { return }
@@ -138,6 +158,7 @@ export async function codexSpend(id, cwd, { seen, record, onActivity } = {}) {
     const state = await requests(thread)
     const rows = state?.requests
     const child = thread.id !== id
+    if (state?.timed.size) onThinking?.(child, state.thinkingMs)
     if (state?.turns.size) onActivity?.(state, child ? thread.id : undefined)
     if (!rows?.length) {
       const n = Math.max(0, thread.tokens_used ?? 0)

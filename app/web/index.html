@@ -7,6 +7,7 @@
     <title>Agent Code</title>
     <link rel="icon" href="icon.svg" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="phone/workflow.css" />
   </head>
   <body>
     <div id="app" class="app">
@@ -95,6 +96,7 @@
       <aside id="right" class="right">
         <div class="inspector-head"><strong>Session</strong><button class="icon" data-icon="right" id="close-right" title="Hide session panel"></button></div>
         <div class="panel">
+          <button id="workflow" class="wf-launch" aria-haspopup="dialog">Workflow <span class="wf-count"></span></button>
           <div class="row-buttons"><button data-command="tasks">Tasks</button><button data-command="agents">Agents</button><button data-command="memories">Memory</button><button data-command="settings">All settings</button></div>
         </div>
         <div class="panel">
@@ -103,8 +105,10 @@
         </div>
         <div class="panel">
           <div class="panel-title">Session usage</div>
+          <div id="spending" class="wf-spending"></div>
           <div id="context" class="facts"></div>
-          <div class="row-buttons"><button data-command="spend">Breakdown</button><button data-command="context-limit">Context limit</button><button data-command="queue">Follow-ups</button></div>
+          <div id="queue-settings" class="wf-queue" hidden></div>
+          <div class="row-buttons"><button data-command="spend">Breakdown</button><button data-command="context-limit">Context limit</button></div>
         </div>
         <div class="panel">
           <div class="panel-title">Usage</div>
