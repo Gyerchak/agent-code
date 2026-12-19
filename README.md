@@ -189,12 +189,25 @@ manual memory edits send no prompt. Model inference and content sent with a futu
   available sandbox and approval presets. Changing a preset requires confirmation. Syncing Agent
   Code preferences leaves the native preset alone. Install, download, test and question settings
   guide the agent. They cannot guarantee that the harness asks before each action.
-- **Codex API value** shows what the session and its workers would cost at
-  [standard OpenAI API prices](https://developers.openai.com/api/docs/pricing). A tilde marks
-  estimates. The amount can differ from subscription charges. Click it in the sidebar or open
-  `/harness` to see cached and uncached input, output and the workers' share. Local usage records
-  replace streaming estimates. A partial price excludes tokens with missing rates or usage data.
-- **Tasks** shows the running count above the prompt. Click it or open `/tasks`, the Work tab or
+- **Session total** in the sidebar accumulates tokens and API value across the linked conversation,
+  including subagents. The footer shows current context and the active provider's value. Open
+  `/spend` for the provider and model breakdown, including cache reads and writes. Worker tokens
+  are already included in the total. Compaction can reduce context while cumulative usage grows.
+  The totals come from available local usage records. A tilde marks estimates, including
+  [OpenAI API equivalents](https://developers.openai.com/api/docs/pricing) on subscription plans.
+  An asterisk marks partial results. A dash means pricing is unavailable. Actual charges can differ.
+- **Context limit** in Settings or `/context-limit` lets you pick a preset or enter a custom value
+  for this session or the model default. Right-click a model in `/models` or press Ctrl+O there.
+  Codex applies a supported window on idle reconnect. The usable amount can be smaller.
+  Claude Code uses an after-turn compaction threshold, which can consume tokens. Other ACP
+  harnesses warn when reported usage reaches the threshold. They control their own compaction.
+- **Codex follow-ups** in Settings or `/queue` controls messages submitted during work.
+  Hold saves input locally to join the next manual message sent while idle. Steer asks a supported
+  adapter to add plain text to the active turn. If unavailable or refused, the note stays held.
+  If acknowledgement is lost, check the thread before resending. The default for new installs
+  sends a queued message in the next turn. All input sent to Codex can count toward usage.
+- **Subagents and Tasks** above the prompt show separate running and total counts. Click either
+  group, use `/workers` or `/background-tasks`, or open `/tasks`, the Work tab or
   the web task list to see worker activity and open a transcript. Codex live updates and local
   thread records are merged. When the live transcript is missing, Agent Code shows up to 128
   recent text and tool entries from the worker's local log. An open thread can be idle.

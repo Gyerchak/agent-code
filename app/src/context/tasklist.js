@@ -16,6 +16,19 @@ export const TASK_KINDS = [
   { id: "other", title: "Other tasks" },
 ]
 
+export const isWorker = (entry) => entry.kind === "subagent" || entry.kind === "remote"
+
+export function workCounts(entries) {
+  const workers = { running: 0, total: 0 }
+  const tasks = { running: 0, total: 0 }
+  for (const entry of entries) {
+    const group = isWorker(entry) ? workers : tasks
+    group.total++
+    if (entry.running) group.running++
+  }
+  return { workers, tasks }
+}
+
 function kindOf(type) {
   const value = (type ?? "").toLowerCase()
   if (/remote/.test(value)) return "remote"

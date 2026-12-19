@@ -72,13 +72,23 @@ export class AcpClient {
     this.proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
   }
 
-  request(method        , params         )               {
+  request(method, params, timeoutMs = 0) {
     if (this.closing) return Promise.reject(new Error(`${this.label} is not running`))
     const id = ++this.next
-    return new Promise((resolve, reject) => {
+    let timer
+    const request = new Promise((resolve, reject) => {
       this.waiting.set(id, { resolve, reject })
+      if (timeoutMs > 0) {
+        // Stop waiting for the acknowledgement only. Do not cancel or
+        // retry the underlying operation, which may already have run.
+        timer = setTimeout(() => {
+          if (this.waiting.delete(id)) reject(new Error(`No response to ${method}`))
+        }, timeoutMs)
+        timer.unref?.()
+      }
       this.write({ id, method, params })
     })
+    return timer ? request.finally(() => clearTimeout(timer)) : request
   }
 
   notify(method        , params         ) {

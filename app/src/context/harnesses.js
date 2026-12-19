@@ -7,6 +7,7 @@ import { forgetHarnessSession, harnessHome, prepareHarnessHome } from "./harness
 import { log } from "./log"
 import { dataDir, stateDir } from "./paths"
 import { findBinary } from "./platform"
+import { effectiveLimit, limitChoice } from "./contextlimit"
 
 // ---------------------------------------------------------------------------
 // Other agent harnesses, run as engines next to Claude Code. Each speaks the Agent Client Protocol (ACP,
@@ -53,7 +54,7 @@ export const harnessById = (id) => HARNESSES.find((harness) => harness.id === id
  * How to start a harness, or undefined while it isn't installed. Its sessions go to Agent Code's own store for it
  * (harnesshome.js: the main window's, or the box's).
  */
-export function harnessLaunch(harness, keyFor, model) {
+export function harnessLaunch(harness, keyFor, model, sessionID) {
   const command = findBinary(harness.bin)
   if (!command) return undefined
   const home = prepareHarnessHome(harness.id)
@@ -80,7 +81,7 @@ export function harnessLaunch(harness, keyFor, model) {
       if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error("CODEX_CONFIG must be a JSON object.")
       // codex-acp forwards these overrides to the thread. Leave the CLI's
       // shared config.toml and native compaction policy untouched.
-      contextWindow = max
+      contextWindow = effectiveLimit("window", limitChoice("codex/" + model, sessionID).value, max)
       env.CODEX_CONFIG = JSON.stringify({ ...config, model_context_window: contextWindow })
     }
   }

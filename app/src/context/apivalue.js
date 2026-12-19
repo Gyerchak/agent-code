@@ -1,28 +1,88 @@
-// Keep the API equivalent separate from the provider's bill and the plan meters.
-// The same view feeds the footer, sidebar, /harness and web client.
-export function apiValue(s) {
-  if (s?.engine !== "codex") return
-  const saved = s.codexSpend?.id === s.sessionID ? s.codexSpend : undefined
-  const reported = s.codexCharge?.id === s.sessionID ? s.codexCharge : undefined
-  const stream = s.codexStream
-  // A transcript entry can precede the matching ACP usage_update.
-  const pending = stream && stream.since > (saved?.latest ?? 0) ? stream : undefined
-  if (!saved && !reported && !pending) return
-  const actual = reported?.amount > 0
-  const missing = (saved?.missing ?? 0) + (pending && pending.dollars == null ? pending.tokens : 0)
-  return {
-    amount: actual ? reported.amount : (saved?.total ?? 0) + (pending?.dollars ?? 0),
-    estimated: !actual,
-    sub: saved?.sub ?? 0,
-    tokens: (saved?.tokens ?? 0) + (pending?.tokens ?? 0),
-    input: (saved?.input ?? 0) + (pending?.input ?? 0),
-    cached: saved?.cached ?? 0,
-    output: (saved?.output ?? 0) + (pending?.output ?? 0),
-    subTokens: saved?.subTokens ?? 0,
-    missing: actual ? 0 : missing,
-    streaming: !!pending,
-    fallback: saved?.fallback,
+import { providerKey, providerLabel } from "./cumulative"
+
+// One view for the terminal, /spend and web. Context occupancy is a different
+// metric: summing context sizes double counts earlier turns after compaction.
+const empty = () => ({ tokens: 0, input: 0, cached: 0, write: 0, output: 0, total: 0, sub: 0, subTokens: 0, missing: 0 })
+const fields = Object.keys(empty())
+function row(base) {
+  const view = empty()
+  for (const key of fields) view[key] = base?.[key] ?? 0
+  view.partial = !!base?.partial || view.missing > 0
+  view.fallback = !!base?.fallback
+  view.streaming = false
+  view.estimated = true
+  return view
+}
+
+function add(target, item) {
+  for (const key of fields) target[key] += item[key] ?? 0
+  target.streaming = true
+  target.partial ||= !!item.missing
+}
+
+export function sessionUsage(store) {
+  if (!store?.sessionID) return
+  const saved = store.ledger?.id === store.sessionID ? store.ledger : undefined
+  const key = providerKey(store.engine, store.model)
+  const total = row(saved?.total)
+  const providers = new Map()
+  const provider = (id, value) => {
+    if (!providers.has(id)) providers.set(id, { ...row(value), provider: id, label: providerLabel(id) })
+    return providers.get(id)
   }
+  for (const item of saved?.providers ?? []) provider(item.provider, item)
+  const current = provider(key)
+  const pending = (id, input, cached, write, output, cost, sub) => {
+    const tokens = input + output
+    if (!tokens) return
+    const item = { tokens, input, cached, write, output, total: cost ?? 0,
+      missing: cost == null ? tokens : 0, subTokens: sub ? tokens : 0, sub: sub ? cost ?? 0 : 0 }
+    add(total, item)
+    add(provider(id), item)
+  }
+
+  if (store.engine === "codex") {
+    const stream = store.codexStream
+    if (stream && stream.since > (saved?.active?.latest ?? 0))
+      pending(key, stream.input, 0, 0, stream.output, stream.dollars, false)
+  } else if (!store.engine && store.pendingUsage?.length) {
+    const recorded = new Set(saved?.countedIds)
+    for (const item of store.pendingUsage) {
+      if (recorded.has(item.id)) continue
+      const u = item.usage
+      const cached = u.cache_read_input_tokens ?? 0
+      const write = u.cache_creation_input_tokens ?? 0
+      pending(item.provider || key, (u.input_tokens ?? 0) + cached + write, cached, write,
+        u.output_tokens ?? 0, item.priced ? item.cost : undefined, item.sub)
+    }
+  }
+
+  // A reported dollar amount covers the active thread. Never apply Claude
+  // proxy pricing to a different provider or repeat it across handovers.
+  const reported = store.engine === "codex"
+    ? (store.codexCharge?.id === store.sessionID ? store.codexCharge.amount : undefined)
+    : store.engine ? store.nativeCharge?.id === store.sessionID ? store.nativeCharge.amount : undefined
+    : key === "anthropic" && saved?.segments === 1 && providers.size === 1 && store.cost > 0 && store.status === "idle" &&
+      !Object.keys(store.tasks ?? {}).length && !(store.liveCost > 0)
+      ? (store.historyCost ?? 0) + store.cost : undefined
+  if (reported > 0 && !total.streaming && (!saved?.active?.providers?.length ||
+      saved.active.providers.every((p) => p.provider === key))) {
+    // Replace only the active segment, leaving older providers intact.
+    // Claude's result may precede the last background worker's bill.
+    const delta = reported - (saved?.active?.total ?? 0)
+    if (store.engine || delta >= 0 || !saved?.active?.subTokens) {
+      current.total = Math.max(0, current.total + delta)
+      total.total = Math.max(0, total.total + delta)
+      if (store.engine && (saved?.segments ?? 1) === 1) {
+        current.estimated = total.estimated = false
+        current.missing = total.missing = 0
+        current.partial = total.partial = false
+      }
+    }
+  }
+  if (!total.tokens && !total.total) return
+  const others = [...providers.values()].filter((item) => item !== current && (item.tokens || item.total))
+  return { current, total, others, segments: saved?.segments ?? 1, models: saved?.models ?? [] }
 }
 
 export function apiAmount(value, estimated = true) {
@@ -30,7 +90,35 @@ export function apiAmount(value, estimated = true) {
   return (estimated ? "~" : "") + amount
 }
 
-export function apiLabel(view) {
-  if (!view?.amount) return view?.missing ? "API price unavailable" : undefined
-  return apiAmount(view.amount, view.estimated) + (view.missing ? " partial" : "") + " API"
+export function amountText(view) {
+  if (!view) return ""
+  if (!view.total && (view.partial || view.missing)) return "—"
+  return apiAmount(view.total, view.estimated) + (view.partial ? "*" : "")
+}
+
+export function tokenText(view) {
+  return (view.streaming ? "~" : "") + view.tokens.toLocaleString()
+}
+
+export function spendDetails(view, add) {
+  if (!view) return
+  const { current, total, others, models } = view
+  const summary = (item) => tokenText(item) + " tokens · " + amountText(item)
+  const section = "Whole session · " + view.segments + (view.segments === 1 ? " thread" : " linked threads")
+  add("Total API value", summary(total), section)
+  add("Main chat", summary({ ...total, tokens: total.tokens - total.subTokens, total: Math.max(0, total.total - total.sub) }), section)
+  add("Subagents included", summary({ ...total, tokens: total.subTokens, total: total.sub, estimated: true }), section)
+  add("Uncached input", Math.max(0, total.input - total.cached - total.write).toLocaleString(), section)
+  add("Cache reads", total.cached.toLocaleString(), section)
+  if (total.write) add("Cache writes", total.write.toLocaleString(), section)
+  add("Output", total.output.toLocaleString(), section)
+  if (total.partial) add("* Partial estimate", total.missing ? total.missing.toLocaleString() + " tokens without rates or detail" : "Some usage records are unavailable", section)
+  if (total.fallback) add("Estimated rates", "Some requests use a fallback model or price.", section)
+  for (const item of [current, ...others]) {
+    const group = item.label + (item === current ? " · current provider" : "")
+    add("Total", summary(item), group)
+    if (item.subTokens) add("Subagents included", summary({ ...item, tokens: item.subTokens, total: item.sub, estimated: true }), group)
+    for (const model of models) if (model.provider === item.provider && model.model)
+      add(model.model, summary(row(model)), group)
+  }
 }

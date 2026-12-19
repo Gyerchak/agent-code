@@ -378,7 +378,7 @@ function renderMessages() {
   for (const message of messages.slice(first)) {
     if (message.type === "user") {
       const div = document.createElement("div")
-      div.className = `msg-user${message.unsent ? " unsent" : ""}`
+      div.className = `msg-user${message.unsent && !message.followup ? " unsent" : ""}`
       div.textContent = message.text
       for (const file of message.attachments ?? []) {
         const label = document.createElement("span")
@@ -392,10 +392,10 @@ function renderMessages() {
         when.textContent = messageTime(message.time)
         div.append(when)
       }
-      if (message.unsent || message.queued) {
+      if (message.unsent || message.queued || message.followup) {
         const tag = document.createElement("span")
         tag.className = "tag"
-        tag.textContent = message.unsent ? "not sent yet · goes out when the engine is up" : "queued"
+        tag.textContent = message.followup ?? (message.unsent ? "not sent yet · goes out when the engine is up" : "queued")
         div.append(tag)
       }
       box.append(div)
@@ -504,7 +504,6 @@ const span = (ms) => {
   const s = Math.floor(ms / 1000)
   return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : `${Math.floor(s / 3600)}h ${String(Math.floor(s / 60) % 60).padStart(2, "0")}m`
 }
-const money = (value) => (value < 0.01 ? "<$0.01" : `$${value.toFixed(2)}`)
 
 function renderContext() {
   const tab = state.tab
@@ -517,14 +516,22 @@ function renderContext() {
     context.push(mark + tokens.toLocaleString() + limit + " tokens")
     if (tokens && (max || percent != null)) context.push(mark + (max ? (100 * tokens / max).toFixed(2) : percent) + "% used")
   }
-  if (codex && tab.api) {
-    const api = tab.api
-    const usd = (n) => n < 0.0001 ? "<$0.0001" : "$" + n.toFixed(n < 1 ? 4 : 2)
-    if (api.amount) context.push((api.estimated ? "~" : "") + usd(api.amount) + (api.missing ? " partial" : "") + (api.estimated ? " API equivalent" : " reported"))
-    if (api.sub) context.push("Includes ~" + usd(api.sub) + " for subagents")
-    if (api.tokens) context.push((api.streaming ? "~" : "") + api.tokens.toLocaleString() + " total tokens · " + api.cached.toLocaleString() + " cached")
-    if (api.missing) context.push(api.missing.toLocaleString() + " tokens without pricing")
-  } else if (!codex && tab?.cost) context.push(`${money(tab.cost)} spent${tab.subCost ? ` · subagents ${money(tab.subCost)}` : ""}`)
+  if (tab?.spend) {
+    const { total, current, others } = tab.spend
+    const amount = (n, estimated = true) => (estimated ? "~" : "") + (n > 0 && n < 0.0001 ? "<$0.0001" : "$" + n.toFixed(n < 1 ? 4 : 2))
+    const line = (label, data) => {
+      const price = data.partial && !data.total ? "price unavailable" : amount(data.total, data.estimated) + (data.estimated ? " API equivalent" : " reported")
+      return label + " · " + (data.streaming ? "~" : "") + data.tokens.toLocaleString() + " tokens · " + price + (data.partial ? " (partial)" : "")
+    }
+    context.push(line("Session", total))
+    if (others.length) {
+      context.push(line(current.label + " (current)", current))
+      for (const item of others) context.push(line(item.label, item))
+    }
+    if (total.subTokens) context.push(line("Includes subagents", { tokens: total.subTokens, total: total.sub, estimated: true, partial: total.partial }))
+    if (total.cached) context.push(total.cached.toLocaleString() + " cached input tokens")
+    if (total.missing) context.push(total.missing.toLocaleString() + " tokens without rates or detail")
+  }
   // Thinking, all agents together (two subagents thinking a minute each are two minutes).
   const thought = (tab?.thinkingMs ?? 0) + (tab?.subThinkingMs ?? 0)
   if (thought >= 1000 || tab?.thinkingNow) context.push(`${span(thought)} thinking${tab?.subThinkingMs >= 1000 ? ` · ${span(tab.subThinkingMs)} of it subagents` : ""}${tab?.thinkingNow ? " · now" : ""}`)
@@ -535,9 +542,16 @@ const workerStatus = (task) => task.running ? "Running" : task.failed ? "Failed"
 function renderTasks() {
   const tasks = state.tab?.tasks ?? []
   const box = $("tasks")
-  const active = tasks.filter((task) => task.running)
-  const workers = active.filter((task) => task.worker).length
-  $("tasks-title").textContent = "Tasks" + (active.length ? " · " + active.length + " running" + (workers ? " · " + workers + (workers === 1 ? " agent" : " agents") : "") : "")
+  const group = (worker) => {
+    const entries = tasks.filter((entry) => !!entry.worker === worker)
+    return { total: entries.length, running: entries.filter((entry) => entry.running).length }
+  }
+  const { workers, tasks: other } = state.tab?.counts ?? { workers: group(true), tasks: group(false) }
+  const label = "Subagents " + workers.running + "/" + workers.total + " · Tasks " + other.running + "/" + other.total
+  $("tasks-title").textContent = workers.total || other.total ? label : "Work"
+  $("worker-count").textContent = "Subagents " + workers.running + "/" + workers.total
+  $("task-count").textContent = "Tasks " + other.running + "/" + other.total
+  $("work-counts").classList.toggle("hidden", !workers.total && !other.total)
   const html = tasks.map((task) => {
     const tag = task.worker ? "button" : "div"
     const detail = [task.detail?.startsWith(task.model) ? "" : task.model, task.detail].filter(Boolean).join(" · ")
@@ -711,7 +725,8 @@ setInterval(async () => {
     if (state.tab && state.tab.key === key && limits.model === state.tab.modelValue) {
       state.tab.quota = limits.quota
       state.tab.context = limits.context
-      state.tab.api = limits.api
+      state.tab.spend = limits.spend
+      state.tab.counts = limits.counts
       state.tab.tasks = limits.tasks
       renderTasks()
       state.tab.thinkingMs = limits.thinkingMs

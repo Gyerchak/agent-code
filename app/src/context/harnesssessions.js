@@ -47,7 +47,7 @@ const renamed = (id) => (config.harnessTitles?.[id] ? { customTitle: config.harn
 
 const ZSTD_MAGIC = 0xfd2fb528
 
-function zstdFrameEnd(buf, start) {
+export function zstdFrameEnd(buf, start) {
   if (start + 4 > buf.length || buf.readUInt32LE(start) !== ZSTD_MAGIC) return -1
   let p = start + 4
   const descriptor = buf[p++]
@@ -219,7 +219,7 @@ function readDshCache(id) {
   }
 }
 
-function dshFolder(id) {
+export function dshFolder(id) {
   const root = path.join(harnessHome("dsh"), "sessions")
   try {
     for (const group of readdirSync(root)) {

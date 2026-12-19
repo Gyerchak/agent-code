@@ -84,7 +84,7 @@ async function scanFile(file, limit) {
   return state.total
 }
 
-function sessionFiles(cwd, sessionId) {
+export function sessionFiles(cwd, sessionId) {
   const dir = path.join(projectsDir(), escape(cwd))
   const main = path.join(dir, `${sessionId}.jsonl`)
   let subs = []

@@ -1,4 +1,4 @@
-import { shownContext } from "../context/meter-motion"
+import { workCounts } from "../context/tasklist"
 import { PlanRow } from "../component/control-row"
 import { TextAttributes } from "@opentui/core"
 import { accessEngineName } from "../context/access"
@@ -21,13 +21,11 @@ import { dialog, truncate } from "../ui/dialog"
 import { Spinner } from "../component/spinner"
 import { UsageBar } from "../component/prompt"
 import { displayQuota } from "../context/codexusage"
-import { apiAmount, apiLabel, apiValue } from "../context/apivalue"
+import { amountText, apiAmount, sessionUsage, tokenText } from "../context/apivalue"
 import { FileTreeSection } from "../component/filetree"
 import { openChild, TASK_KINDS, taskEntries } from "./session"
 import { Slot } from "../plugin/slots"
 import { pluginStatus } from "../plugin/runtime"
-
-export const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
 
 export function Section(props                                                                                      ) {
   const [open, setOpen] = createSignal(true)
@@ -99,46 +97,37 @@ function ThinkingTime() {
 }
 
 export function ContextSection() {
-  const api = createMemo(() => apiValue(store))
+  const view = createMemo(() => sessionUsage(store))
   return (
-    <Show when={store.context || api()?.tokens || (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0 || store.thinkingMs > 0 || store.subThinkingMs > 0 || store.thinkingSince !== undefined || store.subThinkingOpen?.length}>
-      <box>
-        <text fg={theme.text}>
-          <b>Context</b>
-        </text>
-        <Show when={shownContext(store)}>
-          {(context                                                        ) => (
+    <Show when={view()?.total.tokens || view()?.total.total || store.thinkingMs || store.subThinkingMs || store.thinkingSince !== undefined || store.subThinkingOpen?.length}>
+      <box onMouseUp={(event) => { if (event.button === 0) runCommand("session.spend") }}>
+        <text fg={theme.text}><b>Session total</b></text>
+        <Show when={view()}>
+          {(data) => (
             <>
-              <text fg={theme.textMuted}>
-                {context().estimated ? "~" : ""}{context().tokens.toLocaleString()}
-                {store.engine === "codex" && context().max ? " / " + (context().maxEstimated ? "~" : "") + context().max.toLocaleString() : ""} tokens
-              </text>
-              <Show when={context().tokens && context().percent}>
-                <text fg={theme.textMuted}>{context().estimated ? "~" : ""}{context().percent}% used</text>
+              <text fg={theme.textMuted}>{tokenText(data().total)} tokens</text>
+              <text fg={theme.textMuted}>{amountText(data().total)} API</text>
+              <Show when={data().others.length > 0}>
+                <For each={[data().current, ...data().others]}>
+                  {(item) => (
+                    <box>
+                      <text fg={item.provider === data().current.provider ? theme.secondary : theme.textMuted} wrapMode="none" truncate>
+                        {item.label}{item.provider === data().current.provider ? " · current" : ""}
+                      </text>
+                      <text fg={theme.textMuted}>{tokenText(item)} · {amountText(item)}</text>
+                    </box>
+                  )}
+                </For>
               </Show>
+              <Show when={data().total.subTokens > 0}>
+                <text fg={theme.textMuted}>Of which subagents</text>
+                <text fg={theme.textMuted}>{data().total.subTokens.toLocaleString()} · {data().total.sub ? apiAmount(data().total.sub) : data().total.partial ? "—" : "$0"}</text>
+              </Show>
+              <Show when={data().total.partial}><text fg={theme.warning}>* Partial · /spend</text></Show>
             </>
           )}
         </Show>
         <ThinkingTime />
-        <Show when={apiLabel(api())}>
-          <box onMouseUp={(event) => { if (event.button === 0) runCommand("harness.status") }}>
-            <text fg={theme.textMuted}>{apiLabel(api())}</text>
-            <Show when={api()?.sub > 0}>
-              <text fg={theme.textMuted}>{apiAmount(api().sub)} subagents</text>
-            </Show>
-          </box>
-        </Show>
-        <Show when={store.engine !== "codex" && (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) > 0}>
-          <text fg={theme.textMuted}>
-            {(store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0) < 0.01 ? "<$0.01" : money.format((store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0))} spent
-            <Show when={(store.historySubCost ?? 0) + (store.subCost ?? 0) + (store.liveSubCost ?? 0) > 0}>
-              <span style={{ fg: theme.textMuted }}>
-                {" "}
-                · subagents {(store.historySubCost ?? 0) + (store.subCost ?? 0) + (store.liveSubCost ?? 0) < 0.01 ? "<$0.01" : `≈${money.format((store.historySubCost ?? 0) + (store.subCost ?? 0) + (store.liveSubCost ?? 0))}`}
-              </span>
-            </Show>
-          </text>
-        </Show>
       </box>
     </Show>
   )
@@ -280,6 +269,7 @@ export function McpSection() {
 export function TasksSection(props) {
   const entries = createMemo(() => props.entries ?? taskEntries())
   const running = createMemo(() => entries().filter((entry) => entry.running).length)
+  const counts = createMemo(() => workCounts(entries()))
   // Keep the session overview short even after dozens of worker launches.
   const visible = createMemo(() => {
     if (props.full || entries().length <= 4) return entries()
@@ -292,9 +282,9 @@ export function TasksSection(props) {
   return (
     <Show when={entries().length}>
       <Section
-        title="Tasks"
+        title="Work"
         collapsible={entries().length > 2}
-        right={<text fg={running() ? theme.secondary : theme.textMuted}>{running() ? running() + " running" : entries().length}</text>}
+        right={<text fg={running() ? theme.secondary : theme.textMuted}>{counts().workers.running} {counts().workers.running === 1 ? "agent" : "agents"} · {counts().tasks.running} {counts().tasks.running === 1 ? "task" : "tasks"}</text>}
       >
         <For each={groups()}>
           {(group) => (
@@ -323,7 +313,7 @@ export function TasksSection(props) {
           )}
         </For>
         <Show when={visible().length < entries().length}>
-          <text fg={theme.primary} onMouseUp={() => runCommand("tasks.list")}>All {entries().length} tasks ›</text>
+          <text fg={theme.primary} onMouseUp={() => runCommand("tasks.list")}>View all work ›</text>
         </Show>
       </Section>
     </Show>

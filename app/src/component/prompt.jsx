@@ -1,5 +1,5 @@
 import { shownContext } from "../context/meter-motion"
-import { apiLabel, apiValue } from "../context/apivalue"
+import { amountText, sessionUsage } from "../context/apivalue"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { displayQuota } from "../context/codexusage"
 import { isWindows } from "../context/platform"
@@ -36,7 +36,7 @@ const placeholders = {
 
 
 
-const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" })
+
 
 /** The engine the focused tab runs on: Claude Code or another harness (opencode, DeepSeek Harness, Codex). */
 const engineName = () => (store.engine ? (harnessById(store.engine)?.name ?? store.engine) : "Claude Code")
@@ -212,11 +212,11 @@ export function Prompt(props                                         ) {
             duration: 3000,
           })
         }
-        session.send(expanded.text, { pastes: expanded.pastes, attachments })
+        session.send(expanded.text, { manual: true, pastes: expanded.pastes, attachments })
       })
       return
     }
-    session.send(expanded.text, { pastes: expanded.pastes, attachments })
+    session.send(expanded.text, { manual: true, pastes: expanded.pastes, attachments })
   }
 
   function clearPastes() {
@@ -694,12 +694,12 @@ export function Prompt(props                                         ) {
     onCleanup(() => clearInterval(timer))
   })
 
-  // Claude Code prices every token at Claude rates, which is meaningless for other providers.
-  // Live: what Claude Code has counted, plus the estimate for the turn that is running (subagents included).
+  // Footer follows the active provider. The sidebar keeps the linked total.
   const cost = createMemo(() => {
-    if (store.engine === "codex") return apiLabel(apiValue(store))
-    const total = (store.historyCost ?? 0) + store.cost + (store.liveCost ?? 0)
-    return total > 0 && !splitModel(store.model) ? (total < 0.01 ? "<$0.01" : money.format(total)) : undefined
+    const view = sessionUsage(store)
+    if (!view || !(view.total.tokens || view.total.total)) return
+    const amount = amountText(view.current)
+    return amount + (view.others.length ? " " + view.current.label : " API")
   })
 
   // Match the chat column until the footer reports its measured width.
@@ -1133,9 +1133,14 @@ export function Prompt(props                                         ) {
                   </text>
                 </Show>
                 <Show when={!props.home && (usage().length > 0 || cost())}>
-                  <text fg={theme.textMuted} wrapMode="none" flexShrink={0}>
-                    {[...usage(), cost()].filter(Boolean).join(" · ")}
-                  </text>
+                  <box flexDirection="row" flexShrink={0}>
+                    <Show when={usage().length}>
+                      <text fg={theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("context.limit")}>{usage().join(" · ")}</text>
+                    </Show>
+                    <Show when={cost()}>
+                      <text fg={theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("session.spend")}>{usage().length ? " · " : ""}{cost()}</text>
+                    </Show>
+                  </box>
                 </Show>
               </box>
             </Match>

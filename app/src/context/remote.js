@@ -1,4 +1,5 @@
 import { currentClaudeModels, modelOrder } from "./modelpicker"
+import { followupNotes } from "./followups"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes, X509Certificate } from "node:crypto"
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -16,8 +17,8 @@ import { findBinary, openCommand, spawnOptions } from "./platform"
 // tabs before session: tabs.js has to load first (it imports session.js, which reaches back to it).
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
 import { displayQuota, indexedChildren } from "./codexusage"
-import { apiValue } from "./apivalue"
-import { taskEntries } from "./tasklist"
+import { sessionUsage } from "./apivalue"
+import { taskEntries, workCounts } from "./tasklist"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
 import { modelVariants } from "./variants"
@@ -659,7 +660,7 @@ async function handleApi(request, response, url, who) {
           runCommand(command.id)
           return json(response, 200, { ok: true, command: command.id })
         }
-        session.send(text, { attachments })
+        session.send(text, { manual: true, attachments })
         return json(response, 200, { ok: true })
       }
       case "interrupt":
@@ -681,7 +682,7 @@ async function handleApi(request, response, url, who) {
     const body = await readBody(request)
     const session = await newSession()
     const attachments = await saveUploads(body.attachments)
-    if (String(body.text ?? "").trim()) session.send(String(body.text), { attachments })
+    if (String(body.text ?? "").trim()) session.send(String(body.text), { manual: true, attachments })
     return json(response, 200, { key: session.key })
   }
   if (request.method === "GET" && parts[1] === "file") {
@@ -750,10 +751,11 @@ function checkChanges() {
   }
   for (const session of list) {
     const messages = session.store.messages
-    const last = messages.at(-1)
+    // A held or steered message can sit below a still-streaming reply.
+    const last = messages.findLast((message) => message.type === "assistant")
     const lastPart = last?.type === "assistant" ? last.parts.at(-1) : undefined
     const grows = lastPart?.type === "text" || lastPart?.type === "reasoning" ? (lastPart.text?.length ?? 0) : (lastPart?.status ?? "")
-    const flags = messages.filter((m) => m.type === "user" && (m.queued || m.unsent)).length
+    const flags = messages.filter((m) => m.type === "user" && (m.queued || m.unsent)).map((m) => m.followup ?? (m.queued ? "q" : "u")).join(",")
     // The control rows (schedules, resume, stop, switches, access) change without any message.
     let controls = ""
     try {
@@ -1648,7 +1650,7 @@ const WEB_SETTINGS = [
 function webMessages(session, messages = session.store.messages) {
   return messages.slice(-300).filter((message) => !message.repeat).map((message) => {
     if (message.type === "user")
-      return { type: "user", id: message.id, time: message.time, text: message.text, queued: !!message.queued, unsent: !!message.unsent, attachments: (message.attachments ?? []).map((item) => ({ name: item.name, kind: item.kind })) }
+      return { type: "user", id: message.id, time: message.time, text: message.text, queued: !!message.queued, unsent: !!message.unsent, followup: followupNotes[message.followup], attachments: (message.attachments ?? []).map((item) => ({ name: item.name, kind: item.kind })) }
     if (message.type === "assistant")
       return {
         type: "assistant",
@@ -1718,14 +1720,15 @@ function webTiming(s) {
 
 function webActivity(s) {
   if (!s) return {}
-  const api = apiValue(s)
-  const tasks = taskEntries(s)
+  const spend = sessionUsage(s)
+  const entries = taskEntries(s)
+  const tasks = entries
     .filter((entry) => entry.running || entry.kind === "subagent" || entry.kind === "remote")
     .map(({ key, kind, title, detail, running, failed, model, part, indexed, end }) => ({
       key, kind, title, detail, running, failed, model, saved: !!indexed && !end && !running,
       worker: !!part && (kind === "subagent" || kind === "remote"),
     }))
-  return { tasks, api }
+  return { tasks, counts: workCounts(entries), spend: spend && { ...spend, models: undefined } }
 }
 
 function webTab(session, full) {

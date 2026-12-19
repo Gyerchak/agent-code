@@ -1,5 +1,13 @@
 # Changelog
 
+## v5.47.0 — 2026-12-19
+
+- Click the footer context count or open /context-limit to choose a model default or a session override. Codex uses the full supported window by default, Claude follows Small sessions, and other ACP harnesses offer optional warnings.
+- Open /spend for cumulative tokens and API value across linked sessions, with a breakdown by provider, model and subagent usage. The sidebar shows session totals. The footer keeps live context and current-provider value. Estimates use local records and mark missing data.
+- Split running and total counts for subagents and background tasks above the prompt in the terminal and browser.
+- Choose how Codex handles mid-turn messages in /queue. Hold keeps notes local until your next idle send. Steer can use tokens and never falls back to a new turn. Automatic next-turn delivery remains the default for new installs.
+- Keep the unsent draft and held messages when a harness replaces an unavailable thread.
+
 ## v5.46.0 — 2026-12-19
 
 - Show estimated Codex API value in the terminal and web app. Click the sidebar amount or open /harness for input, cache, output and worker totals. Estimates use standard API prices and include nested workers.

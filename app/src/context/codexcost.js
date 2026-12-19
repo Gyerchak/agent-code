@@ -97,7 +97,7 @@ function requests(thread) {
   return pending.get(file)
 }
 
-export async function codexSpend(id, cwd) {
+export async function codexSpend(id, cwd, { seen, record } = {}) {
   if (!id || !cwd) return
   let family
   try { family = threads(id, cwd) } catch { return }
@@ -106,10 +106,13 @@ export async function codexSpend(id, cwd) {
   // Reprice cached usage when the OpenAI catalogue arrives after startup.
   const cards = new Map()
   for (const thread of family) {
+    if (seen?.has(thread.id)) continue
+    seen?.add(thread.id)
     const rows = await requests(thread)
     const child = thread.id !== id
-    if (!rows) {
+    if (!rows?.length) {
       const n = Math.max(0, thread.tokens_used ?? 0)
+      if (n || !rows) record?.({ model: thread.model, tokens: n, child, partial: true })
       costs.tokens += n
       if (child) costs.subTokens += n
       costs.missing += n
@@ -119,6 +122,7 @@ export async function codexSpend(id, cwd) {
       if (!cards.has(model)) cards.set(model, codexPrice(model))
       const card = cards.get(model)
       const amount = dollars(card, input, cached, output)
+      record?.({ model, input, cached, output, amount, child, time, fallback: card?.fallback })
       if (card?.fallback) costs.fallback = true
       if (amount === undefined) costs.missing += input + output
       costs.total += amount ?? 0

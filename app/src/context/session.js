@@ -23,7 +23,8 @@ import { quotaWindows, AcpClient, acpToolProgress, acpToolInput, acpToolName, op
 import { attachmentMeta } from "./attachments"
 import { modPlugins, modsShows } from "./mods"
 import { billingLabel, catalog, codexContext, modelMeta, setCatalog, SUBAGENT_TIERS, tierModels } from "./catalog"
-import { COMPACT_AT, config, saveConfig } from "./config"
+import { config, saveConfig } from "./config"
+import { effectiveLimit, formatLimit, limitChoice } from "./contextlimit"
 import { VARIANT } from "./local"
 import { log } from "./log"
 import { stateDir } from "./paths"
@@ -41,8 +42,10 @@ import { spendBetween, spendReady, spendTick, startSpendLedger } from "./planspe
 import { indexedChildren, savedCodexTokens, startCodexLedger } from "./codexusage"
 import { codexChildKey, workerTranscript } from "./codexworkers"
 import { isSubagentTool } from "./tasklist"
+import { followupMode, steerText, supportsSteering } from "./followups"
 export { isSubagentTool } from "./tasklist"
-import { codexDollars, codexSpend } from "./codexcost"
+import { codexDollars } from "./codexcost"
+import { cumulativeSpend, providerKey } from "./cumulative"
 
 // Claude Code's model list as a Claude-login process reports it. A process pointed at another provider
 // renames every Claude alias to that provider's model (and drops some), so those tabs use this list.
@@ -2396,6 +2399,8 @@ function linkSessions(previous, next) {
   const all = { ...(config.sessionChains ?? {}) }
   all[next] = linkConversation(previous, next)
   config.sessionChains = all
+  const limits = config.sessionContextLimits?.[previous]
+  if (limits) config.sessionContextLimits = { ...config.sessionContextLimits, [next]: { ...limits, ...config.sessionContextLimits[next] } }
   // What was kept for the old session belongs to the conversation, so to the new session now (held messages would
   // otherwise go out again when the old one is opened).
   const rules = config.stopAfter?.tabs
@@ -2680,7 +2685,8 @@ export function createSession(seed             ) {
     if (!previous) return undefined
     if (!own.some((m) => m.type === "user" && !m.unsent)) {
       const mix = config.sessionAgentMix?.[previous]
-      if (sessionChain(previous).length || openMemories(previous).length ||
+      if (sessionChain(previous).length || openMemories(previous).length || config.sessionContextLimits?.[previous] ||
+        config.sessionDrafts?.[previous] || config.sessionUnsent?.[previous]?.length ||
         (config.memoryUse !== false && !memoryEnabled(previous)) || mix?.preferencesPaused || mix?.preferenceIntensity) handedFrom = previous
       return handedFrom
     }
@@ -2809,6 +2815,8 @@ export function createSession(seed             ) {
     batch(() => {
       setStore("dormant", false)
       setStore("booting", true)
+      setStore("pendingContextWindow", undefined)
+      contextWarned = false
       setStore("localTools", [])
       setStore("nativeEfforts", [])
       setStore("nativeEffort", undefined)
@@ -2985,6 +2993,7 @@ export function createSession(seed             ) {
         setStore("ready", true)
         setStore("booting", false)
       })
+      void readSessionSpend()
       void refreshMcp()
       void refreshUsage()
       void attachSurface(gen)
@@ -3116,7 +3125,7 @@ export function createSession(seed             ) {
     allSessions.delete(self)
     clearTimeout(mcpPoll)
     clearInterval(spendPoll)
-    clearInterval(codexSpendPoll)
+    clearInterval(sessionSpendPoll)
     clearTimeout(spendTimer)
     clearTimeout(pauseTimer)
     clearTimeout(wakeTimer)
@@ -3177,7 +3186,7 @@ export function createSession(seed             ) {
     setStore("engineVersion", undefined)
     let launch
     try {
-      launch = harnessLaunch(harness, apiKeyFor, model)
+      launch = harnessLaunch(harness, apiKeyFor, model, resume ?? previous ?? store.sessionID)
     } catch (error) {
       setStore("booting", false)
       setStore("fatal", error.message)
@@ -3301,6 +3310,8 @@ export function createSession(seed             ) {
       if (info?.version) setStore("engineVersion", String(info.version))
       let id = resume
       const caps = hello?.agentCapabilities ?? {}
+      oc.steering = harness.id === "codex" && supportsSteering(hello)
+      setStore("canSteer", oc.steering)
       const setup = { cwd: store.cwd, mcpServers }
       if (caps.sessionCapabilities?.systemPrompt && !harness.instructions) {
         const parts = harnessParts(resume ?? store.sessionID, tools, bridge)
@@ -3376,7 +3387,6 @@ export function createSession(seed             ) {
       if (resume && id === resume) {
         await prependChain(resume)
         restoreUnsent(resume)
-        restoreDraft(resume)
       }
       if (!id) {
         if (resume) {
@@ -3427,9 +3437,18 @@ export function createSession(seed             ) {
         setStore("booting", false)
         setStore("authRequired", undefined)
       })
+      // The adapter may have replaced an empty or unavailable native thread.
+      // linkSessions moved the draft and held messages to the replacement ID.
+      if (resume !== id) restoreUnsent(id)
+      restoreDraft(id)
       loadThinking()
       rememberSessionModel(id, store.model)
-      if (harness.id === "codex") void readCodexSpend()
+      void readSessionSpend()
+      if (harness.id === "codex") {
+        // The adapter can resolve @current or refresh a missing catalogue
+        // during startup, after the process received its initial window.
+        refreshContextLimit()
+      }
       rememberSessionEngine(id, harness.id)
       rememberSessionEffort(id, store.effort)
       markHarnessSession(harness.id, id)
@@ -3943,12 +3962,18 @@ export function createSession(seed             ) {
             setStore("context", reconcile(reading))
           }
           if (Number.isFinite(update.cost?.amount) && update.cost.amount >= 0) {
-            if (oc?.harness !== "codex") setStore("cost", update.cost.amount)
-            else if (!replaying && update.cost.currency?.toUpperCase() === "USD")
+            if (oc?.harness !== "codex") {
+              setStore("cost", update.cost.amount)
+              if (!replaying && update.cost.currency?.toUpperCase() === "USD")
+                setStore("nativeCharge", { id: store.sessionID, amount: update.cost.amount })
+            } else if (!replaying && update.cost.currency?.toUpperCase() === "USD")
               setStore("codexCharge", { id: store.sessionID, amount: update.cost.amount })
           }
         })
-        if (oc?.harness === "codex" && !replaying) void readCodexSpend()
+        if (!replaying) {
+          void readSessionSpend()
+          checkContextWarning()
+        }
         return
       case "available_commands_update":
         setStore(
@@ -4038,6 +4063,58 @@ export function createSession(seed             ) {
     return choice ? { outcome: { outcome: "selected", optionId: choice } } : { outcome: { outcome: "cancelled" } }
   }
 
+  function nativeCommand(text) {
+    return text.trim() === "/compact" || /^\/[\w-]+(?:\s|$)/.test(text) &&
+      store.commands.some((command) => command.name === text.split(/\s/)[0].slice(1))
+  }
+
+  function settleFollowup(id, state) {
+    const index = unsent.findIndex((item) => item.id === id && item.followup === "steering")
+    if (index < 0) return
+    const accepted = state === "steered"
+    const { text } = unsent[index]
+    if (accepted) unsent.splice(index, 1)
+    else unsent[index].followup = state
+    setStore("messages", (m) => m.id === id, { followup: state, unsent: !accepted })
+    saveUnsent()
+    if (accepted && ocPrompting) liveTokens(text.length, true)
+    if (state === "unknown") pushNotice("Codex did not confirm delivery. Check the conversation before resending.", "warning")
+  }
+
+  function deferFollowup(text, extra) {
+    if (oc?.harness !== "codex" || !extra.manual || nativeCommand(text)) return false
+    const mode = followupMode(config.codexQueue).value
+    if (mode === "queue" || !(ocPrompting || store.status === "running")) return false
+    // Never let an injection overtake older waiting messages or run during a
+    // native command. Keep files intact for the normal attachment converter.
+    const steer = mode === "steer" && oc.steering && ocPrompting && !oc.command && !store.compacting &&
+      !store.pause && !store.revert && !lastTurn()?.interrupted && !ocQueue.length && !unsent.length &&
+      !extra.images?.length && !extra.attachments?.length && !!text.trim() && !text.trimStart().startsWith("/")
+    const id = holdUnsent(text, extra, true, steer ? "steering" : "hold")
+    if (steer) {
+      const session = oc
+      void steerText(session, text).then((state) => {
+        if (oc === session && !disposed) settleFollowup(id, state)
+      })
+    }
+    return true
+  }
+
+  function takeFollowups(discard = false) {
+    if (!discard && unsent.some((item) => item.followup === "steering")) return
+    const items = unsent.filter((item) => item.followup === "hold" || (discard && item.followup === "unknown"))
+    if (!items.length) return
+    const ids = new Set(items.map((item) => item.id))
+    for (let i = unsent.length - 1; i >= 0; i--) if (ids.has(unsent[i].id)) unsent.splice(i, 1)
+    if (discard) setStore("messages", (list) => list.filter((m) => !ids.has(m.id)))
+    else {
+      for (const { id, text, extra } of items)
+        ocQueue.push({ id, text, merged: true, pastes: extra.pastes, images: extra.images ?? [], attachments: extra.attachments ?? [] })
+      setStore("messages", (m) => ids.has(m.id), { unsent: false, queued: true, followup: undefined })
+    }
+    saveUnsent()
+  }
+
   function sendOpencode(text        , extra           ) {
     if (text.trim() === "/compact") {
       if (oc.harness !== "codex" && !store.commands.some((cmd) => cmd.name === "compact"))
@@ -4049,6 +4126,7 @@ export function createSession(seed             ) {
     if (store.resumeAt !== undefined) cancelAutoResume(api)
     const id = randomUUID()
     const running = ocPrompting || store.status === "running"
+    if (!running && oc.harness === "codex" && extra.manual && !nativeCommand(text)) takeFollowups()
     const files = [...text.matchAll(/(?:^|\s)@([^\s]+)/g)].map((match) => match[1])
     batch(() => {
       setStore("messages", (list) => [
@@ -4162,6 +4240,7 @@ export function createSession(seed             ) {
 
   function holdWaitingAcp(session) {
     clearTimeout(wakeTimer)
+    for (const item of unsent) if (item.followup === "steering") settleFollowup(item.id, "unknown")
     // Keep only prompts known not to have been admitted. A request that was
     // in progress when the transport died may already have run tools.
     const wait = session?.busyWait
@@ -4211,9 +4290,9 @@ export function createSession(seed             ) {
     if (!session || ocPrompting || !ocQueue.length) return
     // Keep native commands separate from neighbouring messages and deferred
     // instructions. Codex recognizes /compact before its command list arrives.
-    const boundary = ocQueue.findIndex(({ text }) => text === "/compact" || /^\/[\w-]+(?:\s|$)/.test(text) &&
-      store.commands.some((command) => command.name === text.split(/\s/)[0].slice(1)))
+    const boundary = ocQueue.findIndex(({ text, merged }) => !merged && nativeCommand(text))
     const native = boundary === 0
+    session.command = native
     const compact = ocQueue[0].text === "/compact"
     const items = ocQueue.splice(0, native ? 1 : boundary < 0 ? ocQueue.length : boundary)
     session.manualCompact = compact
@@ -4354,17 +4433,28 @@ export function createSession(seed             ) {
     if (!id) return
     const all = { ...(config.sessionUnsent ?? {}) }
     if (unsent.length)
-      all[id] = unsent.map((item) => ({ id: item.id, text: item.text, pastes: item.extra?.pastes, attachments: (item.extra?.attachments ?? []).filter((file) => file.path).map(({ data, ...rest }) => rest) }))
+      all[id] = unsent.map((item) => ({
+        id: item.id, text: item.text, pastes: item.extra?.pastes,
+        followup: item.followup === "steering" ? "unknown" : item.followup,
+        attachments: (item.extra?.attachments ?? []).filter((file) => file.path).map(({ data, ...rest }) => rest),
+      }))
     else delete all[id]
     config.sessionUnsent = all
     saveConfig()
   }
   function restoreUnsent(id) {
     const saved = config.sessionUnsent?.[id]
-    if (!saved?.length || unsent.length) return
+    if (!saved?.length) return
+    // A native session/load can replace the visible transcript even when
+    // its unsent backlog is still in memory. Restore each local row once.
+    const listed = new Set(store.messages.map((m) => m.id))
     for (const item of saved) {
-      unsent.push({ id: item.id, text: item.text, extra: { pastes: item.pastes, attachments: item.attachments ?? [] } })
-      setStore("messages", (list) => [...list, { type: "user", id: item.id, text: item.text, files: [], unsent: true, pastes: item.pastes, time: Date.now() }])
+      if (!unsent.some((m) => m.id === item.id))
+        unsent.push({ id: item.id, text: item.text, followup: item.followup, extra: { pastes: item.pastes, attachments: item.attachments ?? [] } })
+      if (!listed.has(item.id)) setStore("messages", (list) => [...list, {
+        type: "user", id: item.id, text: item.text, files: [], unsent: true, followup: item.followup,
+        pastes: item.pastes, attachments: item.attachments?.map(attachmentMeta), time: Date.now(),
+      }])
     }
     // Sent as soon as the engine is up.
     if (current && store.ready) setTimeout(flushUnsent, 0)
@@ -4384,7 +4474,7 @@ export function createSession(seed             ) {
     }
   }
 
-  function holdUnsent(text, extra, harness = false) {
+  function holdUnsent(text, extra, harness = false, followup) {
     const id = randomUUID()
     batch(() => {
       setStore("messages", (list) => [
@@ -4395,6 +4485,7 @@ export function createSession(seed             ) {
           text,
           files: [...text.matchAll(/(?:^|\s)@([^\s]+)/g)].map((match) => match[1]),
           unsent: true,
+          followup,
           pastes: extra.pastes,
           time: Date.now(),
           attachments: extra.attachments?.length ? extra.attachments.map(attachmentMeta) : undefined,
@@ -4403,10 +4494,10 @@ export function createSession(seed             ) {
       setStore("view", "session")
       if (!store.title) setStore("title", text.split("\n")[0].slice(0, 80))
     })
-    unsent.push({ id, text, extra })
+    unsent.push({ id, text, extra, followup })
     saveUnsent()
     emit("sent", { id })
-    if (harness) return
+    if (harness) return id
     // Logged in again outside Agent Code (claude auth login in a terminal): the credentials changed, so go on.
     if (store.authRequired && credentialsChangedSince(loginNeededAt)) return void loggedIn()
     // Bring the process back (unless the login has to be renewed first).
@@ -4424,10 +4515,12 @@ export function createSession(seed             ) {
   function flushUnsent() {
     if (oc && store.pause) return
     if ((!current && !(oc && store.ready)) || store.fatal || store.authRequired || !unsent.length) return
-    const items = unsent.splice(0)
+    const items = unsent.filter((item) => !item.followup)
+    if (!items.length) return
+    for (let i = unsent.length - 1; i >= 0; i--) if (!unsent[i].followup) unsent.splice(i, 1)
     saveUnsent()
-    setStore("messages", (list) => list.filter((m) => !(m.type === "user" && m.unsent)))
-    for (const item of items) send(item.text, item.extra)
+    setStore("messages", (list) => list.filter((m) => !(m.type === "user" && m.unsent && !m.followup)))
+    for (const item of items) send(item.text, { ...item.extra, manual: false })
   }
 
   /** After /login: clear the hold, bring the process back and send what waited. */
@@ -4502,7 +4595,7 @@ export function createSession(seed             ) {
     }
     for (const release of pauseWaiters.splice(0)) release()
     emit("pause", { resumed: true })
-    if (oc && unsent.length) flushUnsent()
+    if (oc && unsent.some((item) => !item.followup)) flushUnsent()
     else if (was.interrupted && oc) send("Continue where you stopped.")
   }
 
@@ -4595,6 +4688,7 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   function send(text        , extra            = {}) {
+    if (deferFollowup(text, extra)) return
     const compact = text.trim() === "/compact"
     if (compact && (extra.images?.length || extra.attachments?.length || extra.pastes?.length))
       return pushNotice("Send files or pasted content separately from /compact.", "warning")
@@ -4804,6 +4898,7 @@ export function createSession(seed             ) {
         setStore("effort", undefined)
         rememberSessionEffort(store.sessionID, undefined)
       }
+      if (changed) refreshContextLimit()
       return
     }
     const crossing = !!splitModel(value) || !!splitModel(store.model)
@@ -5073,6 +5168,8 @@ export function createSession(seed             ) {
       setStore("sessionID", undefined)
       setStore("title", undefined)
       setStore("cost", 0)
+      setStore("nativeCharge", undefined)
+      setStore("codexCharge", undefined)
       setStore("lastResultCost", 0)
       resetSpend()
       setStore("context", undefined)
@@ -5547,7 +5644,7 @@ export function createSession(seed             ) {
   // -------------------------------------------------------------------------
 
   function lastTurn()                               {
-    const last = store.messages.findLast((m) => m.type === "assistant" || (m.type === "user" && !(store.engine && (m.queued || m.unsent))))
+    const last = store.messages.findLast((m) => m.type === "assistant" || (m.type === "user" && !(store.engine && (m.queued || m.unsent || m.followup === "steered"))))
     return last?.type === "assistant" ? last : undefined
   }
 
@@ -5683,7 +5780,7 @@ export function createSession(seed             ) {
 
   function finishTurn(info                     = {}) {
     setStore("codexStream", undefined)
-    if (store.engine === "codex") void readCodexSpend()
+    void readSessionSpend()
     const atEnd = generation
     setTimeout(() => {
       if (atEnd === generation && !disposed && (current || oc)) saveHistory()
@@ -5749,12 +5846,49 @@ export function createSession(seed             ) {
     if (allowCompaction) maybeCompact()
   }
 
-  /** "Small sessions": compact before the context grows into the expensive range. */
+  // ACP does not have a general runtime context-size command. For Codex
+  // request the window on its next safe thread resume. Other adapters get
+  // a local warning only, never a synthetic message sent to the model.
+  let contextWarned = false
+  function checkContextWarning() {
+    if (!store.engine || store.engine === "codex") return
+    const limit = effectiveLimit("warning", limitChoice(store.model, store.sessionID).value, store.context?.max)
+    if (!limit || !(store.context?.tokens >= limit)) {
+      contextWarned = false
+      return
+    }
+    if (!contextWarned) {
+      contextWarned = true
+      pushNotice(`Context reached ${formatLimit(limit)} tokens. The harness manages compaction.`, "warning")
+    }
+  }
+
+  function refreshContextLimit() {
+    contextWarned = false
+    if (store.engine !== "codex") return checkContextWarning()
+    if (!oc || !store.ready) return
+    const max = modelMeta(store.model).context
+    const requested = effectiveLimit("window", limitChoice(store.model, store.sessionID).value, max)
+    setStore("pendingContextWindow", max && requested !== oc.contextWindow ? requested : undefined)
+  }
+
+  function applyPendingWindow() {
+    if (!store.pendingContextWindow || !oc || disposed || !store.ready || store.engine !== "codex") return
+    if (api.updateBlocker() || indexedChildren(store).some((row) => row.running)) return
+    refreshContextLimit()
+    if (!store.pendingContextWindow) return
+    // Let a new or resumed thread take the setting. No prompt or /compact.
+    void start({ resume: store.sessionID }).catch((error) => log("context window", error))
+  }
+
+  /** Claude Code: compact after an ordinary turn at the requested threshold. */
   let compactRequested = false
   let compactFailed = false
   function maybeCompact() {
-    if (store.engine || oc || config.smallSessions === false) return
-    const limit = config.compactAt ?? COMPACT_AT
+    if (store.engine || oc) return
+    const selected = limitChoice(store.model, store.sessionID).value
+    const limit = effectiveLimit("compact", selected, store.context?.max)
+    if (!limit) return
     const tokens = store.context?.tokens ?? 0
     if (tokens < limit) {
       compactRequested = false
@@ -5763,7 +5897,7 @@ export function createSession(seed             ) {
     if (compactRequested || store.status !== "idle" || store.compacting || !current) return
     if (store.pause || store.resumeAt || store.authRequired || store.fatal || unsent.length || Object.keys(store.tasks).length) return
     compactRequested = true
-    pushNotice(`Context passed ${Math.round(limit / 1000)}K tokens · compacting (small sessions)`, "info")
+    pushNotice(`Context passed ${formatLimit(limit)} tokens · compacting (${selected ? "context limit" : "small sessions"})`, "info")
     send("/compact")
   }
 
@@ -6024,6 +6158,8 @@ export function createSession(seed             ) {
   function resetSpend() {
     spend.clear()
     counted.clear()
+    setStore("ledger", undefined)
+    setStore("pendingUsage", [])
     setStore("liveCost", 0)
     setStore("livePlanCost", 0)
     setStore("liveSubCost", 0)
@@ -6053,7 +6189,8 @@ export function createSession(seed             ) {
       : 0
     // Claude models count toward the plan; provider models (a provider tab, routed subagents) don't.
     const plan = !splitModel(sub ? String(model ?? before?.model ?? "").split("#")[0] : store.model)
-    spend.set(id, { usage: merged, model: model ?? before?.model, cost, sub, plan })
+    const source = sub ? String(model ?? before?.model ?? store.model).split("#")[0] : store.model
+    spend.set(id, { usage: merged, model: model ?? before?.model, provider: providerKey(undefined, source), cost, priced: !!price, sub, plan })
     showSpend()
   }
   function showSpend(force = false) {
@@ -6073,6 +6210,12 @@ export function createSession(seed             ) {
       if (item.plan) plan += item.cost
     }
     batch(() => {
+      // Copy only the live usage counters. The durable ledger deduplicates
+      // these by Claude message id as the matching transcript lines arrive.
+      setStore("pendingUsage", [...spend].map(([id, item]) => ({
+        id, provider: item.provider, model: item.model, sub: item.sub,
+        cost: item.cost, priced: item.priced, usage: { ...item.usage },
+      })))
       setStore("liveCost", all)
       setStore("liveSubCost", sub)
       setStore("livePlanCost", plan)
@@ -6089,6 +6232,7 @@ export function createSession(seed             ) {
     }
     spend.clear()
     batch(() => {
+      setStore("pendingUsage", [])
       setStore("subCost", (value) => value + sub)
       setStore("liveCost", 0)
       setStore("liveSubCost", 0)
@@ -6236,6 +6380,7 @@ export function createSession(seed             ) {
     } catch {}
   }
   const spendPoll = setInterval(() => {
+    applyPendingWindow()
     // Subagents (background ones too) are work: the plan meters keep the quick pace while they run, not only while
     // the main chat is mid-turn (their requests don't send the main chat's live rate-limit events).
     const tasks = Object.keys(store.tasks).length
@@ -6248,10 +6393,10 @@ export function createSession(seed             ) {
   // sends several usage updates together. Give late transcript writes time.
   let readingCost = false
   let nextCostRead = 0
-  async function readCodexSpend() {
+  async function readSessionSpend() {
     const id = store.sessionID
     const gen = generation
-    if (!id || disposed || !store.ready || store.engine !== "codex") return
+    if (!id || disposed || !store.ready) return
     if (readingCost) {
       nextCostRead = 0
       return
@@ -6259,24 +6404,25 @@ export function createSession(seed             ) {
     readingCost = true
     nextCostRead = Date.now() + 1000
     try {
-      const sample = await codexSpend(id, store.cwd)
-      if (sample && !disposed && gen === generation && store.sessionID === id && store.engine === "codex")
-        setStore("codexSpend", reconcile({ ...sample, id }))
+      const { engine, model } = store
+      const sample = await cumulativeSpend(id, store.cwd, engine, model, harnessSession, [...spend.keys()])
+      if (sample && !disposed && gen === generation && store.sessionID === id && store.engine === engine && store.model === model)
+        setStore("ledger", reconcile(sample, { key: null }))
     } catch (error) {
-      log("Codex API estimate", errorMessage(error))
+      log("Session usage", errorMessage(error))
     } finally {
       readingCost = false
     }
   }
-  const codexSpendPoll = setInterval(() => {
-    if (store.engine !== "codex" || !store.ready || readingCost || disposed) return
+  const sessionSpendPoll = setInterval(() => {
+    if (!store.ready || readingCost || disposed) return
     const busy = store.status === "running" || Object.keys(store.tasks).length || indexedChildren(store).some((row) => row.running)
     if (busy || Date.now() >= nextCostRead) {
-      void readCodexSpend()
+      void readSessionSpend()
       if (!busy) nextCostRead = Date.now() + 30_000
     }
   }, 1000)
-  codexSpendPoll.unref?.()
+  sessionSpendPoll.unref?.()
 
   function liveTokens(chars, input = false) {
     if (!chars) return
@@ -6730,6 +6876,7 @@ export function createSession(seed             ) {
   }
 
   const api = Object.assign(self, {
+    refreshContextLimit,
     refreshProfile({ memory = false, sharedFile = false } = {}) {
       if (memory) resetMemoryContext(api)
       if (sharedFile && (current || oc)) {
@@ -6748,6 +6895,7 @@ export function createSession(seed             ) {
       if (!store.sessionID && store.messages.some((m) => m.type === "user")) return "the session to be saved"
     },
     notice: pushNotice,
+    discardFollowups: () => takeFollowups(true),
     start,
     stop,
     ensureStarted,

@@ -55,6 +55,7 @@
           <div id="messages" class="messages"></div>
         </section>
         <footer class="composer-wrap" id="composer-wrap">
+          <div class="row-buttons hidden" id="work-counts" title="Running / total"><button id="worker-count" data-command="workers"></button> <button id="task-count" data-command="background-tasks"></button></div>
           <div id="permissions"></div>
           <div class="composer">
             <div id="files" class="files"></div>
@@ -93,8 +94,9 @@
           <div id="controls" class="controls"></div>
         </div>
         <div class="panel">
-          <div class="panel-title">Context</div>
+          <div class="panel-title">Session usage</div>
           <div id="context" class="facts"></div>
+          <div class="row-buttons"><button data-command="spend">Breakdown</button><button data-command="context-limit">Context limit</button><button data-command="queue">Follow-ups</button></div>
         </div>
         <div class="panel">
           <div class="panel-title">Usage</div>

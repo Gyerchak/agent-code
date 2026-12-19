@@ -1,4 +1,6 @@
+import { isWorker, workCounts } from "./context/tasklist"
 import { openWeekly } from "./component/weekly"
+import { followupMode, followupModes } from "./context/followups"
 import { freezeEntry, weeklyLabel } from "./context/weekly"
 import { copyText } from "./context/clipboard"
 import { forgetConversation, memoryEnabled } from "./context/conversations"
@@ -14,7 +16,7 @@ import { codexStats, deleteHarnessSession, renameHarnessSession } from "./contex
 import { knownSessionSpend, scanAllSpend } from "./context/spendhistory"
 import { otherWindows, sendTabs } from "./context/windows"
 import { billingLabel, catalog, CLAUDE_IDS, contextText, modelMeta, priceText, refreshCatalog, SUBAGENT_TIERS, tierModels } from "./context/catalog"
-import { apiAmount, apiLabel, apiValue } from "./context/apivalue"
+import { sessionUsage, spendDetails } from "./context/apivalue"
 import { useKeyboard, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { opencodeBinary } from "./context/acp"
 import { desktopState, onRemoteEvent, remoteDevices, remoteLoginQr, remotePairing, remoteSettings, remoteState, revokeAllDevices, revokeDevice, setRemoteSetting, setRemoteUsers, setSinglePassword, setupDesktop, startRemoteServer, stopDesktop, stopRemoteServer } from "./context/remote"
@@ -91,6 +93,8 @@ import {
   undo,
   app as folderApp,
 } from "./context/tabs"
+import { limitSummary, openContextLimit } from "./component/context-limit"
+import { formatLimit, limitChoice } from "./context/contextlimit"
 import { agentColor, setTheme, themeName, themeList, theme } from "./context/theme"
 import { log, logFile } from "./context/log"
 import { Logo } from "./component/logo"
@@ -1136,6 +1140,9 @@ function DialogConnect() {
 
 function DialogModels() {
   const renderer = useRenderer()
+  const contextLimit = (option) => {
+    if (!option.value.startsWith("install:")) openContextLimit(option.value.split(FAV_VARIANT)[0])
+  }
   // The live provider list: harnesses add their models in the background once they answer.
   const external = () => providers.list
   onMount(() => {
@@ -1144,17 +1151,20 @@ function DialogModels() {
   })
   const options = createMemo(() => {
     recentTick()
+    configRevision()
     const recent = config.recentModels ?? []
     const favs = favorites()
     // Description: context and the API price; footer: who pays and, on a plan, the estimated price there.
     const option = (model                                                                          , category        ) => {
       const price = priceFacts(model.value, model.resolvedModel, model.provider, [model.displayName])
       const { context, effectiveContext } = price.meta
+      const normal = limitChoice(model.value).normal
       const window = context && model.value.startsWith("codex/")
-        ? contextText(context) + " max" + (effectiveContext && effectiveContext < context ? " · ~" + effectiveContext.toLocaleString() + " usable" : "")
+        ? contextText(context) + " max" + (!normal && effectiveContext && effectiveContext < context ? " · ~" + effectiveContext.toLocaleString() + " usable" : "")
         : context ? contextText(context) + " ctx" : ""
       const rate = model.value.startsWith("codex/") && price.meta.price ? "API " + priceText(price.meta.price) : ""
-      const facts = [window, rate, ...(price.meta.kind === "anthropic" ? price.facts : [])].filter(Boolean).join(" · ")
+      const limit = typeof normal === "number" ? formatLimit(Math.min(normal, context || normal)) + " default" : ""
+      const facts = [limit, window, rate, ...(price.meta.kind === "anthropic" ? price.facts : [])].filter(Boolean).join(" · ")
       return {
         title: model.displayName,
         value: model.value,
@@ -1205,6 +1215,7 @@ function DialogModels() {
       title="Select model"
       options={options()}
       current={store.model}
+      onRightClick={contextLimit}
       onSelect={async (option) => {
         const source = active()
         if (option.value.startsWith("install:")) {
@@ -1240,6 +1251,7 @@ function DialogModels() {
         return favorites().includes(a) && favorites().includes(b) && a !== b ? moveFavorite(a, b) : false
       }}
       actions={[
+        { keybind: "ctrl+o", label: "context limit", run: contextLimit },
         {
           keybind: "model.dialog.favorite",
           label: "favorite",
@@ -1283,7 +1295,7 @@ function DialogSpeed() {
 }
 
 // Local inspection only. Selecting a detail copies it without sending a chat message.
-function DialogHarness() {
+function DialogHarness(props) {
   const renderer = useRenderer()
   const snapshot = createMemo(() => store.engine === "codex" ? codexStats(store.sessionID, store.cwd) : undefined)
   const options = createMemo(() => {
@@ -1295,6 +1307,12 @@ function DialogHarness() {
       if (value == null || value === "") return
       rows.push({ title, value: String(rows.length), description: String(value), category })
     }
+    const view = sessionUsage(store)
+    if (props.spend) {
+      spendDetails(view, add)
+      if (!rows.length) add("Usage", "No recorded requests in this conversation yet.")
+      return rows
+    }
     add("Engine", [accessEngineName(store), store.engineVersion].filter(Boolean).join(" · "))
     add("Session ID", store.sessionID)
     add("Working directory", store.cwd)
@@ -1304,19 +1322,8 @@ function DialogHarness() {
     const ctx = store.context
     add("Context", ctx?.tokens != null ? (ctx.estimated ? "~" : "") + ctx.tokens.toLocaleString() + " / " + (ctx.maxEstimated ? "~" : "") + (ctx.max?.toLocaleString() ?? "unknown") : undefined)
     if (store.engine === "codex") add("Maximum context", (ctx?.fullMax ?? modelMeta(store.model).context)?.toLocaleString())
-    const api = apiValue(store)
-    if (api && (api.amount || api.tokens)) {
-      const group = "API equivalent · includes subagents"
-      const mark = api.streaming ? "~" : ""
-      add(api.estimated ? "Standard API estimate" : "Reported USD", apiLabel(api), group)
-      add("All requests", mark + api.tokens.toLocaleString() + " tokens", group)
-      add("Uncached input", mark + (api.input - api.cached).toLocaleString(), group)
-      add("Cached input", api.cached.toLocaleString(), group)
-      add("Output incl. reasoning", mark + api.output.toLocaleString(), group)
-      if (api.subTokens) add("Subagent share", api.subTokens.toLocaleString() + " tokens" + (api.sub ? " · " + apiAmount(api.sub) : ""), group)
-      if (api.missing) add("Excluded from price", api.missing.toLocaleString() + " tokens without rates or usage details", group)
-      if (api.fallback) add("Price source", "Includes matching OpenCode model rates", group)
-    }
+    add("Context limit", limitSummary(store) + (store.pendingContextWindow ? " · waiting for idle" : ""))
+    spendDetails(view, add)
     if (stats) {
       add("Thread tokens", stats.tokens_used?.toLocaleString(), "Codex index")
       const tokens = stats.children.reduce((sum, child) => sum + (child.tokens_used ?? 0), 0)
@@ -1342,7 +1349,7 @@ function DialogHarness() {
     return rows
   })
   return (
-    <DialogSelect title="Harness · enter to copy" options={options()} onSelect={(row) => {
+    <DialogSelect title={props.spend ? "Session usage · API equivalent" : "Harness · enter to copy"} options={options()} onSelect={(row) => {
       if (copyText(renderer, row.description)) toast.show({ variant: "success", message: "Copied " + row.title })
     }} />
   )
@@ -1780,7 +1787,7 @@ function DialogMessage(props                       ) {
   const renderer = useRenderer()
   const message = () => store.messages.find((m)                   => m.type === "user" && m.id === props.messageID)
   // A queued message isn't in the conversation yet: it can only be viewed and copied.
-  const delivered = () => !message()?.queued
+  const delivered = () => !message()?.queued && !message()?.unsent
   return (
     <DialogSelect
       title="Message Actions"
@@ -1822,21 +1829,29 @@ function DialogMessage(props                       ) {
  * Tasks of this tab by type (subagents, shells, terminals, monitors…), running first, finished below. The "Show"
  * rows filter by type: Enter adds or removes a type, "only" (or right-click) shows that type alone.
  */
-function DialogTasks() {
+function DialogTasks(props) {
   const dimensions = useTerminalDimensions()
-  const tasks = createMemo(() => taskEntries())
-  const activeCount = createMemo(() => tasks().filter((entry) => entry.running).length)
+  const tasks = createMemo(() => props.section ? taskEntries().filter((entry) => isWorker(entry) === (props.section === "workers")) : taskEntries())
+  const title = createMemo(() => {
+    const counts = workCounts(tasks())
+    const label = (name, count) => name + " " + count.running + "/" + count.total
+    return [props.section !== "other" && label("Subagents", counts.workers),
+      props.section !== "workers" && label("Tasks", counts.tasks)].filter(Boolean).join(" · ") + " running"
+  })
+  const [localKinds, setLocalKinds] = createSignal()
   const present = createMemo(() => TASK_KINDS.filter((kind) => tasks().some((entry) => entry.kind === kind.id)))
   const [tick, setTick] = createSignal(0)
   const shown = () => {
     tick()
     configRevision()
+    if (props.section) return localKinds()
     // A shell-only filter saved in another tab must not make a tab with
     // only Codex workers appear empty, with no way to change the filter.
     const kinds = present().map((kind) => kind.id).filter((kind) => config.taskKinds?.includes(kind))
     return kinds.length ? kinds : undefined
   }
   const setShown = (kinds) => {
+    if (props.section) return setLocalKinds(kinds)
     config.taskKinds = kinds && kinds.length && kinds.length < TASK_KINDS.length ? kinds : undefined
     saveConfig()
     setTick((value) => value + 1)
@@ -1881,10 +1896,10 @@ function DialogTasks() {
   }
   return (
     <DialogSelect
-      title={activeCount() ? "Tasks · " + activeCount() + " running" : "Tasks"}
-      memoryKey="tasks"
+      title={title()}
+      memoryKey={"tasks." + (props.section || "all")}
       options={options()}
-      emptyText="No subagents, shells or other tasks in this session"
+      emptyText={props.section === "workers" ? "No subagents in this session" : "No tasks in this session"}
       side={{ label: "only", run: only }}
       onSelect={(option) => {
         if (option.value === "kind:all") return setShown(undefined)
@@ -2681,6 +2696,43 @@ function DialogSavedSettings() {
   )
 }
 
+function DialogCodexQueue() {
+  const tab = active()
+  const current = followupMode(config.codexQueue).value
+  const unavailable = () => tab.store.engine === "codex" && tab.store.ready && !tab.store.canSteer
+  const held = () => tab.store.messages.filter((m) => m.followup === "hold" || m.followup === "unknown").length
+  return (
+    <DialogSelect
+      title="Codex follow-ups during a turn"
+      current={current}
+      options={[
+        ...followupModes.map((mode) => ({
+          ...mode,
+          gutter: <text fg={mode.value === current ? theme.success : theme.textMuted}>{mode.value === current ? "[x]" : "[ ]"}</text>,
+          footer: mode.value === "steer" && unavailable() ? "unavailable · holds" : undefined,
+        })),
+        ...(held() ? [{ value: "discard", title: "Discard local notes…", footer: String(held()), description: "this session only" }] : []),
+      ]}
+      onSelect={(option) => {
+        if (option.value === "discard") return dialog.push(() => (
+          <DialogConfirm
+            title="Discard local notes"
+            message="Remove held messages and local copies of unconfirmed messages from this session? Messages already received by Codex stay in its history."
+            onConfirm={() => {
+              tab.discardFollowups()
+              dialog.pop()
+            }}
+          />
+        ))
+        config.codexQueue = option.value
+        saveConfig()
+        dialog.pop()
+        toast.show({ variant: "info", title: option.title, message: option.description, duration: 5000 })
+      }}
+    />
+  )
+}
+
 function DialogSettings() {
   const [tick, setTick] = createSignal(0)
   const flag = (key                     , fallback         ) => () => ((config[key]                       ) ?? fallback)
@@ -2705,6 +2757,7 @@ function DialogSettings() {
       : []),
     { key: "access", title: "Access (per harness)…", description: "permission prompts, installing, downloads, web, tests, questions — for each harness on its own", get: () => true, set: () => {} },
     { key: "chatByDefault", title: "New chats start in Chat mode", description: "a plain conversation, no tools unless asked (tab switches to Build or Plan)", get: flag("chatByDefault", true), set: write("chatByDefault") },
+    { key: "codexQueue", title: "Codex follow-ups…", description: "messages sent during a turn · /queue", get: () => true, set: () => {} },
     { key: "codexMcp", title: "Share MCP servers with Codex", description: "pass enabled server commands, environment and headers to Codex", get: flag("codexMcp", false), set: write("codexMcp"), restart: true },
     { key: "opencodeMcp", title: "Share MCP servers with opencode", description: "pass enabled server commands, environment and headers to opencode", get: flag("opencodeMcp", false), set: write("opencodeMcp"), restart: true },
     { key: "planning", title: "Planning checklist", description: "keep a plan with checkboxes", get: flag("planning", false), set: write("planning"), restart: true },
@@ -2735,6 +2788,7 @@ function DialogSettings() {
     },
     { key: "autoLimitReset", title: "  Use limit resets", description: "with auto resume: use a 5-hour reset Anthropic offers at the limit", get: flag("autoLimitReset", true), set: write("autoLimitReset") },
     { key: "autoModel", title: "Auto model", description: "Haiku picks model + effort for new sessions", get: flag("autoModel", false), set: write("autoModel") },
+    { key: "context.limit", title: "Context limit…", description: "set a model default or change this session", get: () => true, set: () => {} },
     {
       key: "smallSessions",
       title: "Small sessions",
@@ -2786,6 +2840,8 @@ function DialogSettings() {
     const setting = settings.find((item) => item.key === key)
     const back = () => setTick((value) => value + 1)
     if (setting?.tier) return dialog.push(() => <DialogPriority tier={setting.tier} onClose={back} />)
+    if (key === "context.limit" || key === "smallSessions") return openContextLimit(undefined, back)
+    if (key === "codexQueue") return dialog.push(() => <DialogCodexQueue />, back, "large")
     if (key === "orchestrator") return openOrchestrator(back)
     if (key === "fable.fallback") return dialog.push(() => <DialogFableFallback />)
     if (key === "fable.upgrade") return dialog.push(() => <DialogFableUpgrade />)
@@ -2801,6 +2857,8 @@ function DialogSettings() {
       gutter: <text fg={setting.get() ? theme.success : theme.textMuted}>{setting.get() ? "[x]" : "[ ]"}</text>,
       // Saving, restoring and resetting the settings are actions, not switches.
       ...(setting.key === "transcriptDetail" ? { footer: transcriptDetail(), gutter: <text fg={theme.textMuted}>{" ≡ "}</text> } : {}),
+      ...(setting.key === "codexQueue" ? { footer: followupMode(config.codexQueue).title, gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
+      ...(setting.key === "context.limit" ? { footer: limitSummary(store), gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
       ...(setting.key === "autoResumeMode" ? { footer: config.autoResumeMode === "one" ? "one at a time" : "all at once", gutter: <text fg={theme.textMuted}>{" ⇄ "}</text> } : {}),
       ...(setting.key === "access" ? { footer: accessEngineName(store), gutter: <text fg={theme.textMuted}>{" › "}</text> } : {}),
       ...(setting.key === "orchestrator" ? { footer: `${orchestrator().enabled ? "on" : "off"} · routing ${subagentRouting().enabled ? "on" : "off"}` } : {}),
@@ -2824,6 +2882,8 @@ function DialogSettings() {
         }
         if (option.value === "orchestrator") return openOrchestrator(() => setTick((n) => n + 1))
         if (option.value === "access") return openAccess(undefined, "push")
+        if (option.value === "context.limit") return configure(option.value)
+        if (option.value === "codexQueue") return configure(option.value)
         if (option.value === "schedules") return openSchedules()
         if (option.value === "transcriptDetail") {
           cycleTranscriptDetail()
@@ -3983,6 +4043,8 @@ export function App() {
     { id: "session.child.next", title: "Next subagent", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => cycleChild(1) },
     { id: "session.child.prev", title: "Previous subagent", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => cycleChild(-1) },
     { id: "session.parent", title: "Go to parent session", category: "Session", palette: false, enabled: () => !!store.child && !dialog.open, run: () => openChild(undefined) },
+    { id: "tasks.workers", title: "Subagents", slash: "workers", category: "Session", run: () => dialog.replace(() => <DialogTasks section="workers" />, undefined, "large") },
+    { id: "tasks.other", title: "Background tasks", slash: "background-tasks", category: "Session", run: () => dialog.replace(() => <DialogTasks section="other" />, undefined, "large") },
     { id: "tasks.list", title: "Tasks (subagents and background)", category: "Session", slash: "tasks", slashAliases: ["agents-running", "bashes"], run: () => dialog.replace(() => <DialogTasks />, undefined, "large") },
     {
       id: "config.reload",
@@ -4158,6 +4220,7 @@ export function App() {
     { id: "app.live", title: "Live update status", category: "System", slash: "live", run: () => toast.show({ variant: "info", message: liveStatus(), duration: 6000 }) },
     { id: "mods.list", title: "Mods", category: "System", slash: "mods", run: () => dialog.replace(() => <DialogMods />, undefined, "large") },
     { id: "settings.show", title: "Settings", category: "System", slash: "settings", slashAliases: ["config", "options"], run: () => dialog.replace(() => <DialogSettings />, undefined, "large") },
+    { id: "codex.queue", title: "Codex follow-ups", category: "Session", slash: "queue", run: () => dialog.replace(() => <DialogCodexQueue />, undefined, "large") },
     { id: "tab.next", title: "Next tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(1) },
     { id: "tab.prev", title: "Previous tab", category: "Tabs", enabled: () => tabs().length > 1, run: () => nextTab(-1) },
     {
@@ -4292,7 +4355,9 @@ export function App() {
       run: scroll((s) => s.scrollTo(s.scrollHeight)),
       enabled: () => route() === "session" && !refs.prompt?.plainText,
     },
+    { id: "session.spend", title: "Session tokens and API value by provider", category: "Session", slash: "spend", run: () => dialog.replace(() => <DialogHarness spend />, undefined, "large") },
     { id: "harness.status", title: "Harness and session details", category: "Agent", slash: "harness", slashAliases: ["codex"], run: () => dialog.replace(() => <DialogHarness />, undefined, "large") },
+    { id: "context.limit", title: "Context limit for session or model", category: "Agent", slash: "context-limit", run: () => openContextLimit() },
     { id: "model.list", title: "Switch model", category: "Agent", slash: "models", slashAliases: ["model"], run: () => dialog.replace(() => <DialogModels />, undefined, "large") },
     {
       id: "model.cycle_recent",

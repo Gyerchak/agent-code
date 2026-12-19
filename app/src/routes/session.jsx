@@ -1,4 +1,5 @@
-import { subagentTitle, taskEntries as collectTasks } from "../context/tasklist"
+import { workCounts, subagentTitle, taskEntries as collectTasks } from "../context/tasklist"
+import { followupNotes } from "../context/followups"
 export { TASK_KINDS, subagentTitle, titlecase } from "../context/tasklist"
 import { RGBA, TextAttributes } from "@opentui/core"
 import { spawn } from "node:child_process"
@@ -324,21 +325,19 @@ export function Session() {
 // The jump-to-latest line stays visible even when the sidebar is hidden or
 // the footer has room only for context and cost.
 function TaskSummary(props) {
-  const running = createMemo(() => props.entries.filter((entry) => entry.running))
-  const label = createMemo(() => {
-    const agents = running().filter((entry) => entry.kind === "subagent" || entry.kind === "remote").length
-    const other = running().length - agents
-    const count = (n, kind) => n + " " + kind + (n === 1 ? "" : "s")
-    if (!running().length) return count(props.entries.length, "task")
-    return [agents && count(agents, "subagent"), other && count(other, "task")].filter(Boolean).join(" · ") + " running"
-  })
+  const counts = createMemo(() => workCounts(props.entries))
+  const active = () => counts().workers.running + counts().tasks.running
   return (
     <Show when={props.entries.length > 0}>
-      <box flexGrow={1} flexShrink={1} minWidth={0} flexDirection="row" gap={1} onMouseUp={() => runCommand("tasks.list")}>
-        <Show when={running().length > 0}><Spinner color={theme.secondary} /></Show>
-        <text fg={running().length ? theme.secondary : theme.textMuted} wrapMode="none" truncate flexShrink={1}>
-          {label()} <span style={{ fg: theme.textMuted }}>· /tasks</span>
+      <box flexGrow={1} flexShrink={1} minWidth={0} flexDirection="row" gap={1}>
+        <Show when={active()}><Spinner color={theme.secondary} /></Show>
+        <text fg={counts().workers.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.workers")}>
+          Subagents {counts().workers.running}/{counts().workers.total}
         </text>
+        <text fg={counts().tasks.running ? theme.secondary : theme.textMuted} wrapMode="none" onMouseUp={() => runCommand("tasks.other")}>
+          Tasks {counts().tasks.running}/{counts().tasks.total}
+        </text>
+        <text fg={theme.textMuted} wrapMode="none" truncate flexShrink={1} onMouseUp={() => runCommand("tasks.list")}>· /tasks</text>
       </box>
     </Show>
   )
@@ -638,9 +637,12 @@ function UserMessageView(props                          ) {
               {messageTime(props.message.time)}
             </text>
           </Show>
-          <Show when={props.message.files.length || props.message.queued || props.message.unsent}>
+          <Show when={props.message.files.length || props.message.queued || props.message.unsent || props.message.followup}>
             <box flexDirection="row" paddingTop={1} gap={1} flexWrap="wrap">
-              <Show when={props.message.unsent}>
+              <Show when={props.message.followup}>
+                <text fg={props.message.followup === "unknown" ? theme.warning : theme.secondary}>{followupNotes[props.message.followup]}</text>
+              </Show>
+              <Show when={props.message.unsent && !props.message.followup}>
                 <text fg={theme.background}>
                   <span style={{ bg: theme.error, fg: theme.background, bold: true }}> {store.authRequired ? "NOT SENT · waiting for /login" : (props.message.unsentNote ?? "NOT SENT · reconnecting")} </span>
                 </text>

@@ -88,7 +88,7 @@ async function toggleTalk() {
     }
     if (vc().talkTarget === "tab") {
       toast.show({ variant: "info", message: `🎙 ${heard}`, duration: 4000 })
-      active().send(heard)
+      active().send(heard, { manual: true })
       return
     }
     const reply = await talk(heard, context())
