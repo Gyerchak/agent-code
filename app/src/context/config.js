@@ -161,7 +161,9 @@ export const savedSettingsDir = path.join(configDir, "saved-settings")
 
 /** The settings part of the config (what Save stores and Reset clears). */
 export function currentSettings() {
-  return Object.fromEntries(Object.entries(config).filter(([key]) => !STATE_KEYS.has(key)))
+  const settings = Object.fromEntries(Object.entries(config).filter(([key]) => !isState(key)))
+  if (settings.stopAfter?.tabs) settings.stopAfter = { ...settings.stopAfter, tabs: {} }
+  return settings
 }
 
 /** Store the current settings under a name; returns the file. */

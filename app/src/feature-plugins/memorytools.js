@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+import { dataDir } from "../context/paths"
 // Memory as tools, kept small in the context. What is always in the conversation is only an index: each memory's
 // name and one line about it (for Claude models Claude Code itself loads MEMORY.md, in an acode-box Agent Code adds
 // the box's own list). A memory's text enters a session only when Claude opens it with memory_open; the session
@@ -19,9 +21,19 @@ export const autoMemoryDir = (cwd) => path.join(os.homedir(), ".claude", "projec
 const modelSlug = (model) => model.replace(/[^a-zA-Z0-9.]+/g, "-").replace(/^-|-$/g, "")
 
 /** The store a session uses: an acode-box's own memory/ folder, else the project's auto-memory (or a model's own). */
+export function projectMemoryRoot(cwd) {
+  const project = createHash("sha256").update(path.resolve(cwd)).digest("hex").slice(0, 20)
+  return path.join(dataDir, "memory", project)
+}
+
 export function sessionStore(store) {
   if (boxDir) return { dir: path.join(boxDir, "memory"), box: true }
   const full = providerKind(store.model) === "anthropic" || (config.memoryFullAccess ?? []).includes(store.model)
+  if (!full && providerKind(store.model) === "harness") {
+    // Codex models share one project. Gateways can run unrelated providers, so keep their models separate.
+    const scope = store.model.startsWith("codex/") ? "codex" : modelSlug(store.model)
+    return { dir: path.join(projectMemoryRoot(store.cwd), scope), box: false }
+  }
   return { dir: full ? autoMemoryDir(store.cwd) : path.join(path.dirname(autoMemoryDir(store.cwd)), "memory-models", modelSlug(store.model)), box: false }
 }
 
@@ -56,12 +68,15 @@ export function readMemory(file) {
 
 /** The memories of a store, newest first. In an auto-memory store MEMORY.md is the index, not a memory. */
 export function listMemories({ dir, box }) {
-  if (!existsSync(dir)) return []
-  return readdirSync(dir)
-    .filter((file) => file.endsWith(".md") && (box || file !== "MEMORY.md"))
-    .map((file) => readMemory(path.join(dir, file)))
-    .filter(Boolean)
-    .sort((a, b) => b.time - a.time)
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((file) => file.isFile() && file.name.endsWith(".md") && (box || file.name !== "MEMORY.md"))
+      .map((file) => readMemory(path.join(dir, file.name)))
+      .filter(Boolean)
+      .sort((a, b) => b.time - a.time)
+  } catch {
+    return []
+  }
 }
 
 const key = (name) => String(name).toLowerCase().replace(/\.md$/, "")
@@ -124,13 +139,14 @@ const today = () => new Date().toISOString().slice(0, 10)
 const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "note"
 
 /** Write or extend a memory. Auto-memory stores keep Claude Code's format (front matter + a line in MEMORY.md). */
-function save(store, { name, type, description, content, mode }) {
+export function saveMemory(store, { name, type, description, content, mode }) {
   mkdirSync(store.dir, { recursive: true })
   const list = listMemories(store)
   const existing = find(list, name)
   if (store.box) {
     // The box's files are dated logs: a fact goes in as one dated line (append), unless asked to replace.
-    const file = existing?.file ?? path.join(store.dir, `${slug(name)}.md`)
+    const filename = key(name) === "memory" ? "MEMORY.md" : slug(name) + ".md"
+    const file = existing?.file ?? path.join(store.dir, filename)
     // The date is added here: one the model wrote itself ("- 2026-11-13 · …") is dropped, not doubled.
     const fact = content.trim().replace(/\n+/g, " ").replace(/^[-*]\s*/, "").replace(/^\d{4}-\d{2}-\d{2}\s*[·:-]\s*/, "")
     const line = `- ${today()} · ${fact}`
@@ -239,7 +255,7 @@ export function memoryTools(session, { tool, z }) {
         type: z.enum(["user", "feedback", "project", "reference"]).optional(),
         mode: z.enum(["new", "replace", "append"]).optional().describe("Default: replace an existing memory of that name (a box: append)"),
       },
-      async (input) => text(save(store(), input)),
+      async (input) => text(saveMemory(store(), input)),
     ),
   ]
 }
@@ -256,7 +272,9 @@ export function memoryPrompt(context = {}) {
     return `# Memory
 You have a persistent memory from earlier sessions${count ? ` (${count} memories)` : ""}: the user, how they like work done, projects, past lessons. None of it is loaded. When something from earlier could help, look with mcp__acode__memory_search or memory_list and open what fits with memory_open (close it with memory_close when done). Save lasting, non-obvious facts with memory_save: one topic per memory, update rather than duplicate.`
   }
-  const index = boxDir ? boxIndex() : ""
+  const acp = context.session?.store?.engine
+  const index = boxDir ? boxIndex() : acp ? listMemories(sessionStore(context.session.store)).map((m) =>
+    "- " + path.basename(m.file, ".md") + " — " + m.description).join("\n") : ""
   return `# Memory (Agent Code)
-Only the index of memories is in your context: names and one line each${boxDir ? " (listed below)" : " (MEMORY.md)"}. Do not read memory files in bulk. When the current task needs one, open it with mcp__acode__memory_open; find candidates with memory_list or memory_search. Close memories the session no longer needs with memory_close (only open ones are restored after a compaction). Save what is worth keeping for later sessions with memory_save instead of editing memory files by hand.${index ? `\n\nMemories in this box (memory/):\n${index}` : ""}`
+Only the index of memories is in your context: names and one line each${boxDir || acp ? " (listed below)" : " (MEMORY.md)"}. Do not read memory files in bulk. When the current task needs one, open it with mcp__acode__memory_open; find candidates with memory_list or memory_search. Close memories the session no longer needs with memory_close (only open ones are restored after a compaction). Save what is worth keeping for later sessions with memory_save instead of editing memory files by hand.${index ? `\n\nAvailable memories:\n${index}` : ""}`
 }

@@ -1,14 +1,15 @@
+import { providerOrder, selectableModels } from "./modelpicker"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { createStore } from "solid-js/store"
+import { createStore, reconcile } from "solid-js/store"
 import { config, saveConfig } from "./config"
 import { log } from "./log"
 import { localModel, VARIANT } from "./local"
 import { proxyURL, routerURL } from "./proxy"
 import { authFile, readAuthFile, writeAuthEntries } from "./auth"
 import { stateDir } from "./paths"
-import { discoverHarness, harnessById, harnessInfo, HARNESSES } from "./harnesses"
+import { codexModels, discoverHarness, harnessById, harnessInfo, HARNESSES } from "./harnesses"
 import { findBinary } from "./platform"
 import { applyPersonalSeed } from "./personal"
 
@@ -49,7 +50,7 @@ const BUILTIN                                                                   
 }
 
 /** models.dev ids for the opencode gateways, for per-model protocol and pricing. */
-const MODELS_DEV                         = { "opencode-zen": "opencode", "opencode-go": "opencode-go" }
+const MODELS_DEV                         = { openai: "openai", anthropic: "anthropic", "opencode-zen": "opencode", "opencode-go": "opencode-go" }
 
 export const [providers, setProviders] = createStore                          ({ list: [] })
 
@@ -261,14 +262,14 @@ async function getJSON(url        , apiKey         , timeout = 4000)            
     headers: { "user-agent": "agent-code/1.0", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
     signal: AbortSignal.timeout(timeout),
   })
-  if (!response.ok) throw new Error(`${response.status} ${url}`)
+  if (!response.ok) throw Object.assign(new Error(`${response.status} ${url}`), { status: response.status })
   return response.json()
 }
 
 /** models.dev catalogue (cached for a day): per-model protocol and pricing for the opencode gateways. */
 async function modelsDev()                               {
   const state = loadCache()
-  if (state.modelsDev?.apis && state.modelsDev.v === 2 && Date.now() - state.modelsDev.time < 86_400_000) return state.modelsDev.data
+  if (state.modelsDev?.apis && state.modelsDev.v === 3 && Date.now() - state.modelsDev.time < 86_400_000) return state.modelsDev.data
   try {
     const all = await getJSON("https://models.dev/api.json", undefined, 8000)
     const data                      = {}
@@ -276,14 +277,14 @@ async function modelsDev()                               {
       data[id] = Object.fromEntries(
         Object.entries     (all[id]?.models ?? {}).map(([model, info]) => [
           model,
-          { npm: info.provider?.npm, free: info.cost?.input === 0 && info.cost?.output === 0, deprecated: info.status === "deprecated" || undefined },
+          { npm: info.provider?.npm, free: info.cost?.input === 0 && info.cost?.output === 0, deprecated: ["deprecated", "retired", "removed"].includes(info.status) || undefined },
         ]),
       )
     }
     const apis                                                = {}
     for (const [id, info] of Object.entries     (all))
       if (typeof info?.api === "string" && /openai-compatible/.test(info.npm ?? "")) apis[id] = { api: info.api, name: info.name ?? id }
-    state.modelsDev = { v: 2, time: Date.now(), data, apis }
+    state.modelsDev = { v: 3, time: Date.now(), data, apis }
     resolved = undefined
     saveCache()
     return data
@@ -308,37 +309,49 @@ async function listModels(provider          )                           {
   const state = loadCache()
   const key = `${provider.id}@${provider.baseURL}`
   const catalogue = MODELS_DEV[provider.id] ? ((await modelsDev())[MODELS_DEV[provider.id]] ?? {}) : {}
-  let ids           = []
+  let ids = []
+  let status = "connected"
+  const failed = (error) => {
+    if (error.status === 401) status = "key rejected"
+    else if (error.status === 403) status = "access denied"
+    else if (status === "connected") status = "list unavailable"
+  }
   try {
     if (provider.kind === "ollama") {
       // Local Ollama lists what is installed; for Ollama Cloud the configured list is the user's pick.
-      if (!isLocal(provider.baseURL) && provider.configModels.length) ids = provider.configModels
+      if (!isLocal(provider.baseURL) && provider.configModels.length) {
+        ids = provider.configModels
+        status = "configured"
+      }
       else ids = ((await getJSON(`${provider.baseURL}/api/tags`, provider.apiKey, 2000)).models ?? []).map((model     ) => model.name).filter((name        ) => !VARIANT.test(name)).sort()
     } else {
       const list = (apiKey         ) => getJSON(`${provider.baseURL}/v1/models`, apiKey, 8000)
       // Zen lists its models to anyone: an expired or missing key still gets the list.
-      const answer = await list(provider.apiKey).catch((error) => (provider.id === "opencode-zen" ? list(undefined) : Promise.reject(error)))
+      const answer = await list(provider.apiKey).catch((error) => {
+        if (provider.id !== "opencode-zen") throw error
+        failed(error)
+        return list(undefined)
+      })
       ids = (answer.data ?? []).map((model     ) => model.id).sort()
-      // OpenAI lists embeddings, speech, images and moderation too: keep the chat models.
-      if (provider.id === "openai")
-        ids = ids.filter((id        ) => /^(gpt-|o\d|codex|chatgpt)/.test(id) && !/audio|realtime|tts|transcribe|image|search|embedding|moderation|instruct/.test(id))
     }
     if (ids.length) {
       state.models = { ...state.models, [key]: ids }
       saveCache()
     }
   } catch (error) {
+    failed(error)
     log("model list failed", provider.id, String(error))
     // Without a live list (a rejected key, offline): everything known about the provider, so no model goes missing.
-    const known = Object.entries(catalogue)
+    const known = Object.entries(provider.id === "openai" ? {} : catalogue)
       .filter(([, info]     ) => !info?.deprecated)
       .map(([id]) => id)
     ids = [...new Set([...(state.models?.[key] ?? []), ...(sharedModels(key) ?? []), ...provider.configModels, ...known])].sort()
   }
+  ids = selectableModels(ids, provider.id, state.modelsDev?.data ?? {})
   const models = ids.map((id) => ({ id, free: catalogue[id]?.free || /-free$/.test(id) || undefined }))
   // Zen's free tier only serves the opencode app itself ("FreeTierError"): these tabs run inside opencode (acp.ts).
-  if (provider.id === "opencode-zen") return models.map((model) => (model.free ? { ...model, appOnly: true } : model))
-  return models
+  if (provider.id === "opencode-zen") for (const model of models) if (model.free) model.appOnly = true
+  return { models, status }
 }
 
 /**
@@ -364,24 +377,42 @@ export async function refreshProviders() {
       baseURL: provider.baseURL,
       apiKey: provider.apiKey,
       sessionHeader: provider.sessionHeader,
-      models: await listModels(provider),
+      ...(await listModels(provider)),
     })),
   )
-  const usable = [...list, ...harnessList].filter((provider) => provider.models.length)
+  const usable = [...list, ...harnessList].filter((provider) => provider.models.length).sort(providerOrder)
+  setProviders("statuses", reconcile(Object.fromEntries(list.map(({ id, status }) => [id, status]))))
   setProviders("list", usable)
   // Harnesses answer slowly (they start up): ask them in the background and list their models once known.
   for (const harness of HARNESSES)
     void discoverHarness(harness, apiKeyFor).then((entry) => {
-      if (!entry?.models?.length) return
-      const current = providers.list.find((provider) => provider.id === harness.id)
-      if (current && current.models.length === entry.models.length) return
-      setProviders("list", (items) => [...items.filter((provider) => provider.id !== harness.id), harnessProvider(harness, entry)])
+      if (!entry || entry.error) return
+      refreshHarnessModels(harness.id)
     })
   return usable
 }
 
+export function refreshHarnessModels(id) {
+  const harness = harnessById(id)
+  const entry = harnessInfo(id)
+  if (!harness || !entry?.models?.length) return
+  const next = harnessProvider(harness, entry)
+  setProviders("list", (items) => [...items.filter((provider) => provider.id !== id), ...(next.models.length ? [next] : [])].sort(providerOrder))
+}
+
 function harnessProvider(harness, entry) {
-  return { id: harness.id, name: harness.name, baseURL: "", harness: true, models: (entry?.models ?? []).map((model) => ({ id: model.id, label: model.name })) }
+  const codex = harness.id === "codex" ? codexModels() : undefined
+  const list = (entry?.models ?? []).filter((m) => {
+    if (!codex?.size) return true
+    const metadata = codex.get(m.id)
+    if (metadata) return !metadata.hidden
+    // A newer Codex catalogue supersedes stale first-party discovery rows, never custom gateway ids.
+    return !(codex.fetchedAt > entry.time && /^gpt-\d/.test(m.id))
+  })
+  const visible = new Set(selectableModels(list.map((m) => m.id), harness.id, loadCache().modelsDev?.data ?? {}))
+  const models = list.filter((m) => visible.has(m.id) && !(m.id.startsWith("ollama/") && VARIANT.test(m.id)))
+    .map((model) => ({ id: model.id, label: model.name }))
+  return { id: harness.id, name: harness.name, baseURL: "", harness: true, models }
 }
 
 /** The installed harnesses with the models they listed last time. */

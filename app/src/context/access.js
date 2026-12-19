@@ -1,3 +1,4 @@
+import { providerOrder } from "./modelpicker"
 // Access settings, per harness (sidebar, above the harness line; Settings → Access…): what the agent may do —
 // permission prompts, installing software, downloading files, the web, tests, questions. Claude Code, opencode,
 // DeepSeek Harness and Codex each keep their own; one click copies one harness's settings to the others.
@@ -27,7 +28,7 @@ export function accessEngines() {
   const list = providers.list.filter((provider) => !provider.harness && !harnessIds.has(provider.id)).map((provider) => ({ id: provider.id, name: provider.name, provider: true }))
   // A provider with settings of its own but not listed right now (no key yet, models not read) still has its tab.
   for (const id of Object.keys(config.harnessAccess ?? {})) if (id !== "claude" && !harnessIds.has(id) && !list.some((item) => item.id === id)) list.push({ id, name: id, provider: true })
-  return [{ id: "claude", name: "Claude Code" }, ...list, ...HARNESSES.map((harness) => ({ id: harness.id, name: harness.name }))]
+  return [{ id: "claude", name: "Claude Code" }, ...list, ...HARNESSES.map((harness) => ({ id: harness.id, name: harness.name }))].sort(providerOrder)
 }
 
 /**

@@ -166,6 +166,8 @@ setExitHandler((code) => void shutdown(code ?? 0))
 process.on("SIGTERM", () => void shutdown(0))
 process.on("SIGHUP", () => void shutdown(0))
 process.on("uncaughtException", (error                       ) => {
+  // OpenTUI may write after the terminal disappears during renderer.destroy().
+  if (exiting && error?.syscall === "write" && (error.code === "EIO" || error.code === "EPIPE")) return
   log("uncaught", error)
   // A dead terminal: every further write fails the same way, so save the tabs and leave.
   if (error?.code === "EIO" || error?.code === "EPIPE") void shutdown(0)

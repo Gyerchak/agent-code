@@ -10,7 +10,7 @@ import path from "node:path"
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js"
 import { config, saveConfig } from "../context/config"
 import { onSessionEvent, registerAutoAllow, registerPromptPart, registerSettingsPart, registerToolPart } from "../context/session"
-import { indexInContext, listMemories, memoryPrompt, memoryTools, openCost, openMemories, openMemoriesChanged, reopenText, sessionStore } from "./memorytools"
+import { projectMemoryRoot, saveMemory, indexInContext, listMemories, memoryPrompt, memoryTools, openCost, openMemories, openMemoriesChanged, reopenText, sessionStore } from "./memorytools"
 import { appendContext, store, tabs } from "../context/tabs"
 import { providerKind, splitModel } from "../context/providers"
 import { syntax, theme } from "../context/theme"
@@ -42,41 +42,14 @@ export function modelMemoryDir(model        , cwd = store.cwd) {
 export const hasFullMemory = (model        ) => providerKind(model) === "anthropic" || (config.memoryFullAccess ?? []).includes(model)
 // The same store the sidebar and the memory tools use (in an acode-box: the box's own memory folder).
 export const storeOf = (model        ) => sessionStore({ model, cwd: store.cwd }).dir
-const storeName = (model        ) => (hasFullMemory(model) ? "shared" : splitModel(model)?.model ?? model)
+const storeName = (model) => boxDir ? "box" : hasFullMemory(model) ? "shared" : model.startsWith("codex/") ? "Codex" : splitModel(model)?.model ?? model
 
 const [version, setVersion] = createSignal(0)
 const bump = () => setVersion((value) => value + 1)
 
-function parse(file        )                     {
-  try {
-    const text = readFileSync(file, "utf8")
-    const match = text.match(/^---\n([\s\S]*?)\n---\n?/)
-    const meta                         = {}
-    for (const line of match?.[1].split("\n") ?? []) {
-      const found = line.match(/^\s*(\w+):\s*(.*)$/)
-      if (found) meta[found[1]] = found[2].replace(/^["']|["']$/g, "")
-    }
-    return {
-      file,
-      name: meta.name || path.basename(file, ".md"),
-      description: meta.description ?? "",
-      type: meta.type ?? "project",
-      body: (match ? text.slice(match[0].length) : text).trim(),
-      time: statSync(file).mtimeMs,
-    }
-  } catch {
-    return undefined
-  }
-}
-
-export function memories(dir = storeOf(store.model))           {
+export function memories(dir = storeOf(store.model)) {
   version()
-  if (!existsSync(dir)) return []
-  return readdirSync(dir)
-    .filter((file) => file.endsWith(".md") && file !== "MEMORY.md")
-    .map((file) => parse(path.join(dir, file)))
-    .filter(Boolean)
-    .sort((a, b) => b .time - a .time)
+  return listMemories({ dir, box: !!boxDir })
 }
 
 /**
@@ -95,9 +68,13 @@ export function memoryTokens(dir = storeOf(store.model)) {
 /** Every store of this project: the shared one and one per model that has written anything. */
 export function allStores()                                                  {
   version()
+  if (boxDir) return [{ name: "box", dir: storeOf(store.model) }]
+  const local = projectMemoryRoot(store.cwd)
+  const harnesses = existsSync(local) ? readdirSync(local, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory()).map(({ name }) => ({ name: "acode · " + name, dir: path.join(local, name) })) : []
   const root = path.join(path.dirname(memoryDir()), "memory-models")
   const models = existsSync(root) ? readdirSync(root).filter((name) => existsSync(path.join(root, name))) : []
-  return [{ name: "shared (Claude)", dir: memoryDir() }, ...models.map((name) => ({ name, dir: path.join(root, name), model: name }))]
+  return [...harnesses, { name: "shared (Claude)", dir: memoryDir() }, ...models.map((name) => ({ name, dir: path.join(root, name), model: name }))]
 }
 
 /** Put every store's memories into the focused tab's context once (a deliberate, one-off read). */
@@ -132,6 +109,10 @@ const slugify = (text        ) =>
 
 /** Write a memory the same way Claude Code does: one file with front matter, plus a line in MEMORY.md. */
 function remember(text        , type                         = "user", name = slugify(text.split(/[.\n]/)[0]), dir = storeOf(store.model)) {
+  if (boxDir) {
+    saveMemory({ dir, box: true }, { name: "MEMORY", content: text })
+    return bump()
+  }
   mkdirSync(dir, { recursive: true })
   let file = path.join(dir, `${name}.md`)
   for (let n = 2; existsSync(file); n++) file = path.join(dir, `${name}-${n}.md`)
@@ -147,7 +128,7 @@ function remember(text        , type                         = "user", name = sl
 function forget(memory        ) {
   rmSync(memory.file, { force: true })
   const index = path.join(path.dirname(memory.file), "MEMORY.md")
-  if (existsSync(index)) {
+  if (!boxDir && existsSync(index)) {
     const base = path.basename(memory.file)
     writeFileSync(index, readFileSync(index, "utf8").split("\n").filter((line) => !line.includes(`(${base})`)).join("\n"))
   }
@@ -187,7 +168,7 @@ export function DialogMemory() {
     const check = (on         ) => <text fg={on ? theme.success : theme.textMuted}>{on ? "[x]" : "[ ]"}</text>
     return [
       { title: "Remember something…", value: "add", description: `save a note in the ${storeName(store.model)} store`, category: "Memory" },
-      ...(providerKind(store.model) !== "anthropic"
+      ...(!boxDir && providerKind(store.model) !== "anthropic"
         ? [{
             title: "Full memory for this model",
             value: "full",
@@ -198,16 +179,16 @@ export function DialogMemory() {
         : []),
       { title: "Read all memory now", value: "readall", description: "add every store (all models) to this tab's context once", category: "Memory" },
       { title: "Show all stores", value: "stores", description: "browse the shared store and each model's own", category: "Memory" },
-      { title: "Use memory", value: "use", description: "Claude reads and writes its memory", category: "Memory", gutter: check(useOn()) },
+      { title: "Use memory", value: "use", description: "use the current store for memory tools", category: "Memory", gutter: check(useOn()) },
       { title: "Learn from failures", value: "learn", description: "save a lesson whenever something fails", category: "Memory", gutter: check(learnOn()) },
       {
         title: "Index in context",
         value: "index",
-        description: "off: only a short note that memory exists; Claude looks it up when it could help",
+        description: "off: only a short note that memory exists; the agent looks it up when it could help",
         category: "Memory",
         gutter: check((version(), indexInContext())),
       },
-      ...(existsSync(OPENCODEBOX) && !list.some((memory) => memory.name === "opencodebox-memories")
+      ...(!boxDir && existsSync(OPENCODEBOX) && !list.some((memory) => memory.name === "opencodebox-memories")
         ? [{ title: "Link my OpenCodeBox memories", value: "link", description: "learned lessons + subscriptions, read when relevant", category: "Memory" }]
         : []),
       ...TYPES.flatMap((type) =>
@@ -240,7 +221,7 @@ export function DialogMemory() {
     dialog.push(() => (
       <DialogConfirm
         title="Forget memory"
-        message={`Delete "${memory.name}"? Claude won't see it again.`}
+        message={`Delete "${memory.name}"? This removes the file from the current store.`}
         onConfirm={() => {
           forget(memory)
           dialog.pop()
@@ -445,8 +426,8 @@ export const memoryPlugin         = (api) => {
     }),
   )
   api.lifecycle.onDispose(
-    registerPromptPart("acode-memory", () =>
-      config.memoryUse !== false && config.memoryLearn !== false && !boxDir ? (indexInContext() ? LEARN_PROMPT : LEARN_PROMPT_TOOLS) : undefined,
+    registerPromptPart("acode-memory", (context) =>
+      config.memoryUse !== false && config.memoryLearn !== false && !boxDir ? (indexInContext() && !context.session?.store.engine ? LEARN_PROMPT : LEARN_PROMPT_TOOLS) : undefined,
     ),
   )
   // Memory as tools: a short note in the prompt (or the index, if wanted), a memory's text only when opened.

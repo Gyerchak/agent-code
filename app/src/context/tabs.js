@@ -153,8 +153,17 @@ export async function forkSession(messageID         ) {
   const source = active()
   const id = source.store.sessionID
   if (!id) return undefined
-  // Harnesses other than opencode have no fork in their protocol.
-  if (source.store.engine && source.store.engine !== "opencode") return undefined
+  if (source.store.engine && source.store.engine !== "opencode") {
+    // A message-specific fork needs a cursor. Never silently fork the whole thread in that case.
+    if (messageID || !source.store.canFork) return undefined
+    const forked = await source.forkAcp()
+    if (!forked) return undefined
+    const session = addTab(makeSession(source))
+    session.setStore("mode", source.store.mode)
+    await session.load(forked, source.store.title ? source.store.title + " (fork)" : undefined)
+    persistTabs()
+    return session.store.ready && session.store.sessionID === forked ? session : undefined
+  }
   if (source.store.engine === "opencode") {
     const forked = await opencodeApi(source.store.cwd, "POST", `/api/session/${id}/fork`, messageID?.startsWith("msg_") ? { before: messageID } : {})
     if (!forked?.id) return undefined
@@ -534,16 +543,18 @@ export const relative                      = (file) => active().relative(file)
 
 /** Model choice is per tab, and the last choice becomes the default for new tabs. */
 export async function setModel(value        ) {
+  if ((await active().setModel(value)) === false) return false
   config.model = value
   config.recentModels = [value, ...(config.recentModels ?? []).filter((item) => item !== value)].slice(0, 10)
   saveConfig()
-  await active().setModel(value)
+  return true
 }
 
 /** The reasoning level is remembered per model (and comes back when that model is picked again). */
 export async function setEffort(value                         ) {
+  const tab = active()
+  if ((await tab.setEffort(value)) === false) return false
   config.effort = value
-  storeEffort(active().store.model, value)
-  await active().setEffort(value)
+  storeEffort(tab.store.model, value)
 }
 

@@ -1,3 +1,4 @@
+import { codexModels } from "./harnesses"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createStore } from "solid-js/store"
@@ -173,7 +174,7 @@ export function modelMeta(value                    , resolvedId         )       
     return { kind, billing: /free/.test(name) || listed?.free ? "free" : "api", price: /pro/.test(name) ? undefined : dev?.cost, context: dev?.context }
   }
   // Another harness: it bills through its own login or keys.
-  if (kind === "harness") return { kind, billing: "harness" }
+  if (kind === "harness") return { kind, billing: "harness", context: split.provider.id === "codex" ? codexModels()?.get(model)?.context : undefined }
   return { kind, billing: listed?.free ? "free" : "api" }
 }
 

@@ -1,10 +1,12 @@
+import { currentClaudeModels, modelOrder, providerOrder } from "./context/modelpicker"
 import { findBinary, isWindows, openCommand, spawnOptions } from "./context/platform"
 import { dataDir } from "./context/paths"
 import { ACCESS, accessEngine, accessEngineName, accessEngines, accessFor, setAccess, syncAccess } from "./context/access"
 import { TextAttributes } from "@opentui/core"
 import { authFile, harnessStatus, importFromOpencode, providerKind, providerName, providers, refreshProviders, saveKey, splitModel } from "./context/providers"
 import { harnessById } from "./context/harnesses"
-import { deleteHarnessSession, renameHarnessSession } from "./context/harnesssessions"
+import { sessionStore, listMemories, openMemories } from "./feature-plugins/memorytools"
+import { codexStats, deleteHarnessSession, renameHarnessSession } from "./context/harnesssessions"
 import { knownSessionSpend, scanAllSpend } from "./context/spendhistory"
 import { otherWindows, sendTabs } from "./context/windows"
 import { billingLabel, catalog, CLAUDE_IDS, contextText, modelMeta, priceText, refreshCatalog, SUBAGENT_TIERS, tierModels } from "./context/catalog"
@@ -317,9 +319,14 @@ function DialogFavoriteVariants(props) {
   )
 }
 
-function cycleFavorite(direction        ) {
-  // Provider favourites aren't in Claude Code's list: keep those whose provider is still configured.
-  const list = favorites().filter((value) => !!splitModel(value) || !store.models.length || store.models.some((model) => model.value === value))
+function availableModel(value) {
+  const split = splitModel(value)
+  if (!split) return claudeModels().some((m) => m.value === value)
+  return providers.list.some((p) => p.id === split.provider.id && p.models.some((m) => m.id === split.model))
+}
+
+function cycleFavorite(direction) {
+  const list = favorites().filter(availableModel)
   if (!list.length) {
     toast.show({ variant: "info", message: "Add a favorite model to use this shortcut", duration: 3000 })
     return
@@ -331,49 +338,15 @@ function cycleFavorite(direction        ) {
 
 /** The only Claude models offered, in this order; the names are used until a Claude tab has reported its list. */
 // Claude models as Claude Code lists them (its newest ones included, e.g. Fable), in this order, others after.
-const CLAUDE_ORDER = ["opus", "fable", "sonnet", "haiku"]
 const CLAUDE_FALLBACK = [
   { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5" },
   { value: "claude-fable-5-1[1m]", displayName: "Fable", resolvedModel: "claude-fable-5-1" },
   { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-5-5" },
   { value: "haiku", displayName: "Haiku", resolvedModel: "claude-haiku-5-5" },
 ]
-const family = (model) => (model.resolvedModel ?? model.value).match(/opus|fable|sonnet|haiku/i)?.[0]?.toLowerCase()
-
-/** "5.2" from claude-fable-5-2, "5" from claude-opus-5, "4.5" from claude-haiku-4-5-20251001. */
-const versionOf = (model) => (model.resolvedModel ?? model.value).match(/-(\d+)(?:-(\d{1,2}))?(?=$|\[|-\d{8})/)
-const versionNumber = (model) => {
-  const match = versionOf(model)
-  return match ? Number(match[1]) + Number(match[2] ?? 0) / 100 : 0
-}
-
-/**
- * Every Claude model Claude Code offers ("default" left out), named with its version ("Fable 5.1"). Current ones —
- * Claude Code's aliases (opus, sonnet, haiku, fable) and each family's newest — come first; earlier versions are
- * marked `older`. New models appear here as soon as Claude Code offers them.
- */
 function claudeModels() {
   const listed = (store.models.length ? store.models : claudeModelList()).filter((model) => model.value !== "default")
-  const list = listed.length ? listed : CLAUDE_FALLBACK
-  const newest = {}
-  for (const model of list) {
-    const key = family(model) ?? model.value
-    newest[key] = Math.max(newest[key] ?? 0, versionNumber(model))
-  }
-  const rank = (model) => {
-    const index = CLAUDE_ORDER.indexOf(family(model) ?? "")
-    return (index < 0 ? CLAUDE_ORDER.length : index) * 1000 - versionNumber(model)
-  }
-  return [...list]
-    .sort((a, b) => rank(a) - rank(b))
-    .map((model) => {
-      const version = versionOf(model)
-      const name = model.displayName.replace(/\s*\(.*\)$/, "")
-      const label = version && !/\d/.test(name) ? `${name} ${version[1]}${version[2] ? `.${version[2]}` : ""}` : name
-      const alias = CLAUDE_ORDER.includes(model.value)
-      const older = !alias && versionNumber(model) < (newest[family(model) ?? model.value] ?? 0)
-      return { ...model, displayName: label, older }
-    })
+  return currentClaudeModels(listed.length ? listed : CLAUDE_FALLBACK)
 }
 
 const FAMILY_TITLE = { opus: "Opus", sonnet: "Sonnet", haiku: "Haiku" }
@@ -1101,11 +1074,11 @@ function DialogConnect() {
     <DialogSelect
       title="Connect provider"
       options={[
-        ...[...CONNECTABLE, ...own].map((item) => ({
+        ...[...CONNECTABLE, ...own].sort(providerOrder).map((item) => ({
           title: item.name,
           value: item.id,
           description: item.hint,
-          footer: providers.list.some((provider) => provider.id === item.id) ? "connected" : undefined,
+          footer: providers.statuses?.[item.id],
           category: "Providers",
         })),
         { title: "Edit keys file", value: ":keys", description: authFile.replace(os.homedir(), "~"), category: "Keys" },
@@ -1136,9 +1109,10 @@ function DialogConnect() {
               }
               config.providers = { ...(config.providers ?? {}), [option.value]: entry }
               saveConfig()
-              void refreshProviders().then((list) => {
-                const ok = list.some((provider) => provider.id === option.value)
-                toast.show({ variant: ok ? "success" : "warning", message: ok ? `${option.title} connected` : `${option.title} not reachable` })
+              void refreshProviders().then(() => {
+                const status = providers.statuses?.[option.value] ?? "disconnected"
+                const ok = status === "connected" || status === "configured"
+                toast.show({ variant: ok ? "success" : "warning", message: `${option.title} · ${status}` })
               })
               dialog.replace(() => <DialogModels />, undefined, "large")
             }}
@@ -1175,19 +1149,18 @@ function DialogModels() {
     }
     // Provider models look like Anthropic ones to the picker: "<provider>/<model>".
     const models = [
-      ...claudeModels().filter((model) => !model.older).map((model) => ({ ...model, provider: "Anthropic" })),
+      ...claudeModels().map((model) => ({ ...model, provider: "Anthropic" })),
       ...external().flatMap((provider) =>
         provider.models.map((model) => ({
           value: `${provider.id}/${model.id}`,
           displayName: model.label ?? model.id,
           description: "",
-          provider: provider.name,
+          provider: provider.id === "opencode" && model.id.startsWith("ollama/") ? "Ollama (via opencode)" : provider.name,
           appOnly: model.appOnly,
         })),
       ),
     ]
-    // Earlier Claude versions last, in their own group.
-    models.push(...claudeModels().filter((model) => model.older).map((model) => ({ ...model, provider: "Anthropic · older" })))
+    models.sort(modelOrder)
     const byValue = (value        ) => models.find((model) => model.value === value)
     // A favourite with chosen variants gets one row for each of them.
     const favorite = favs
@@ -1216,7 +1189,8 @@ function DialogModels() {
       title="Select model"
       options={options()}
       current={store.model}
-      onSelect={(option) => {
+      onSelect={async (option) => {
+        const source = active()
         if (option.value.startsWith("install:")) {
           const harness = harnessStatus().find((item) => `install:${item.id}` === option.value)
           if (harness && copyText(renderer, harness.install.split("   ")[0]))
@@ -1229,11 +1203,12 @@ function DialogModels() {
         }
         if (option.value.includes(FAV_VARIANT)) {
           const [model, level] = option.value.split(FAV_VARIANT)
-          void Promise.resolve(setModel(model)).then(() => setEffort(level))
+          if (!(await setModel(model)) || active() !== source) return
+          void setEffort(level)
           dialog.clear()
           return
         }
-        void setModel(option.value)
+        if (!(await setModel(option.value)) || active() !== source) return
         // Like opencode: a model with variants continues to the variant picker.
         // A model with variants asks for one the first time; afterwards its stored level comes back.
         if (variantsOf(option.value).length && config.modelEffort?.[option.value] === undefined) {
@@ -1273,6 +1248,68 @@ function DialogModels() {
         },
       ]}
     />
+  )
+}
+
+function DialogSpeed() {
+  const option = () => store.speedOption
+  return (
+    <DialogSelect
+      title="Response speed · faster tiers may cost more"
+      current={option()?.currentValue}
+      options={(option()?.options ?? []).map((item) => ({ title: item.name ?? item.value, value: item.value, description: item.description }))}
+      onSelect={async (item) => {
+        if (await active().setSpeed(item.value)) dialog.clear()
+        else toast.show({ variant: "warning", message: "Speed unchanged" })
+      }}
+    />
+  )
+}
+
+// Local inspection only. Selecting a detail copies it without sending a chat message.
+function DialogHarness() {
+  const renderer = useRenderer()
+  const snapshot = createMemo(() => store.engine === "codex" ? codexStats(store.sessionID, store.cwd) : undefined)
+  const options = createMemo(() => {
+    const stats = snapshot()
+    const memory = sessionStore(store)
+    const tools = store.localTools ?? []
+    const rows = []
+    const add = (title, value, category = "Session") => {
+      if (value == null || value === "") return
+      rows.push({ title, value: String(rows.length), description: String(value), category })
+    }
+    add("Engine", [accessEngineName(store), store.engineVersion].filter(Boolean).join(" · "))
+    add("Session ID", store.sessionID)
+    add("Working directory", store.cwd)
+    add("Model", store.model)
+    add("Reasoning", store.effort ?? "default")
+    add("Speed", store.speedOption?.options.find((o) => o.value === store.speedOption.currentValue)?.name)
+    add("Context", store.context?.tokens != null ? store.context.tokens.toLocaleString() + " / " + (store.context.max?.toLocaleString() ?? "unknown") : undefined)
+    if (stats) {
+      add("Thread tokens", stats.tokens_used?.toLocaleString(), "Codex index")
+      const tokens = stats.children.reduce((sum, child) => sum + (child.tokens_used ?? 0), 0)
+      add("Direct child threads", stats.children.length + " · " + tokens.toLocaleString() + " tokens", "Codex index")
+      for (const child of stats.children) {
+        const name = child.agent_nickname || child.agent_role || child.id
+        add(name, [child.model, (child.tokens_used ?? 0).toLocaleString() + " tokens", child.id].filter(Boolean).join(" · "), "Codex agents")
+      }
+      add("Approval mode", stats.approval_mode, "Codex index")
+      add("Branch", stats.git_branch, "Codex index")
+    }
+    for (const meter of store.quota ?? []) add(meter.name, meter.utilization + "% used" + (meter.resetsAt ? " · resets " + new Date(meter.resetsAt).toLocaleString() : ""), "Usage")
+    add("Memory folder", memory.dir, "Local data")
+    add("Memories", config.memoryUse === false ? "off" : listMemories(memory).length + " saved · " + openMemories(store.sessionID).length + " open", "Local data")
+    if (store.engine) add("Local tools offered", tools.join(", ") || "none", "Local data")
+    add("Subagents", config.subagents === false ? "off" : store.engine ? "native · settings sent as instructions" : "Claude Code", "Agents")
+    add("Orchestrator", orchestrator().enabled && config.subagents !== false ? "on" : "off", "Agents")
+    add("Model routing", store.engine ? "managed by harness" : subagentRouting().enabled ? "on" : "off", "Agents")
+    return rows
+  })
+  return (
+    <DialogSelect title="Harness · enter to copy" options={options()} onSelect={(row) => {
+      if (copyText(renderer, row.description)) toast.show({ variant: "success", message: "Copied " + row.title })
+    }} />
   )
 }
 
@@ -1701,9 +1738,9 @@ function DialogMessage(props                       ) {
       flatten
       options={[
         { title: "Jump to", value: "message.jump", description: "view message in session" },
-        ...(delivered() ? [{ title: "Revert", value: "session.revert", description: "undo messages and file changes" }] : []),
+        ...(delivered() && (!store.engine || store.engine === "opencode") ? [{ title: "Revert", value: "session.revert", description: "undo messages and file changes" }] : []),
         { title: "Copy", value: "message.copy", description: "message text to clipboard" },
-        ...(delivered() ? [{ title: "Fork", value: "session.fork", description: "create a new session" }] : []),
+        ...(delivered() && (!store.engine || store.engine === "opencode") ? [{ title: "Fork", value: "session.fork", description: "create a new session" }] : []),
       ]}
       onSelect={async (option) => {
         const msg = message()
@@ -2516,7 +2553,7 @@ function DialogLogin() {
         category: "Harnesses",
       },
       { title: "Provider keys…", value: "connect", description: "OpenAI, DeepSeek, OpenCode Zen/Go, Ollama keys for Agent Code (/connect)", category: "Agent Code" },
-    ]
+    ].sort((a, b) => providerOrder({ id: a.value.replace(/-logout$/, "") }, { id: b.value.replace(/-logout$/, "") }))
   })
   const run = async (file, args, title) => {
     dialog.clear()
@@ -2607,8 +2644,10 @@ function DialogSettings() {
       : []),
     { key: "access", title: "Access (per harness)…", description: "permission prompts, installing, downloads, web, tests, questions — for each harness on its own", get: () => true, set: () => {} },
     { key: "chatByDefault", title: "New chats start in Chat mode", description: "a plain conversation, no tools unless asked (tab switches to Build or Plan)", get: flag("chatByDefault", true), set: write("chatByDefault") },
-    { key: "planning", title: "Planning checklist", description: "Claude keeps a plan with checkboxes", get: flag("planning", false), set: write("planning"), restart: true },
-    { key: "subagents", title: "Subagents", description: "Claude may delegate work to subagents", get: flag("subagents", true), set: write("subagents"), restart: true },
+    { key: "codexMcp", title: "Share MCP servers with Codex", description: "pass enabled server commands, environment and headers to Codex", get: flag("codexMcp", false), set: write("codexMcp"), restart: true },
+    { key: "opencodeMcp", title: "Share MCP servers with opencode", description: "pass enabled server commands, environment and headers to opencode", get: flag("opencodeMcp", false), set: write("opencodeMcp"), restart: true },
+    { key: "planning", title: "Planning checklist", description: "keep a plan with checkboxes", get: flag("planning", false), set: write("planning"), restart: true },
+    { key: "subagents", title: "Subagents", description: "allow delegation · instructions on external harnesses", get: flag("subagents", true), set: write("subagents"), restart: true },
     { key: "subagentModels", title: "  Different models", description: "subagents may use another model", get: flag("subagentModels", true), set: write("subagentModels"), restart: true },
     { key: "subagentEffort", title: "  Different effort", description: "subagents may use another reasoning level", get: flag("subagentEffort", true), set: write("subagentEffort"), restart: true },
     ...SUBAGENT_TIERS.map(({ tier, title, hint }) => ({
@@ -2623,7 +2662,7 @@ function DialogSettings() {
       restart: true,
       tier,
     })),
-    { key: "subagentPick", title: "  Claude picks", description: "Claude chooses each subagent's model + effort", get: flag("subagentPick", true), set: write("subagentPick"), restart: true },
+    { key: "subagentPick", title: "  Agent picks", description: "Agent chooses each subagent's model + effort", get: flag("subagentPick", true), set: write("subagentPick"), restart: true },
     { key: "subagentSame", title: "  Same as session", description: "always this session's model + effort", get: flag("subagentSame", false), set: write("subagentSame"), restart: true },
     { key: "autoResume", title: "Auto resume", description: "continue after a 5-hour/weekly limit resets", get: flag("autoResume", true), set: (value         ) => (write("autoResume")(value), autoResumeChanged()) },
     {
@@ -3194,7 +3233,7 @@ function DialogOrchestratorModels(props) {
         .filter((item) => providerKind(item.value) !== "harness")
       if (models.length) out.push({ id: provider.id, name: provider.name, models })
     }
-    return out
+    return out.sort(providerOrder)
   })
   const save = (change) => {
     saveOrchestrator(change)
@@ -3304,7 +3343,7 @@ function DialogRouteModel(props) {
     const claude = claudeModels().map((model) => ({
       title: model.displayName,
       value: model.value,
-      category: model.older ? "Anthropic · older" : "Anthropic",
+      category: "Anthropic",
       description: favs.includes(model.value) ? "favourite" : undefined,
     }))
     const external = providers.list.flatMap((provider) =>
@@ -3314,7 +3353,7 @@ function DialogRouteModel(props) {
         .filter((item) => providerKind(item.value) !== "harness")
         .map((item) => ({ ...item, description: favs.includes(item.value) ? "favourite" : undefined, footer: billingLabel(modelMeta(item.value), providerName(item.value)) })),
     )
-    return [{ title: "Session's model", value: "same", category: "Session", description: "whatever model the tab runs" }, ...claude.filter((item) => item.category === "Anthropic"), ...external, ...claude.filter((item) => item.category !== "Anthropic")]
+    return [{ title: "Session's model", value: "same", category: "Session", description: "whatever model the tab runs" }, ...[...claude, ...external].sort(modelOrder)]
   })
   return (
     <DialogSelect
@@ -3567,10 +3606,10 @@ export function App() {
       category: "Session",
       slash: "fork",
       keybind: false,
-      enabled: () => !!store.sessionID && store.status === "idle",
+      enabled: () => !!store.sessionID && store.status === "idle" && (!store.engine || store.engine === "opencode" || store.canFork),
       run: async () => {
-        await forkSession()
-        toast.show({ variant: "success", message: "Forked into a new tab" })
+        const forked = await forkSession().catch(() => undefined)
+        toast.show(forked ? { variant: "success", message: "Forked into a new tab" } : { variant: "warning", message: "Could not fork this conversation" })
       },
     },
     {
@@ -4074,13 +4113,14 @@ export function App() {
       run: scroll((s) => s.scrollTo(s.scrollHeight)),
       enabled: () => route() === "session" && !refs.prompt?.plainText,
     },
+    { id: "harness.status", title: "Harness and session details", category: "Agent", slash: "harness", slashAliases: ["codex"], run: () => dialog.replace(() => <DialogHarness />, undefined, "large") },
     { id: "model.list", title: "Switch model", category: "Agent", slash: "models", slashAliases: ["model"], run: () => dialog.replace(() => <DialogModels />, undefined, "large") },
     {
       id: "model.cycle_recent",
       title: "Next recent model",
       category: "Agent",
       run: () => {
-        const recent = config.recentModels ?? []
+        const recent = (config.recentModels ?? []).filter(availableModel)
         if (recent.length < 2) return
         void setModel(recent[1])
       },
@@ -4091,7 +4131,7 @@ export function App() {
       category: "Agent",
       palette: false,
       run: () => {
-        const recent = config.recentModels ?? []
+        const recent = (config.recentModels ?? []).filter(availableModel)
         if (recent.length < 2) return
         void setModel(recent[recent.length - 1])
       },
@@ -4111,12 +4151,12 @@ export function App() {
     { id: "variant.list", title: "Switch variant", category: "Agent", slash: "variants", slashAliases: ["effort", "variant"], run: () => dialog.replace(() => <DialogEffort />) },
     {
       id: "model.fast",
-      title: store.fast ? "Disable fast mode" : "Enable fast mode",
+      title: store.speedOption ? "Response speed" : store.fast ? "Disable fast mode" : "Enable fast mode",
       category: "Agent",
       slash: "fast",
       keybind: false,
-      enabled: () => !!store.models.find((item) => item.value === store.model)?.supportsFastMode,
-      run: () => void setFast(!store.fast),
+      enabled: () => store.engine ? !!store.speedOption : !!store.models.find((item) => item.value === store.model)?.supportsFastMode,
+      run: () => store.speedOption ? dialog.replace(() => <DialogSpeed />) : void setFast(!store.fast),
     },
     { id: "agent.list", title: "Switch agent", category: "Agent", slash: "agents", run: () => dialog.replace(() => <DialogAgents />) },
     { id: "agent.cycle", title: "Next agent", category: "Agent", palette: false, run: () => cycleAgent(1) },

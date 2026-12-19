@@ -480,6 +480,10 @@ function renderUsage() {
     return `<div>${escape(label)} ${used >= 100 ? "100" : used.toFixed(1)}%</div><div class="bar"><i class="${used >= 90 ? "bad" : used >= 75 ? "warn" : ""}" style="width:${Math.min(100, used)}%"></i></div><div class="small">${reset ? `resets ${escape(reset)}` : ""}</div>`
   }
   const box = $("usage")
+  if (box && state.tab?.quota) {
+    box.innerHTML = state.tab.quota.map((meter) => bar(meter.name, meter)).join("") || "<div>—</div>"
+    return
+  }
   if (box) box.innerHTML = bar("5-hour", limits.fiveHour) + bar("Weekly", limits.week) + (limits.scoped ?? []).map((window) => bar(window.name, window)).join("") || "<div>—</div>"
 }
 // The meters move every few seconds while the page is open.
@@ -680,13 +684,14 @@ function renderComposer() {
   if (document.activeElement !== mode) mode.value = tab?.agent ?? state.newAgent ?? state.boot?.defaultAgent ?? "chat"
   mode.classList.toggle("mode-chat", mode.value === "chat")
   const model = $("model")
-  if (!model.dataset.filled) {
-    const groups = {}
+  const choices = JSON.stringify([state.boot?.models, tab?.modelValue])
+  if (model.dataset.list !== choices && document.activeElement !== model) {
+    const groups = Object.create(null)
     for (const item of state.boot?.models ?? []) (groups[item.group] ??= []).push(item)
     model.innerHTML = Object.entries(groups)
       .map(([group, items]) => `<optgroup label="${escape(group)}">${items.map((item) => `<option value="${escape(item.value)}">${escape(item.label)}</option>`).join("")}</optgroup>`)
       .join("")
-    model.dataset.filled = "1"
+    model.dataset.list = choices
   }
   if (tab?.modelValue && ![...model.options].some((option) => option.value === tab.modelValue)) model.add(new Option(tab.model ?? tab.modelValue, tab.modelValue))
   // A new chat (no tab yet) opens on the default model.

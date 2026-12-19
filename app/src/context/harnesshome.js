@@ -94,6 +94,7 @@ export function prepareHarnessHome(id) {
     }
   } catch (error) {
     log("harness home", id, String(error))
+    throw new Error("Cannot prepare the isolated " + id + " store at " + dir, { cause: error })
   }
   return { env: {}, args: [] }
 }

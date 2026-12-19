@@ -99,7 +99,9 @@ export class AcpClient {
       return
     }
     if (message.method) {
-      if (message.method === "session/update") {
+      if (message.method === "quota/status_update") {
+        this.handlers.quota?.(message.params)
+      } else if (message.method === "session/update") {
         try {
           this.handlers.update(message.params?.sessionId, message.params?.update ?? {})
         } catch (error) {
@@ -230,4 +232,26 @@ export function acpContentText(content                   ) {
     .map((item) => (item?.type === "content" && item.content?.type === "text" ? item.content.text : ""))
     .filter(Boolean)
     .join("\n")
+}
+
+// ACP quota pools may include credits or currency. Only actual percentages are usage bars.
+export function quotaWindows(snapshot) {
+  const windows = []
+  for (const pool of snapshot?.pools ?? []) {
+    for (const meter of pool.meters ?? []) {
+      if (!Number.isFinite(meter.usedPercent)) continue
+      const duration = meter.window
+      const label = duration === "P7D" ? "wk" : duration?.match(/^PT?(\d+[DHM])$/)?.[1]?.toLowerCase()
+      const name = meter.label || label || meter.meterId
+      const primary = pool.poolId === "codex"
+      windows.push({
+        name: primary ? name : [pool.label || pool.poolId, name].join(" · "),
+        label: label || String(name).slice(0, 5),
+        primary,
+        utilization: Math.max(0, Math.min(100, meter.usedPercent)),
+        resetsAt: Date.parse(meter.resetsAt) || undefined,
+      })
+    }
+  }
+  return windows.sort((a, b) => Number(b.primary) - Number(a.primary))
 }

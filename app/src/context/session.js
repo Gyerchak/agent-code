@@ -1,3 +1,5 @@
+import { pathToFileURL } from "node:url"
+import { acpTools } from "./acptools"
 import os from "node:os"
 import { findBinary } from "./platform"
 import {
@@ -14,7 +16,7 @@ import { execFile, execFileSync } from "node:child_process"
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { diffLines, structuredPatch } from "diff"
 import path from "node:path"
-import { AcpClient, acpContentText, acpToolInput, acpToolName, opencodeApi } from "./acp"
+import { quotaWindows, AcpClient, acpContentText, acpToolInput, acpToolName, opencodeApi } from "./acp"
 import { attachmentMeta } from "./attachments"
 import { modPlugins, modsShows } from "./mods"
 import { billingLabel, catalog, modelMeta, setCatalog, SUBAGENT_TIERS, tierModels } from "./catalog"
@@ -24,10 +26,10 @@ import { log } from "./log"
 import { stateDir } from "./paths"
 import { ensureBoxTrusted } from "./box"
 import { acodeMcpServers } from "./mcp"
-import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshProviders, routerEnv, splitModel } from "./providers"
-import { acpEffort, acpModels, acpModes, harnessById, harnessInfo, harnessLaunch, harnessModelName } from "./harnesses"
+import { apiKeyFor, harnessModel, opencodeModel, providerEnv, providerKind, providerName, providers, refreshHarnessModels, refreshProviders, routerEnv, splitModel } from "./providers"
+import { codexModels, acpEffort, acpModels, acpModes, harnessById, harnessLaunch, harnessModelName, rememberHarnessModels } from "./harnesses"
 import { ensureHarnessSession, markHarnessSession } from "./harnesshome"
-import { harnessSessionEngine } from "./harnesssessions"
+import { codexStats, harnessSessionEngine } from "./harnesssessions"
 import { modelVariants } from "./variants"
 import { sessionSpend, spendSnapshot } from "./spendhistory"
 import { accessFor } from "./access"
@@ -269,9 +271,9 @@ function attachmentAcp(attachments              , caps = {})        {
   const blocks        = []
   const left = []
   const embedded = caps.embedded === true
-  const image = caps.image !== false
+  const image = caps.image === true
   for (const item of attachments) {
-    const uri = item.path ? `file://${item.path}` : `attachment:${item.name}`
+    const uri = item.path ? pathToFileURL(item.path).href : `attachment:${item.name}`
     const link = () => (item.path ? blocks.push({ type: "resource_link", uri, name: item.name, mimeType: item.mime, size: item.size }) : left.push(item.name))
     if (item.kind === "image" && item.data) {
       if (image) blocks.push({ type: "image", mimeType: item.mime, data: item.data, uri: item.path ? uri : undefined })
@@ -1556,9 +1558,9 @@ export const ACODE_MCP = "acode"
 export const TODO_TOOL = "mcp__acode__todowrite"
 export const isTodoTool = (name        ) => name === "TodoWrite" || name === TODO_TOOL
 
-function planningTools() {
+function planningTools(make = tool) {
   return [
-      tool(
+      make(
         "todowrite",
         "Create or replace the task checklist shown to the user. Send the full list every time.",
         {
@@ -1589,17 +1591,21 @@ export function registerToolPart(id, part) {
 }
 
 /** Agent Code's own MCP server for one session: the checklist (when planning is on) and the plugins' tools. */
-function acodeServer(session) {
+function sessionTools(session, make = tool) {
   const own = []
   for (const part of toolParts.values()) {
     try {
-      own.push(...(part(session, { tool, z }) ?? []))
+      own.push(...(part(session, { tool: make, z }) ?? []))
     } catch (error) {
       log("tool part failed", error)
     }
   }
-  if (!config.planning && !own.length) return undefined
-  const all = [...(config.planning ? planningTools() : []), ...own]
+  return [...(config.planning ? planningTools(make) : []), ...own]
+}
+
+function acodeServer(session) {
+  const all = sessionTools(session)
+  if (!all.length) return undefined
   return { server: createSdkMcpServer({ name: ACODE_MCP, tools: all }), allowed: all.map((item) => `mcp__${ACODE_MCP}__${item.name}`) }
 }
 
@@ -2120,9 +2126,9 @@ function rememberPromptParts(sessionId, parts) {
  * The note for a resumed conversation whose recorded instructions differ from Agent Code's current ones (undefined
  * when they match, or when nothing is known about the conversation yet); remembers the current ones as told.
  */
-function promptChange(sessionId, parts, from) {
+function promptChange(sessionId, parts, from, baseline) {
   if (!sessionId) return undefined
-  const before = config.sessionPrompt?.[sessionId] ?? (from ? config.sessionPrompt?.[from] : undefined)
+  const before = baseline ?? config.sessionPrompt?.[sessionId] ?? (from ? config.sessionPrompt?.[from] : undefined)
   if (!before) return undefined
   const now = promptRecord(parts)
   const changed = parts.filter((part) => !before[part.id] || before[part.id].h !== now[part.id].h)
@@ -2693,6 +2699,10 @@ export function createSession(seed             ) {
     batch(() => {
       setStore("dormant", false)
       setStore("booting", true)
+      setStore("localTools", [])
+      setStore("quota", [])
+      setStore("speedOption", undefined)
+      setStore("canFork", false)
       setStore("ready", false)
       setStore("status", "idle")
       setStore("permissions", [])
@@ -2921,8 +2931,10 @@ export function createSession(seed             ) {
         } catch {}
       }
       saveAcpHistory()
+      oc.bridge?.close()
       oc.client.close()
       oc = undefined
+      ocPrompting = false
       ocQueue.length = 0
       return
     }
@@ -3014,7 +3026,18 @@ export function createSession(seed             ) {
     const resume = [options.resume, store.sessionID].find(own)
     const previous = store.engine !== harness.id ? handOver(harness.name) : undefined
     setStore("engine", harness.id)
-    const launch = harnessLaunch(harness, apiKeyFor)
+    setStore("commands", [])
+    setStore("mcp", [])
+    setStore("agents", [])
+    setStore("engineVersion", undefined)
+    let launch
+    try {
+      launch = harnessLaunch(harness, apiKeyFor)
+    } catch (error) {
+      setStore("booting", false)
+      setStore("fatal", error.message)
+      return
+    }
     if (!launch) {
       batch(() => {
         setStore("booting", false)
@@ -3025,20 +3048,58 @@ export function createSession(seed             ) {
     // The conversation lives in Agent Code's own store for this harness now (harnesshome.js): one made in the
     // harness's global store before is copied over first.
     if (resume) {
-      await Promise.race([ensureHarnessSession(harness.id, resume), new Promise((done) => setTimeout(done, 120_000).unref?.())])
+      try {
+        await Promise.race([ensureHarnessSession(harness.id, resume), new Promise((done) => setTimeout(done, 120_000).unref?.())])
+      } catch (error) {
+        if (gen !== generation) return
+        setStore("booting", false)
+        setStore("fatal", errorMessage(error))
+        return
+      }
       if (gen !== generation) return
     }
-    // Harnesses that read AGENTS.md from a home folder (DeepSeek Harness) get Agent Code's instructions there: the
-    // user's working profile and switches, as Claude gets them (not the parts about Claude-only tools).
-    if (harness.instructions) {
-      const text = behaviourPrompt([], { sessionId: resume ?? store.sessionID, session: api }, new Set(["acode-memory", "acode-memory-tools", "planning"]))
-      launch.env.DSH_AGENTS_HOME = writeHarnessInstructions(harness.id, text, resume ?? store.sessionID)
+    const tools = sessionTools(api, (name, description, schema, run) => ({
+      name, description, schema, run: async (args) => {
+        const result = await run(args)
+        if (name === "todowrite" && gen === generation) setStore("todos", reconcile(args.todos))
+        return result
+      },
+    }))
+    const shareMcp = harness.mcp || config[harness.id + "Mcp"] === true
+    const mcpServers = shareMcp ? acpMcpServers().filter((server) => server.name !== ACODE_MCP) : []
+    let client
+    let bridge
+    let baseline
+    try {
+      if (tools.length) bridge = await acpTools(tools, (name) =>
+        gen === generation && oc?.client === client && !!oc?.id && harnessModel(store.model)?.harness.id === harness.id &&
+        (name === "todowrite" ? config.planning : config.memoryUse !== false && (name !== "memory_save" || store.mode !== "plan")))
+    } catch (error) {
+      pushNotice("Local tools unavailable: " + errorMessage(error), "warning")
     }
-    const mcpServers = harness.mcp ? acpMcpServers() : []
-    const client = new AcpClient(store.cwd, {
+    if (gen !== generation || disposed) return bridge?.close()
+    if (bridge) mcpServers.push(bridge.entry)
+    if (harness.instructions) {
+      // DeepSeek loads the initial profile from disk. Send only settings changed since launch on later turns.
+      const id = resume ?? store.sessionID ?? randomUUID()
+      const parts = harnessParts(id, tools, bridge)
+      baseline = promptRecord(parts)
+      try {
+        launch.env.DSH_AGENTS_HOME = writeHarnessInstructions(harness.id, parts.map((p) => p.text).join("\n\n"), id)
+      } catch {
+        baseline = {}
+      }
+    }
+    const quota = (snapshot) => {
+      if (gen === generation && oc?.client === client) setStore("quota", quotaWindows(snapshot))
+    }
+    client = new AcpClient(store.cwd, {
+      quota,
       update: (sessionId, update) => {
         // Subagent (child session) updates carry their own session id.
-        if (gen !== generation || (oc?.id && sessionId !== oc.id)) return
+        if (gen !== generation || oc?.client !== client) return
+        if (update.sessionUpdate === "subagent_update" && (sessionId === oc.id || oc.agents.has(sessionId))) return acpAgent(update)
+        if (oc.id && sessionId !== oc.id) return acpChild(sessionId, update)
         handleAcp(update)
         // A turn the harness starts by itself (opencode 2.3: a background subagent or shell reporting in after
         // the prompt ended): shown as running, and ended once it goes quiet.
@@ -3060,16 +3121,21 @@ export function createSession(seed             ) {
         saveAcpHistory(was)
       },
     }, launch, harness.name)
-    oc = { client, id: resume ?? "", harness: harness.id, caps: {} }
+    client.proc.once("close", () => bridge?.close())
+    oc = { client, agents: new Map(), id: resume ?? "", harness: harness.id, caps: {}, tools, bridge, baseline, contextQueue: [] }
+    setStore("localTools", bridge ? tools.map((t) => t.name) : [])
     const learn = (result     ) => {
-      if (!result) return
+      if (!result || gen !== generation || oc?.client !== client) return
       oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
       oc.modeValue = modeValue(result, oc.caps.modes) ?? oc.modeValue
+      learnSpeed(result)
     }
     try {
       const within = (promise, seconds, what) =>
         Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer to ${what} in ${seconds} s`)), seconds * 1000).unref?.())])
-      const hello = await within(client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }), 45, "initialize")
+      const clientCapabilities = { subagents: {}, session: { compaction: {}, notices: {} } }
+      const hello = await within(client.request("initialize", { protocolVersion: 1, clientCapabilities }), 45, "initialize")
+      if (gen !== generation || oc?.client !== client) return
       // HTTP MCP servers only where the harness says it can take them.
       if (!hello?.agentCapabilities?.mcpCapabilities?.http) for (let i = mcpServers.length - 1; i >= 0; i--) if (mcpServers[i].type === "http") mcpServers.splice(i, 1)
       // The harness's own version, for the sidebar's version line.
@@ -3077,10 +3143,19 @@ export function createSession(seed             ) {
       if (info?.version) setStore("engineVersion", String(info.version))
       let id = resume
       const caps = hello?.agentCapabilities ?? {}
-      oc.caps.image = caps.promptCapabilities?.image !== false
+      const setup = { cwd: store.cwd, mcpServers }
+      if (caps.sessionCapabilities?.systemPrompt && !harness.instructions) {
+        const parts = harnessParts(resume ?? store.sessionID, tools, bridge)
+        if (parts.length) {
+          setup.systemPrompt = { mode: "append", content: [{ type: "text", text: parts.map((p) => p.text).join("\n\n") }] }
+          oc.baseline = promptRecord(parts)
+        }
+      }
+      oc.caps.image = caps.promptCapabilities?.image === true
       // Embedded files only where the harness says so (ACP's default is no): else they go as links (attachmentAcp).
       oc.caps.embedded = caps.promptCapabilities?.embeddedContext === true
       oc.caps.close = !!caps.sessionCapabilities?.close
+      setStore("canFork", !!(caps.sessionCapabilities?.fork && oc.caps.close && caps.loadSession))
       // A harness that needs a login (Codex): with an OpenAI key (from /connect or the environment) it logs in with
       // that once and the request is tried again; without one the tab waits for /login (error.auth).
       let triedKey = false
@@ -3101,7 +3176,7 @@ export function createSession(seed             ) {
       // its context comes back on its side, and the chat shown is the copy Agent Code kept.
       if (resume && !caps.loadSession && caps.sessionCapabilities?.resume) {
         try {
-          learn(await authed(() => within(client.request("session/resume", { sessionId: resume, cwd: store.cwd, mcpServers }), 90, "session/resume")))
+          learn(await authed(() => within(client.request("session/resume", { sessionId: resume, ...setup }), 90, "session/resume")))
           const kept = readAcpHistory(resume)
           // The kept chat, with anything typed while the harness started after it.
           if (kept && !store.messages.some((m) => m.type === "user" && !m.unsent && !m.fromChain)) setStore("messages", (list) => [...kept, ...list.filter((m) => m.unsent)])
@@ -3120,7 +3195,7 @@ export function createSession(seed             ) {
           setStore("children", {})
         })
         try {
-          learn(await authed(() => within(client.request("session/load", { sessionId: resume, cwd: store.cwd, mcpServers }), 180, "session/load")))
+          learn(await authed(() => within(client.request("session/load", { sessionId: resume, ...setup }), 180, "session/load")))
         } catch (error) {
           // Not logged in: the tab shows what it showed and waits for the login (the conversation stays this one).
           if (error?.auth) {
@@ -3146,7 +3221,7 @@ export function createSession(seed             ) {
         restoreDraft(resume)
       }
       if (!id) {
-        const created = await authed(() => within(client.request("session/new", { cwd: store.cwd, mcpServers }), 90, "session/new"))
+        const created = await authed(() => within(client.request("session/new", setup), 90, "session/new"))
         learn(created)
         id = created.sessionId
         linkSessions(previous ?? handedFrom, id)
@@ -3154,9 +3229,21 @@ export function createSession(seed             ) {
       }
       if (gen !== generation) return
       oc.id = id
-      await acpSetModel(model)
+      if (harness.id === "dsh" || harness.id === "codex") {
+        rememberHarnessModels(harness.id, oc.caps.models)
+        refreshHarnessModels(harness.id)
+      }
+      if (model === "@current") {
+        model = oc.caps.models?.current ?? oc.caps.models?.list?.[0]?.id
+        if (!model) throw new Error("No saved model. Choose one with /models.")
+        setStore("model", harness.id + "/" + model)
+      }
+      if (!(await acpSetModel(model))) throw new Error("Model unavailable. Choose a model with /models.")
+      if (gen !== generation) return
       // The variant remembered for this model (setEffort only sends changes).
-      if (store.effort) await acpSetEffort(store.effort)
+      oc.initialEffort ??= oc.caps.effort?.current
+      if (store.effort && !(await acpSetEffort(store.effort)) && gen === generation) setStore("effort", undefined)
+      if (gen !== generation) return
       if (store.mode === "plan") await acpSetMode("plan")
       if (gen !== generation) return
       batch(() => {
@@ -3168,7 +3255,10 @@ export function createSession(seed             ) {
       })
       rememberSessionModel(id, store.model)
       rememberSessionEngine(id, harness.id)
+      rememberSessionEffort(id, store.effort)
       markHarnessSession(harness.id, id)
+      // One read subscribes this connection to subsequent quota/status_update events.
+      if (caps.quota) void client.request("quota/status", {}).then(quota).catch((error) => log("quota unavailable", harness.id, String(error)))
       if (resume === id && harness.id === "opencode") void loadOpencodeInfo()
       if (unsent.length) setTimeout(flushUnsent, 0)
     } catch (error) {
@@ -3191,17 +3281,68 @@ export function createSession(seed             ) {
     }
   }
 
+  async function forkAcp() {
+    const session = oc
+    if (!session?.id || !store.canFork || store.status !== "idle" || !store.ready) return
+    const { sessionId } = await session.client.request("session/fork", { sessionId: session.id, cwd: store.cwd, mcpServers: [] })
+    if (!sessionId || sessionId === session.id) return
+    // Release the writer before the new tab opens its own client with its own tools.
+    await session.client.request("session/close", { sessionId })
+    if (session !== oc) return
+    rememberSessionEngine(sessionId, session.harness)
+    rememberSessionModel(sessionId, store.model)
+    rememberSessionEffort(sessionId, store.effort)
+    for (const key of ["sessionAgentMix", "sessionAgentMode", "sessionMemories"]) {
+      const current = config[key]?.[session.id]
+      if (current !== undefined) config[key] = { ...config[key], [sessionId]: structuredClone(current) }
+    }
+    saveConfig()
+    return sessionId
+  }
+
+  function learnSpeed(result) {
+    if (!result?.configOptions) return
+    const option = result.configOptions.find((item) => item.category === "speed" || item.id === "fast-mode")
+    if (option?.options?.length) setStore("speedOption", reconcile(option))
+    else setStore("speedOption", undefined)
+  }
+
+  async function setSpeed(value) {
+    const session = oc
+    const option = store.speedOption
+    if (!session?.id || !option?.options.some((item) => item.value === value)) return false
+    try {
+      const result = await session.client.request("session/set_config_option", { sessionId: session.id, configId: option.id, value })
+      if (oc !== session) return false
+      if (result?.configOptions) learnSpeed(result)
+      else if (store.speedOption) setStore("speedOption", "currentValue", value)
+      return true
+    } catch (error) {
+      pushNotice("Speed unchanged: " + errorMessage(error), "warning")
+      return false
+    }
+  }
+
   /** Switch the harness's model: its `model` config option, ACP's session/set_model, or opencode's option. */
   async function acpSetModel(model        ) {
     const session = oc
     if (!session) return
     const models = session.caps.models
+    if (models?.current === model) return true
     try {
-      if (models?.via === "set_model") await session.client.request("session/set_model", { sessionId: session.id, modelId: model })
-      else await session.client.request("session/set_config_option", { sessionId: session.id, configId: models?.configId ?? "model", value: model })
+      const response = models?.via === "set_model"
+        ? await session.client.request("session/set_model", { sessionId: session.id, modelId: model })
+        : await session.client.request("session/set_config_option", { sessionId: session.id, configId: models?.configId ?? "model", value: model })
+      if (session !== oc) return false
+      learnSpeed(response)
+      session.caps.effort = acpEffort(response) ?? session.caps.effort
+      session.initialEffort = session.caps.effort?.current
+      if (session.caps.models) session.caps.models.current = model
+      return true
     } catch (error) {
       log(`${session.harness} model error`, error)
       pushNotice(`${harnessById(session.harness)?.name ?? session.harness} did not switch to ${model}: ${errorMessage(error)}`, "warning")
+      return false
     }
   }
 
@@ -3209,12 +3350,21 @@ export function createSession(seed             ) {
   async function acpSetEffort(value                         ) {
     const session = oc
     const effort = session?.caps.effort ?? (session?.harness === "opencode" ? { configId: "effort" } : undefined)
-    if (!session || !effort) return
-    const pick = value ?? (effort.values?.includes("default") ? "default" : undefined)
-    if (!pick || (effort.values && !effort.values.includes(pick))) return
-    await session.client
-      .request("session/set_config_option", { sessionId: session.id, configId: effort.configId, value: pick })
-      .catch((error) => log(`${session.harness} effort error`, error))
+    if (!session || !effort) return !value
+    const model = harnessModel(store.model)?.model
+    const standard = session.harness === "codex" ? codexModels()?.get(model)?.defaultEffort : undefined
+    const pick = value ?? (effort.values?.includes("default") ? "default" : standard ?? session.initialEffort)
+    if (!pick || (effort.values && !effort.values.includes(pick))) {
+      pushNotice("Reasoning level unavailable for this model.", "warning")
+      return false
+    }
+    try {
+      await session.client.request("session/set_config_option", { sessionId: session.id, configId: effort.configId, value: pick })
+      return session === oc
+    } catch (error) {
+      pushNotice("Reasoning level unchanged: " + errorMessage(error), "warning")
+      return false
+    }
   }
 
   /** Plan mode, where the harness has one (opencode's build/plan, an ACP mode called plan or read-only). */
@@ -3224,7 +3374,10 @@ export function createSession(seed             ) {
     const modes = session.caps.modes ?? (session.harness === "opencode" ? { via: "config", configId: "mode", values: ["build", "plan"] } : undefined)
     if (!modes) return
     const plan = modes.values.find((value) => /plan|read.?only/i.test(value))
-    const value = mode === "plan" ? plan : modes.values.find((item) => item !== plan)
+    if (!plan) return
+    if (mode === "plan" && session.modeValue && session.modeValue !== plan) session.beforePlan = session.modeValue
+    const normal = session.beforePlan ?? modes.values.find((item) => /^(build|default|agent|ask|auto)$/i.test(item))
+    const value = mode === "plan" ? plan : normal
     if (!value) return
     const request =
       modes.via === "set_mode"
@@ -3287,6 +3440,83 @@ export function createSession(seed             ) {
     if (modes?.via !== "config") return undefined
     const value = (result?.configOptions ?? []).find((item) => item.id === modes.configId)?.currentValue
     return value === undefined || value === null ? undefined : String(value)
+  }
+
+  // ACP v1 sends a parent announcement, then updates addressed to the child's own session.
+  // Keep the same Agent row and drill-down view used for Claude, including nested workers.
+  function acpAgent(update) {
+    const id = update.sessionId
+    if (!id || id === oc.id) return
+    const key = "acp:" + id
+    oc.agents.set(id, key)
+    if (!findToolPart(key)) {
+      updateTurn((turn) => {
+        settleLastPart(turn)
+        turn.parts.push({ type: "tool", name: "Agent", id: key, input: {}, raw: "", start: replaying ? 0 : Date.now(), status: "running", background: true })
+      })
+    }
+    const state = update.state?.state
+    if (state === "idle") finishChild(key)
+    updateTool(key, (part) => {
+      if (update.title) part.input.subagent_type = update.title
+      if (update.description) part.input.description = update.description
+      if (state === "idle") {
+        const reason = update.state.stopReason
+        part.background = false
+        part.end = Date.now()
+        part.status = reason === "error" || reason === "cancelled" ? "error" : "completed"
+        part.error = part.status === "error" ? update.state.error?.message ?? reason : undefined
+        const messages = store.children[key] ?? []
+        part.output = messages.at(-1)?.parts?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+      } else if (state === "running" || state === "requires_action") {
+        part.status = "running"
+        part.background = true
+        part.end = part.error = undefined
+      }
+    })
+  }
+
+  function acpChild(id, update) {
+    const key = oc.agents.get(id)
+    if (!key) return
+    const kind = update.sessionUpdate
+    if (kind === "agent_message_chunk" || kind === "agent_thought_chunk") {
+      const text = update.content?.text
+      if (!text) return
+      const type = kind === "agent_message_chunk" ? "text" : "reasoning"
+      childTurn(key, (turn) => {
+        const last = turn.parts.at(-1)
+        if (last?.type === type) last.text += text
+        else {
+          settleLastPart(turn)
+          turn.parts.push({ type, id: randomUUID(), text, start: Date.now(), done: replaying })
+        }
+      })
+    } else if (kind === "tool_call" || kind === "tool_call_update") {
+      const toolId = update.toolCallId
+      if (!toolId) return
+      childTurn(key, (turn) => {
+        let part = turn.parts.find((p) => p.id === toolId)
+        if (!part) {
+          settleLastPart(turn)
+          const name = acpToolName(update.name ?? update.title, update.kind)
+          part = { type: "tool", name, id: toolId, raw: "", input: {}, status: "running", start: Date.now() }
+          turn.parts.push(part)
+          updateTool(key, (parent) => {
+            parent.children = (parent.children ?? 0) + 1
+            parent.childTitle = update.title ?? name
+          })
+        }
+        if (update.rawInput) part.input = acpToolInput(part.name, update.rawInput)
+        const text = acpContentText(update.content)
+        if (text) part.output = text
+        if (["completed", "failed"].includes(update.status)) {
+          part.status = update.status === "failed" ? "error" : "completed"
+          if (part.status === "error") part.error = text || "Tool failed"
+          part.end = Date.now()
+        }
+      })
+    }
   }
 
   function handleAcp(update     ) {
@@ -3400,6 +3630,7 @@ export function createSession(seed             ) {
         followPlan(update.currentModeId === "plan")
         return
       case "compaction_update":
+        if (!replaying && update.status === "completed") emit("compacted")
         // opencode and Codex compact the conversation on their own when it gets long.
         if (update.status === "in_progress") pushNotice(`${harnessById(oc?.harness)?.name ?? "The harness"} is compacting the conversation…`, "info")
         else if (update.status === "failed") pushNotice(`Compacting the conversation failed${update.error?.message ? `: ${update.error.message}` : ""}`, "warning")
@@ -3410,6 +3641,7 @@ export function createSession(seed             ) {
       case "config_option_update":
         if (oc && update.configOptions) {
           const result = { configOptions: update.configOptions }
+          learnSpeed(result)
           oc.caps = { ...oc.caps, models: acpModels(result) ?? oc.caps.models, effort: acpEffort(result) ?? oc.caps.effort, modes: acpModes(result) ?? oc.caps.modes }
           // The harness changed its own plan mode (Codex's /plan): the tab follows. Only a change counts (every
           // update lists all options, a model switch too).
@@ -3429,14 +3661,16 @@ export function createSession(seed             ) {
   /** opencode asks before a tool runs: same prompt (and auto-allow rules) as Claude Code's. */
   async function acpRequest(gen        , method        , params     ) {
     if (method !== "session/request_permission") throw new Error(`Method not supported: ${method}`)
+    if (gen !== generation) return { outcome: { outcome: "cancelled" } }
     const call = params?.toolCall ?? {}
     const id = String(call.toolCallId ?? randomUUID())
-    const known = findToolPart(id)
+    const child = oc?.agents?.get(params?.sessionId)
+    const known = child ? store.children[child]?.flatMap((m) => m.parts ?? []).find((p) => p.id === id) : findToolPart(id)
     const name = known?.name ?? acpToolName(call.name ?? call.title, call.kind)
     const input = call.rawInput && Object.keys(call.rawInput).length ? acpToolInput(name, call.rawInput) : (known?.input ?? {})
     const options        = params?.options ?? []
     const pick = (...kinds          ) => kinds.map((kind) => options.find((option) => option.kind === kind)?.optionId).find(Boolean)
-    const result = await requestPermission(name, input, { signal: new AbortController().signal, toolUseID: id, title: call.title }       )
+    const result = await requestPermission(name, input, { signal: new AbortController().signal, toolUseID: child ? child + "/" + id : id, title: call.title }       )
     if (gen !== generation) return { outcome: { outcome: "cancelled" } }
     const choice =
       result.behavior === "allow"
@@ -3498,26 +3732,57 @@ export function createSession(seed             ) {
     if (auth) pushNotice(harnessLoginHint(harnessById(oc?.harness ?? store.engine) ?? { id: store.engine, name: store.engine }), "warning")
   }
 
-  /**
-   * A harness that reads no instructions file (opencode — its shared background service never sees per-launch
-   * settings — and Codex) gets Agent Code's instructions with the first message of a conversation, and after a
-   * settings change only what changed. The chat doesn't show them (cleanUserText).
-   */
-  function harnessInstructions() {
-    const harness = harnessById(store.engine)
-    if (!harness || harness.instructions) return undefined
-    const id = oc?.id ?? store.sessionID
-    if (!id) return undefined
-    const parts = behaviourParts([], { sessionId: id, session: api }, new Set(["acode-memory", "acode-memory-tools", "planning"]))
-    if (!parts.length) return undefined
-    // Counted as told only once the prompt went through (promptOpencode).
-    pendingInstructions = { id, parts }
-    if (!config.sessionPrompt?.[id]) return `${HARNESS_INSTRUCTIONS_START}\n\n${parts.map((part) => part.text).join("\n\n")}\n\n${HARNESS_INSTRUCTIONS_END}`
-    const note = promptChange(id, parts)
-    if (!note) pendingInstructions = undefined
-    return note ? `${HARNESS_INSTRUCTIONS_START}\n\n${note}\n\n${HARNESS_INSTRUCTIONS_END}` : undefined
+  function harnessParts(id, tools, bridge) {
+    const skip = new Set()
+    if (!bridge || !tools.some((t) => t.name === "memory_list")) {
+      skip.add("acode-memory")
+      skip.add("acode-memory-tools")
+    }
+    if (!bridge || !tools.some((t) => t.name === "todowrite")) skip.add("planning")
+    const policy = subagentPolicy()
+    const rule = orchestrator()
+    const lines = []
+    if (!policy.enabled) lines.push("Do not start subagents. Do the work yourself.")
+    else {
+      if (!policy.models || !policy.pick) lines.push("Use the session model for subagents.")
+      if (!policy.effort || !policy.pick) lines.push("Use the session reasoning level for subagents.")
+      if (rule.enabled) {
+        lines.push("When native subagents are available, coordinate independent subtasks and integrate the results.", ORCH_DELEGATION.find((item) => item.key === rule.delegation).text)
+        if (rule.maxAtOnce) lines.push("Maximum concurrent agents: " + rule.maxAtOnce + ".")
+        if (rule.maxPerMessage) lines.push("Maximum agents per user message: " + rule.maxPerMessage + ".")
+        if (rule.review) lines.push("Review each result before relying on it.")
+        if (!rule.higherEffort) lines.push("Do not exceed the session reasoning level.")
+        if (!rule.strongerModels) lines.push("Do not use stronger models than the current model.")
+      }
+    }
+    if (policy.enabled && subagentRouting().enabled && policy.effort && policy.pick) {
+      const supported = modelVariants(store.model) ?? []
+      for (const slot of routeSlots()) {
+        if (slot.effort && supported.includes(slot.effort) && (!rule.enabled || rule.higherEffort ||
+          (store.effort && supported.indexOf(slot.effort) <= supported.indexOf(store.effort)))) {
+          lines.push("When the native tool supports reasoning levels, use " + slot.effort + " for " + slot.use + ".")
+        }
+      }
+    }
+    const extra = lines.length ? [{ id: "native-agents", text: "# Subagents\n" + lines.join(" ") }] : []
+    if (store.ready && store.mode === "plan" && !oc?.caps.modes?.values.some((v) => /plan|read.?only/i.test(v))) {
+      extra.push({ id: "native-plan", text: "# Plan mode\nRead and plan only. Do not edit files or run commands that change anything. Present the plan for approval." })
+    }
+    const parts = behaviourParts(extra, { sessionId: id, session: api }, skip)
+    // Index changes matter here because ACP engines do not load Claude's MEMORY.md.
+    for (const part of parts) {
+      if (part.id === "acode-memory-tools" && config.memoryIndex === "context") part.id = "acp-memory-index"
+    }
+    return parts
   }
-  let pendingInstructions
+
+  function harnessInstructions(session) {
+    const id = session.id
+    const parts = harnessParts(id, session.tools, session.bridge)
+    const previous = session.baseline ?? config.sessionPrompt?.[id]
+    const note = previous ? promptChange(id, parts, undefined, previous) : parts.map((part) => part.text).join("\n\n")
+    return { parts, note }
+  }
 
   async function promptOpencode() {
     const session = oc
@@ -3532,35 +3797,49 @@ export function createSession(seed             ) {
       prompt.push(...blocks)
       if (left.length) pushNotice(`${harnessName} can't take ${left.join(", ")} (no file to point it to): left out.`, "warning")
     }
-    const instructions = harnessInstructions()
-    if (instructions) prompt.push({ type: "text", text: instructions })
-    const carry = pendingCarry(items.length)
+    // A native slash command must be the first text block. Keep deferred context for the next chat turn.
+    const native = items.length === 1 && /^\/[\w-]+(?:\s|$)/.test(items[0].text) &&
+      store.commands.some((command) => command.name === items[0].text.split(/\s/)[0].slice(1))
+    const { parts, note } = native ? {} : harnessInstructions(session)
+    const queued = native ? 0 : session.contextQueue.length
+    const instructions = [note, ...session.contextQueue.slice(0, queued)].filter(Boolean).join("\n\n")
+    if (instructions) prompt.push({ type: "text", text: HARNESS_INSTRUCTIONS_START + "\n\n" + instructions + "\n\n" + HARNESS_INSTRUCTIONS_END })
+    const carry = native ? undefined : pendingCarry(items.length)
     if (carry) prompt.push({ type: "text", text: carry })
-    prompt.push({ type: "text", text: [modeNote, items.map((item) => item.text).join("\n\n")].filter(Boolean).join("\n\n") })
-    carryNote = undefined
-    modeNote = undefined
-    rememberAgentMode()
+    const pendingMode = native ? undefined : modeNote
+    prompt.push({ type: "text", text: [pendingMode, items.map((item) => item.text).join("\n\n")].filter(Boolean).join("\n\n") })
+    if (!native) {
+      carryNote = undefined
+      modeNote = undefined
+      rememberAgentMode()
+    }
     const gen = generation
     ensureTurn()
     let result
     let error
     let refused
-    const told = instructions ? pendingInstructions : undefined
-    pendingInstructions = undefined
     try {
       ocPrompting = true
       result = await session.client.request("session/prompt", { sessionId: session.id, prompt })
-      if (told) rememberPromptParts(told.id, told.parts)
+      session.contextQueue.splice(0, queued)
+      if (note) {
+        session.baseline = promptRecord(parts)
+        rememberPromptParts(session.id, parts)
+      }
     } catch (failure) {
       error = errorMessage(failure)
       // Refused before the harness took it (JSON-RPC invalid request/params, unknown method) or for want of a login.
       if (HARNESS_AUTH_ERROR.test(error)) refused = "auth"
       else if ([-32600, -32601, -32602].includes(failure?.code)) refused = "params"
     } finally {
-      ocPrompting = false
+      if (gen === generation) ocPrompting = false
     }
     if (gen !== generation) return
-    if (refused) holdRefused(items, refused === "auth")
+    if (refused) {
+      modeNote ??= pendingMode
+      carryNote ??= carry
+      holdRefused(items, refused === "auth")
+    }
     if (result?.stopReason === "refusal") error = "The model refused to answer"
     if (result?.stopReason === "max_tokens") error = "Response hit the maximum output tokens"
     if (typeof result?.usage?.outputTokens === "number") {
@@ -3953,6 +4232,10 @@ export function createSession(seed             ) {
 
   /** Inject context without triggering a turn (used by shell mode, like Claude Code's `!` prefix). */
   function appendContext(text        ) {
+    if (oc) {
+      oc.contextQueue.push(text)
+      return
+    }
     if (!current) return
     current.input.push({
       type: "user",
@@ -4023,7 +4306,8 @@ export function createSession(seed             ) {
 
   async function stopTask(taskId        ) {
     try {
-      await current?.q.stopTask(taskId)
+      if (!current) return false
+      await current.q.stopTask(taskId)
       return true
     } catch (error) {
       log("stopTask error", error)
@@ -4040,13 +4324,27 @@ export function createSession(seed             ) {
     // Each model comes back with the reasoning level last chosen for it.
     const effort = storedEffort(value)
     const via = harnessModel(value)
+    if (via && !oc && store.engine === via.harness.id && store.fatal) {
+      // Recover directly from /models after a stale saved model prevented startup.
+      setStore("model", value)
+      setStore("effort", effort)
+      await reviveHarness()
+      return store.ready && store.model === value
+    }
     if (via && oc && oc.harness === via.harness.id) {
+      if (!store.ready) {
+        pushNotice("Wait for startup to finish before switching models.", "warning")
+        return false
+      }
+      if (!(await acpSetModel(via.model))) return false
       setStore("model", value)
       rememberSessionModel(store.sessionID, value)
-      await acpSetModel(via.model)
       setStore("modelId", via.model.slice(via.model.lastIndexOf("/") + 1))
       adoptModelLimits(value)
-      if (effort !== store.effort) await setEffort(effort)
+      if ((effort || effort !== store.effort) && (await setEffort(effort)) === false) {
+        setStore("effort", undefined)
+        rememberSessionEffort(store.sessionID, undefined)
+      }
       return
     }
     const crossing = !!splitModel(value) || !!splitModel(store.model)
@@ -4100,9 +4398,10 @@ export function createSession(seed             ) {
   }
 
   async function setEffort(value                         ) {
+    if (oc && store.ready && !(await acpSetEffort(value))) return false
     setStore("effort", value)
     rememberSessionEffort(store.sessionID, value)
-    if (oc) return acpSetEffort(value)
+    if (oc) return true
     // Provider models: Agent Code's proxy reads the stored variant on every request.
     if (splitModel(store.model)) return
     try {
@@ -4311,6 +4610,7 @@ export function createSession(seed             ) {
     if (engine) {
       resetTranscript()
       const used = config.sessionModels?.[id]
+      const indexed = !used && engine === "codex" ? codexStats(id, store.cwd) : undefined
       modeNote = undefined
       instructed = !!config.sessionAgentMode?.[id]
       batch(() => {
@@ -4319,13 +4619,10 @@ export function createSession(seed             ) {
         setStore("title", title)
         setStore("view", "session")
         setStore("engine", engine)
-        if (used) setStore("model", used)
-        // No model on record: one of this harness's own (opencode's free default for opencode).
-        if (harnessModel(store.model)?.harness.id !== engine) {
-          const first = harnessInfo(engine)?.models?.[0]?.id
-          setStore("model", engine !== "opencode" && first ? `${engine}/${first}` : "opencode-zen/big-pickle")
-        }
-        setStore("effort", sessionEffort(id, store.model))
+        // Never resume an unindexed DeepSeek or Codex session through a different harness.
+        const fallback = engine + "/" + (indexed?.model || "@current")
+        setStore("model", harnessModel(used)?.harness.id === engine ? used : fallback)
+        setStore("effort", config.sessionEffort?.[id] === undefined && indexed?.reasoning_effort ? indexed.reasoning_effort : sessionEffort(id, store.model))
       })
       restorePause()
       // A tab restored in the background starts its harness (and replays its history) when it is opened.
@@ -4582,6 +4879,9 @@ export function createSession(seed             ) {
     opts                                                                                            ,
   )                            {
     const access = accessFor(store)
+    if (config.subagents === false && (isSubagentTool(toolName) || /^spawn[_ -]?agent$/i.test(toolName))) {
+      return Promise.resolve({ behavior: "deny", message: "Subagents are disabled for this session.", toolUseID: opts.toolUseID })
+    }
     if (!access.web && (/^(web_?fetch|web_?search|fetch|websearch)$/i.test(String(toolName)) || /^mcp__.+__(fetch|web_?search|browse|scrape|crawl)/i.test(String(toolName)))) {
       return Promise.resolve({ behavior: "deny", message: "The user has turned web access off for this harness.", toolUseID: opts.toolUseID })
     }
@@ -5622,6 +5922,7 @@ export function createSession(seed             ) {
         for (const m of items) {
           if (m.type !== "assistant" || m.end) continue
           m.end = Date.now()
+          settleLastPart(m)
           for (const part of m.parts) {
             if (part.type === "tool" && (part.status === "running" || part.status === "pending")) part.status = "completed"
           }
@@ -5846,6 +6147,8 @@ export function createSession(seed             ) {
     setModel,
     setEffort,
     setFast,
+    setSpeed,
+    forkAcp,
     setMode,
     cycleAgent,
     setAgent,

@@ -691,7 +691,15 @@ export function Prompt(props                                         ) {
   // Meters belong to whoever pays: Claude plan bars on Claude models, Go meters on OpenCode Go, none elsewhere.
   const kind = createMemo(() => providerKind(store.model))
   const roomForLimits = () => (props.home ? width() >= 70 : dimensions().width >= 60)
-  const showLimits = createMemo(() => kind() === "anthropic" && !!limits.available && !!(limits.fiveHour || limits.week) && roomForLimits())
+  const meters = createMemo(() => {
+    if (store.engine) return (store.quota ?? []).filter((item) => item.primary).slice(0, 2)
+    if (kind() !== "anthropic" || !limits.available) return []
+    return [
+      limits.fiveHour && { ...liveWindow(limits.fiveHour, "fiveHour"), label: "5h" },
+      limits.week && { ...liveWindow(limits.week, "week"), label: "wk" },
+    ]
+  })
+  const showLimits = () => meters().some(Boolean) && roomForLimits()
   // A per-model weekly limit (Fable on Max and up) shows while a tab is on that model.
   const ownScoped = createMemo(() => (kind() === "anthropic" ? (limits.scoped ?? []).find((w) => onModel(store, w.name)) : undefined))
   // A 5-hour reset Anthropic offers at the limit: a button at the bottom left.
@@ -741,10 +749,7 @@ export function Prompt(props                                         ) {
     let mini = false
     if (showLimits()) {
       // The fuller of 5h/week first, then the other, then this model's own weekly limit.
-      const main = [
-        limits.fiveHour && { key: "fiveHour", label: "5h", window: liveWindow(limits.fiveHour, "fiveHour") },
-        limits.week && { key: "week", label: "wk", window: liveWindow(limits.week, "week") },
-      ].filter(Boolean).sort((a, b) => barUsed(b.window) - barUsed(a.window))
+      const main = meters().map((window, i) => window && { key: i ? "week" : "fiveHour", label: window.label, window }).filter(Boolean).sort((a, b) => barUsed(b.window) - barUsed(a.window))
       const bars = [...main, ownScoped() && { key: "scoped", label: ownScoped().name.slice(0, 2).toLowerCase(), window: ownScoped() }].filter(Boolean)
       // Narrower and narrower before any meter goes: with reset times, without, then just "wk 82%" (no bar).
       const size = (bar, mode) => (mode === "mini" ? bar.label.length + 1 + usedText(bar.window).length : barLength(bar.label, bar.window, mode === "full"))
@@ -1088,8 +1093,8 @@ export function Prompt(props                                         ) {
                 </Show>
                 <Show when={fit().fiveHour || fit().week || fit().scoped}>
                   <box flexDirection="row" gap={2} flexShrink={0}>
-                    <Show when={fit().fiveHour && limits.fiveHour}>{(w                       ) => <UsageBar label="5h" window={liveWindow(w(), "fiveHour")} reset={!fit().compact} mini={fit().mini} />}</Show>
-                    <Show when={fit().week && limits.week}>{(w                       ) => <UsageBar label="wk" window={liveWindow(w(), "week")} reset={!fit().compact} mini={fit().mini} />}</Show>
+                    <Show when={fit().fiveHour && meters()[0]}>{(w                       ) => <UsageBar label={w().label} window={w()} reset={!fit().compact} mini={fit().mini} />}</Show>
+                    <Show when={fit().week && meters()[1]}>{(w                       ) => <UsageBar label={w().label} window={w()} reset={!fit().compact} mini={fit().mini} />}</Show>
                     <Show when={fit().scoped && ownScoped()}>
                       {(w) => <UsageBar label={w().name.slice(0, 2).toLowerCase()} window={w()} reset={!fit().compact} mini={fit().mini} />}
                     </Show>

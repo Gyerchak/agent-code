@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, statSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { createSignal } from "solid-js"
 import { AcpClient } from "./acp"
@@ -112,7 +112,7 @@ function flatOptions(options) {
 /** The reasoning-level option of an ACP session, if the harness has one. */
 export function acpEffort(result) {
   const option = (result?.configOptions ?? []).find((item) => item.id === "effort" || item.category === "thought_level" || /reasoning|effort|thinking/i.test(item.id ?? ""))
-  return option?.options?.length ? { configId: option.id, values: flatOptions(option.options).map((item) => item.value) } : undefined
+  return option?.options?.length ? { configId: option.id, current: option.currentValue, values: flatOptions(option.options).map((item) => item.value) } : undefined
 }
 
 /**
@@ -146,6 +146,15 @@ export function harnessModelName(id        ) {
   return undefined
 }
 
+// An active session can report a newer catalogue than the daily discovery pass.
+export function rememberHarnessModels(id, models) {
+  if (!models?.list?.length) return
+  const previous = load()[id]
+  if (JSON.stringify(previous?.models) === JSON.stringify(models.list)) return
+  cache[id] = { ...previous, models: models.list, error: undefined, time: Date.now() }
+  save()
+}
+
 const inflight = new Map()
 
 /** Ask a harness for its models (once a day unless forced); resolves to the cached entry. */
@@ -153,7 +162,12 @@ export function discoverHarness(harness, keyFor, force = false) {
   const entry = load()[harness.id]
   if (!force && entry && Date.now() - entry.time < 86_400_000 && !entry.error) return Promise.resolve(entry)
   if (inflight.has(harness.id)) return inflight.get(harness.id)
-  const launch = harnessLaunch(harness, keyFor)
+  let launch
+  try {
+    launch = harnessLaunch(harness, keyFor)
+  } catch (error) {
+    return Promise.resolve({ ...entry, error: error.message })
+  }
   if (!launch) return Promise.resolve(undefined)
   // Its own folder inside the harness's isolated home: no throwaway session lands in a real project (or in ~).
   const cwd = path.join(harnessHome(harness.id), "discovery")
@@ -176,11 +190,11 @@ export function discoverHarness(harness, keyFor, force = false) {
     }
     const client = new AcpClient(
       cwd,
-      { update: () => {}, request: async () => ({ outcome: { outcome: "cancelled" } }), exit: (error) => finish({ models: entry?.models ?? [], error: error ?? "exited" }) },
+      { update: () => {}, request: async () => ({ outcome: { outcome: "cancelled" } }), exit: (error) => finish({ models: entry?.models ?? [], efforts: entry?.efforts, error: error ?? "exited" }) },
       launch,
       harness.name,
     )
-    const timer = setTimeout(() => finish({ models: entry?.models ?? [], error: "no answer within 45 s" }), 45_000)
+    const timer = setTimeout(() => finish({ models: entry?.models ?? [], efforts: entry?.efforts, error: "no answer within 45 s" }), 45_000)
     ;(async () => {
       try {
         const hello = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} })
@@ -202,10 +216,39 @@ export function discoverHarness(harness, keyFor, force = false) {
         finish({ models: models?.list ?? [], efforts: acpEffort(result)?.values, error: models ? undefined : "lists no models" })
       } catch (error) {
         log("harness discovery failed", harness.id, String(error))
-        finish({ models: entry?.models ?? [], error: String(error?.message ?? error) })
+        finish({ models: entry?.models ?? [], efforts: entry?.efforts, error: String(error?.message ?? error) })
       }
     })()
   }).finally(() => inflight.delete(harness.id))
   inflight.set(harness.id, job)
   return job
+}
+
+// Codex's own cache includes hidden upgrade targets, per-model reasoning and context.
+// Keep just these fields in memory, never the prompt templates from models_cache.json.
+let codexStamp
+let codexCatalog
+export function codexModels() {
+  const file = path.join(harnessHome("codex"), "models_cache.json")
+  try {
+    const stamp = statSync(file).mtimeMs
+    if (stamp === codexStamp) return codexCatalog
+    const { models: entries, fetched_at } = JSON.parse(readFileSync(file, "utf8"))
+    const models = new Map()
+    for (const m of entries) {
+      if (!m.slug) continue
+      models.set(m.slug, {
+        hidden: m.visibility === "hide" || m.visibility === "hidden",
+        context: m.context_window,
+        efforts: m.supported_reasoning_levels?.map((e) => e.effort).filter(Boolean),
+        defaultEffort: m.default_reasoning_level,
+      })
+    }
+    models.fetchedAt = Date.parse(fetched_at) || 0
+    codexStamp = stamp
+    codexCatalog = models
+    return models
+  } catch {
+    return undefined
+  }
 }

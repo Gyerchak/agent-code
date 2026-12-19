@@ -2,7 +2,9 @@
 // and do the same. Each row: { id, icon, label, extra, on, highlight, click, right, ctrl, hint } — click / right /
 // ctrl are command ids (a click, a right click, ctrl+click).
 import { accessEngineName } from "./access"
+import { catalog } from "./catalog"
 import { config } from "./config"
+import { providerKind } from "./providers"
 import { describeEntry, fableFallback, fableUpgrade, orchestrator, scheduleOf, subagentRouting, untilText, whenText } from "./session"
 
 const nextOf = (list) => list.filter((entry) => entry.at).sort((a, b) => a.at - b.at)[0]
@@ -79,6 +81,12 @@ export function scheduleControls(s) {
   ]
 }
 
+// The Claude subscription belongs to direct Claude tabs only, even when another provider offers Claude models.
+export function showFableControls(s) {
+  return !s.engine && !!s.model && !s.model.includes("/") && providerKind(s.model) === "anthropic" &&
+    (catalog.plan === "max" || catalog.plan === "ultra")
+}
+
 /** Every control row of a tab: the schedule rows, then the switches and Access. */
 export function controlRows(s, phone) {
   const fallback = fableFallback()
@@ -97,8 +105,10 @@ export function controlRows(s, phone) {
       click: "auto.resume.toggle",
       right: "auto.resume.mode",
     },
-    { id: "fallback", icon: fallback.enabled ? "◉" : "○", on: fallback.enabled, color: "success", label: fallback.enabled ? "Fable fallback on" : "Fable fallback off", click: "fable.fallback.toggle", right: "fable.fallback.settings" },
-    { id: "backtofable", icon: back.enabled ? "◉" : "○", on: back.enabled, color: "success", label: back.enabled ? "Back to Fable on" : "Back to Fable off", click: "fable.upgrade.toggle", right: "fable.upgrade.settings" },
+    ...(showFableControls(s) ? [
+      { id: "fallback", icon: fallback.enabled ? "◉" : "○", on: fallback.enabled, color: "success", label: fallback.enabled ? "Fable fallback on" : "Fable fallback off", click: "fable.fallback.toggle", right: "fable.fallback.settings" },
+      { id: "backtofable", icon: back.enabled ? "◉" : "○", on: back.enabled, color: "success", label: back.enabled ? "Back to Fable on" : "Back to Fable off", click: "fable.upgrade.toggle", right: "fable.upgrade.settings" },
+    ] : []),
     {
       id: "orchestrator",
       icon: orch || routing ? "◉" : "○",

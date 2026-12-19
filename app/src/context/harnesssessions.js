@@ -517,3 +517,26 @@ export async function deleteHarnessSession(id, engine = harnessSessionEngine(id)
   }
   return false
 }
+
+/** Local snapshot only. Do not start a second writer or read prompt bodies for /codex. */
+export function codexStats(id, cwd) {
+  if (!id) return
+  let db
+  try {
+    db = new DatabaseSync(path.join(harnessHome("codex"), "state_5.sqlite"), { readOnly: true })
+    const thread = db.prepare("SELECT cwd, tokens_used, model, reasoning_effort, approval_mode, git_branch FROM threads WHERE id = ?").get(id)
+    if (!sameDir(thread?.cwd, cwd)) return
+    const edges = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'thread_spawn_edges'").get()
+    const children = db.prepare(
+      "SELECT id, model, agent_nickname, agent_role, tokens_used FROM threads WHERE attached_thread_parent_id = $parent" +
+      (edges ? " OR id IN (SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id = $parent)" : "") +
+      " ORDER BY updated_at DESC",
+    ).all({ $parent: id })
+    return { ...thread, children }
+  } catch {
+    // Older versions may have no index, or lack child-session metadata.
+    return undefined
+  } finally {
+    db?.close()
+  }
+}

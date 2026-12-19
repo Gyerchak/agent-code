@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js"
 import { catalog,                      } from "./catalog"
 import { config } from "./config"
-import { harnessInfo, harnessTick } from "./harnesses"
+import { codexModels, harnessInfo, harnessTick } from "./harnesses"
 import { log } from "./log"
 import { providerKind, providers, splitModel } from "./providers"
 
@@ -86,6 +86,8 @@ function localSpec(value        )       {
 function harnessSpec(value        )       {
   harnessTick()
   const split = splitModel(value)
+  const own = split.provider.id === "codex" && codexModels()?.get(split.model)?.efforts
+  if (own?.length) return effortSpec(own)
   const efforts = harnessInfo(split.provider.id)?.efforts ?? []
   if (split.provider.id === "dsh" || efforts.length) return effortSpec(efforts)
   return undefined

@@ -1,6 +1,6 @@
 import { TextAttributes } from "@opentui/core"
 import { accessEngineName } from "../context/access"
-import { scheduleControls } from "../context/controls"
+import { scheduleControls, showFableControls } from "../context/controls"
 import os from "node:os"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js"
@@ -188,6 +188,11 @@ export function UsageSection() {
               </text>
             )}
           </Show>
+        </Section>
+      </Match>
+      <Match when={store.engine && store.quota?.length}>
+        <Section title={store.engine === "codex" ? "Codex usage" : "Usage"}>
+          <For each={store.quota}>{(item) => <Meter label={item.name + " "} window={item} />}</For>
         </Section>
       </Match>
       <Match when={kind() === "go" && catalog.go}>
@@ -654,8 +659,10 @@ export function SidebarFooter() {
         <StopAfterRow />
         <PauseBar />
         <AutoResumeToggle />
-        <FableFallbackToggle />
-        <FableReturnToggle />
+        <Show when={showFableControls(store)}>
+          <FableFallbackToggle />
+          <FableReturnToggle />
+        </Show>
         <OrchestratorToggle />
         <RemoteRow />
         <RemoteConnectRow />

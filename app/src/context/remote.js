@@ -1,3 +1,4 @@
+import { currentClaudeModels, modelOrder } from "./modelpicker"
 import { execFileSync, spawn, spawnSync } from "node:child_process"
 import { createHash, randomBytes, X509Certificate } from "node:crypto"
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs"
@@ -14,6 +15,7 @@ import { findBinary, openCommand, spawnOptions } from "./platform"
 // tabs before session: tabs.js has to load first (it imports session.js, which reaches back to it).
 import { active as activeTab, focusTab, newSession, tabs } from "./tabs"
 import { accessEngine, accessEngineName, accessFor, setAccess } from "./access"
+import { modelVariants } from "./variants"
 import { controlRows } from "./controls"
 import { allCommands, runCommand } from "./keymap"
 import { dialog as dialogStack, dialogMirror, mirrorAct } from "../ui/dialog"
@@ -1654,6 +1656,7 @@ function webTab(session, full) {
     ...tabSummary(session),
     sessionId: s.sessionID,
     modelValue: s.model,
+    quota: s.engine ? (s.quota ?? []) : undefined,
     effort: s.effort,
     agent: session.currentAgent().id,
     ready: s.ready,
@@ -1670,7 +1673,7 @@ function webTab(session, full) {
       ? {
           messages: webMessages(session),
           permissions: s.permissions.map((item) => ({ id: item.id, tool: item.tool, title: item.title ?? item.displayName ?? item.tool, detail: toolTitle({ input: item.input }) })),
-          efforts: s.models?.find((model) => model.value === s.model)?.supportedEffortLevels ?? [],
+          efforts: modelVariants(s.model) ?? s.models?.find((model) => model.value === s.model)?.supportedEffortLevels ?? [],
         }
       : {}),
   }
@@ -1679,11 +1682,11 @@ function webTab(session, full) {
 async function webModels() {
   const { claudeModelList } = await import("./session")
   const { providers, providerKind } = await import("./providers")
-  const claude = claudeModelList()
+  const claude = currentClaudeModels(claudeModelList())
     .filter((model) => model.value !== "default")
     .map((model) => ({ value: model.value, label: model.displayName.replace(/\s*\(.*\)$/, ""), group: "Anthropic" }))
-  const others = providers.list.flatMap((provider) => provider.models.filter((model) => !model.appOnly || providerKind(`${provider.id}/${model.id}`) === "zen").map((model) => ({ value: `${provider.id}/${model.id}`, label: model.label ?? model.id, group: provider.name })))
-  return [...claude, ...others]
+  const others = providers.list.flatMap((provider) => provider.models.filter((model) => !model.appOnly || providerKind(`${provider.id}/${model.id}`) === "zen").map((model) => ({ value: `${provider.id}/${model.id}`, label: model.label ?? model.id, group: provider.id === "opencode" && model.id.startsWith("ollama/") ? "Ollama (via opencode)" : provider.name })))
+  return [...claude, ...others].sort(modelOrder)
 }
 
 function webUsers() {

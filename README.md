@@ -33,7 +33,7 @@ agents you use. It is not affiliated with DeepSeek; the likeness is only the lay
   mode, from the same phone app (KDE Plasma on Wayland).
 - **Orchestrator mode** — the main chat plans and delegates to subagents it picks itself, within limits you set
   (reasoning levels, models, providers).
-- **Subagent routing** — fix the exact model and variant for each kind of delegated task and each complexity level.
+- **Claude Code subagent routing** — fix the exact model and variant for each kind of delegated task and each complexity level.
 - **Chat mode** — new chats start as a plain conversation (no tools unless you ask); Tab switches to Build or Plan.
 - **One conversation across engines** — switch a tab from Claude to opencode, DeepSeek or Codex and back: the
   chat stays one, and each new model gets the conversation so far. Unsent messages and drafts survive restarts.
@@ -117,6 +117,33 @@ npm i -g @openai/codex @agentclientprotocol/codex-acp   # optional
 | Codex (OpenAI) | `npm i -g @openai/codex @agentclientprotocol/codex-acp` | `codex login`, or an OpenAI key in `/connect` |
 
 Installed harnesses appear in the model picker (`ctrl+x m`) by themselves.
+
+## Working across harnesses
+
+Open `/harness` (alias `/codex`) to see the current tab's engine, session ID, model, memory folder and
+agent settings. Select a row to copy it. On Codex, the local thread index also supplies token totals and
+direct child threads when available. Reopen the dialog to refresh the snapshot. Inspection, copying and
+manual memory edits send no prompt. Model inference and content sent with a future turn still consume tokens.
+
+- `/models` keeps Favorites and Recent above the providers. OpenAI and Codex come first among providers,
+  then Anthropic and opencode. Local Ollama comes last. Older Claude releases, hidden Codex models and
+  deprecated catalog entries are filtered from selection. Saved history keeps its original identifiers.
+- `/fast` shows the speed tiers offered by the active adapter. Faster tiers can change usage.
+  `/fork` opens a separate copy of the whole Codex conversation when the adapter supports fork, close and load.
+  Message-specific forks still require a harness that supports them in Agent Code.
+- Codex account meters use provider updates. The footer shows primary percentages when available.
+  The sidebar also shows other percentage windows. An account without usage data has no plan bars.
+- `/tasks` opens native child sessions when the adapter publishes them. Claude Code uses hooks for model
+  routing and limits. Other harnesses receive delegation, effort and concurrency instructions. Their own
+  tools determine what they can enforce.
+- `/memories` uses the project's local store. Codex models share
+  `~/.local/share/agent-code/memory/<project hash>/codex/` by default, with separate stores for other ACP
+  models. Full memory access selects the shared Claude store. In a box, all models use the box's own
+  `memory/` folder. This covers Agent Code memory tools. Native harness memory systems remain separate.
+- Agent Code offers memory and checklist tools through a per-tab MCP server according to Settings.
+  External MCP servers are separate. DeepSeek receives enabled servers. For Codex and opencode, enable
+  the corresponding sharing switch in Settings only if the harness should receive their commands,
+  environment and headers.
 
 ## Use
 
